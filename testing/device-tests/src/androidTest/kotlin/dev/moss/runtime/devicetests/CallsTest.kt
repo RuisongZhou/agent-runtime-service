@@ -240,6 +240,24 @@ class CallsTest {
         }
     }
 
+    /** Several streams of large events compete for the Binder buffers with large results. */
+    @Test
+    fun s20_1_fullBinderBuffersNeverSilenceAStreamOrLoseAnAnswer() = TestApp().use { app ->
+        val streams = List(6) {
+            Events().also { events ->
+                app.sdk.listen(app.call("alpha", "watch", """{"intervalMillis":0,"count":300,"bytes":30000}""").subscriptionRef!!, events)
+            }
+        }
+        val results = List(24) { app.start("alpha", "size", """{"bytes":200000}""", timeout = 60_000) }
+        results.forEach { assertOk(it.await()) }
+        for (events in streams) assertTrue(events.closed.poll(60, TimeUnit.SECONDS) in setOf("COMPLETED", "SLOW_CONSUMER"))
+
+        val after = Events()
+        app.sdk.listen(app.call("alpha", "watch", """{"intervalMillis":5,"count":50}""").subscriptionRef!!, after)
+        assertEquals("COMPLETED", after.closed.poll(20, TimeUnit.SECONDS))
+        assertEquals((1L..50L).toList(), after.numbers.toList())
+    }
+
     /** The request may still be on its way to the Service. */
     private fun eventuallyTrue(condition: () -> Boolean): Boolean {
         repeat(50) { if (condition()) return true else Thread.sleep(10) }
