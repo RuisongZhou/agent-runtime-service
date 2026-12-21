@@ -20,12 +20,11 @@ class HoldLease internal constructor(
     val callerId: String,
     val sessionId: String,
     private val table: HoldTable,
+    /** Hold state the Runtime was told, or null before the terminal callback. */
+    private var reported: HoldState?,
 ) {
     private val gate = ReentrantReadWriteLock()
     private var released = false
-
-    /** Hold state the Runtime was told, or null before the terminal callback. */
-    private var reported: HoldState? = null
 
     val isReleased: Boolean get() = gate.read { released }
 
@@ -72,9 +71,18 @@ class HoldLease internal constructor(
 class HoldTable internal constructor(private val notifyReleased: (holdId: String) -> Unit) {
     private val leases = LinkedHashMap<String, HoldLease>()
 
-    internal fun open(holdId: String, resourceId: String, callerId: String, sessionId: String): HoldLease {
-        val lease = HoldLease(holdId, resourceId, callerId, sessionId, this)
-        synchronized(leases) { leases[holdId] = lease }
+    internal fun open(holdId: String, resourceId: String, callerId: String, sessionId: String): HoldLease =
+        add(HoldLease(holdId, resourceId, callerId, sessionId, this, reported = null))
+
+    /**
+     * Takes over a hold of an earlier process whose job or activity is still running. Do this before
+     * holds are reported as recovered.
+     */
+    fun restore(holdId: String, resourceId: String, callerId: String, sessionId: String): HoldLease =
+        add(HoldLease(holdId, resourceId, callerId, sessionId, this, reported = HoldState.ACTIVE))
+
+    private fun add(lease: HoldLease): HoldLease {
+        synchronized(leases) { leases[lease.holdId] = lease }
         return lease
     }
 

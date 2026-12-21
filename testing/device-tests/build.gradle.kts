@@ -2,6 +2,7 @@ plugins {
     alias(libs.plugins.android.library)
 }
 
+// Runs against the installed Runtime and the fixture APKs. scripts/device_tests.py prepares both.
 android {
     namespace = "dev.moss.runtime.devicetests"
     compileSdk = 36

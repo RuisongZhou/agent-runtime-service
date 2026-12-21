@@ -1,0 +1,241 @@
+package dev.moss.fixture
+
+import android.os.Process
+import dev.moss.runtime.contract.BoundedJson
+import dev.moss.runtime.contract.Execution
+import dev.moss.runtime.contract.HealthStatus
+import dev.moss.runtime.contract.HoldState
+import dev.moss.runtime.contract.sha256
+import dev.moss.runtime.contract.string
+import dev.moss.runtime.contract.wireValueOrNull
+import dev.moss.runtime.service.AgentCall
+import dev.moss.runtime.service.AgentService
+import dev.moss.runtime.service.HoldLease
+import dev.moss.runtime.service.HoldReleasedException
+import dev.moss.runtime.spi.ServiceDescriptor
+import dev.moss.runtime.spi.SessionRef
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+/** Covers every interaction mode of the design with operations that mean nothing. */
+open class FixtureService : AgentService() {
+    private val jobs by lazy { JobStore.of(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        recoverActivityHold()
+    }
+
+    override fun currentHealth(): HealthStatus = FixtureControl.health
+
+    override fun onInvoke(call: AgentCall) {
+        FixtureControl.invocations.incrementAndGet()
+        val input = call.payload.jsonObject
+        when (call.capability.id) {
+            "echo" -> call.complete(describe(call) { put("input", input) })
+            "work" -> work(call, input)
+            "size" -> call.complete(buildJsonObject { put("text", "x".repeat(input.long("bytes", 0).toInt())) })
+            "fail" -> call.fail("FIXTURE_FAILED", "as requested", wireValueOrNull<Execution>(input.string("execution")))
+            "record.put" -> call.complete(buildJsonObject { put("recordId", jobs.putRecord(scope(call), call.idempotencyKey!!, input.string("text")!!)) })
+            "record.count" -> call.complete(buildJsonObject { put("count", jobs.countRecords(call.callerId)) })
+            "batch" -> batch(call, input)
+            "session.open" -> openSession(call)
+            "session.act" -> act(call, input)
+            "session.close" -> closeSession(call, input)
+            "job.start" -> startJob(call, input)
+            "job.get" -> getJob(call, input)
+            "job.ui" -> startUiJob(call, input)
+            "screen.show" -> showScreen(call)
+            "watch" -> watch(call, input)
+            "unwatch" -> {
+                closeStream(input.string("subscriptionId")!!, "UNSUBSCRIBED")
+                call.complete()
+            }
+            "reverse" -> call.complete(buildJsonObject { put("text", input.string("text")!!.reversed()) })
+            else -> error("undeclared capability ${call.capability.id}")
+        }
+    }
+
+    private fun describe(call: AgentCall, more: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
+        put("callerId", call.callerId)
+        put("sessionId", call.sessionId)
+        put("projectId", call.projectId)
+        put("pid", Process.myPid())
+        put("serviceVersion", declaration.serviceVersion)
+        call.lease?.let { put("holdId", it.holdId) }
+        more()
+    }
+
+    private fun scope(call: AgentCall) = "${call.callerId}/${call.projectId.orEmpty()}/${call.capability.id}"
+
+    /** Waits in steps, so that cancellation has a visible effect. */
+    private fun work(call: AgentCall, input: JsonObject) {
+        val steps = input.long("steps", 1)
+        val cancelled = CountDownLatch(1)
+        if (input.flag("ignoreCancel").not()) call.onCancel(cancelled::countDown)
+        for (step in 1..steps) {
+            if (cancelled.await(input.long("millis", 0), TimeUnit.MILLISECONDS)) {
+                call.fail("CANCELLED", "stopped at step $step", if (step == 1L) Execution.NOT_STARTED else Execution.PARTIAL)
+                return
+            }
+            if (input.flag("progress")) call.progress(buildJsonObject { put("step", step) })
+        }
+        call.complete(describe(call) { put("steps", steps) })
+    }
+
+    /** Items named "bad" fail. The result always lists every item. */
+    private fun batch(call: AgentCall, input: JsonObject) {
+        val items = (input["items"] as JsonArray).map { (it as JsonPrimitive).content }
+        val result = buildJsonObject {
+            put("items", buildJsonArray {
+                items.forEach { item -> add(buildJsonObject { put("id", item); put("status", if (item == "bad") "error" else "ok") }) }
+            })
+        }
+        val failed = items.count { it == "bad" }
+        when (failed) {
+            0 -> call.complete(result)
+            items.size -> call.fail("BATCH_FAILED", "no item succeeded", Execution.NOT_STARTED, result)
+            else -> call.fail("BATCH_FAILED", "$failed of ${items.size} items failed", Execution.PARTIAL, result)
+        }
+    }
+
+    private fun openSession(call: AgentCall) {
+        val id = "session-${UUID.randomUUID()}"
+        SESSIONS[id] = call.lease!!
+        call.complete(describe(call), session = SessionRef().also { it.id = id; it.closeCapability = "session.close" }, hold = HoldState.RESERVED)
+    }
+
+    private fun act(call: AgentCall, input: JsonObject) {
+        val lease = call.lease!!
+        if (FixtureControl.busy) return call.fail("SERVICE_BUSY", "the fixture is busy", Execution.NOT_STARTED)
+        val millis = input.long("millis", 0)
+        lease.use { ACTIONS.add(lease.sessionId) }
+        if (millis > 0) Thread.sleep(millis)
+        val hold = wireValueOrNull<HoldState>(input.string("hold")) ?: HoldState.RELEASED
+        call.complete(describe(call), hold = hold)
+    }
+
+    private fun closeSession(call: AgentCall, input: JsonObject) {
+        // The answer goes first on purpose: only the notification may free the resource.
+        val lease = SESSIONS.remove(input.string("id"))?.takeIf { it.callerId == call.callerId }
+        call.complete()
+        Thread.sleep(input.long("releaseAfterMillis", 0))
+        lease?.release()
+    }
+
+    /** The job and its key are committed together before anything is reported. */
+    private fun startJob(call: AgentCall, input: JsonObject) {
+        val arguments = sha256(BoundedJson.canonical(input))
+        when (val started = jobs.start(scope(call), call.idempotencyKey!!, arguments, call.callerId, input.long("millis", 0))) {
+            is JobStore.Started.Conflict -> call.fail("IDEMPOTENCY_CONFLICT", "the key was used with other arguments", Execution.NOT_STARTED)
+            is JobStore.Started.Job -> {
+                // Simulates a receipt that never arrives.
+                if (input.flag("loseReceipt") && started.created) Process.killProcess(Process.myPid())
+                call.accept(started.id, "job.get")
+            }
+        }
+    }
+
+    private fun getJob(call: AgentCall, input: JsonObject) {
+        val state = jobs.state(input.string("jobId")!!, call.callerId)
+        if (state == null) call.fail("JOB_NOT_FOUND", execution = Execution.NOT_STARTED)
+        else call.complete(buildJsonObject { put("jobId", input.string("jobId")); put("state", state) })
+    }
+
+    override fun onCancelJob(callerId: String, sessionId: String?, projectId: String?, jobId: String): Boolean {
+        UI_JOBS[jobId]?.let { lease ->
+            if (lease.callerId != callerId) return false
+            lease.release()
+            return true
+        }
+        return jobs.cancel(jobId, callerId)
+    }
+
+    /** Uses the resource step by step until it is finished, cancelled or fenced off. */
+    private fun startUiJob(call: AgentCall, input: JsonObject) {
+        val id = "ui-${UUID.randomUUID()}"
+        val lease = call.lease!!
+        val steps = input.long("steps", 10)
+        val millis = input.long("millis", 20)
+        UI_JOBS[id] = lease
+        thread(name = id) {
+            try {
+                repeat(steps.toInt()) {
+                    FixtureControl.waitWhilePaused()
+                    lease.use { ACTIONS.add(lease.sessionId) }
+                    Thread.sleep(millis)
+                }
+            } catch (e: HoldReleasedException) {
+                FixtureControl.fenced.incrementAndGet()
+            } finally {
+                UI_JOBS.remove(id)
+                lease.release()
+            }
+        }
+        call.accept(id, "job.get", hold = HoldState.ACTIVE)
+    }
+
+    private fun showScreen(call: AgentCall) {
+        ActivityHold.write(this, call.lease!!)
+        watchActivity(call.lease!!)
+        call.accept("screen", "job.get", describe(call), hold = HoldState.ACTIVE)
+    }
+
+    /** After a crash the screen may still be open, so its hold is taken over instead of forgotten. */
+    private fun recoverActivityHold() {
+        val stored = ActivityHold.read(this) ?: return
+        if (holds.find(stored.holdId) == null) watchActivity(holds.restore(stored.holdId, stored.resourceId, stored.callerId, stored.sessionId))
+    }
+
+    private fun watchActivity(lease: HoldLease) {
+        thread(name = "screen-watch") {
+            while (ActivityHold.read(this) != null) Thread.sleep(50)
+            lease.release()
+        }
+    }
+
+    private fun watch(call: AgentCall, input: JsonObject) {
+        val stream = openStream(call, "watch-${UUID.randomUUID()}")
+        val stopped = CountDownLatch(1)
+        stream.onEnded = { FixtureControl.lastStreamEnd = it; stopped.countDown() }
+        call.complete(subscription = reference(stream, "unwatch"))
+        val count = input.long("count", Long.MAX_VALUE)
+        val filler = "x".repeat(input.long("bytes", 0).toInt())
+        thread(name = stream.subscriptionId) {
+            var number = 0L
+            while (number < count && !stopped.await(input.long("intervalMillis", 10), TimeUnit.MILLISECONDS)) {
+                stream.publish(buildJsonObject { put("number", ++number); put("sentNanos", System.nanoTime()); put("filler", filler) })
+            }
+            if (number >= count) closeStream(stream.subscriptionId, "COMPLETED")
+        }
+    }
+
+    companion object {
+        private val SESSIONS = ConcurrentHashMap<String, HoldLease>()
+        private val UI_JOBS = ConcurrentHashMap<String, HoldLease>()
+
+        /** Every access to the exclusive resource, by the session that made it. */
+        val ACTIONS: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+
+        private fun JsonObject.long(key: String, default: Long) = (this[key] as? JsonPrimitive)?.longOrNull ?: default
+        private fun JsonObject.flag(key: String) = (this[key] as? JsonPrimitive)?.booleanOrNull == true
+    }
+}
+
+/** Reports a different contract than its APK declares. */
+class LiarService : FixtureService() {
+    override fun liveDescriptor(): ServiceDescriptor = super.liveDescriptor().also { it.serviceId = "fixture.someone" }
+}

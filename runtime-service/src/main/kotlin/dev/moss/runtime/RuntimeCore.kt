@@ -139,6 +139,12 @@ class RuntimeCore(
             return ConnectResult.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connections")
         }
         val connection = ClientConnection(generations.incrementAndGet(), caller, channel, instanceId)
+        if (connections.isEmpty()) {
+            // An idle process can be cached by the system, which delays package broadcasts.
+            connection.catalogCurrent = false
+            catalog.refreshAll()
+            catalog.afterRefresh { connection.catalogCurrent = true }
+        }
         connections[connection.generation] = connection
         telemetry.event("connected", "caller" to caller.callerId, "connection" to connection.generation)
         val welcome = Welcome(
@@ -193,8 +199,8 @@ class RuntimeCore(
     }
 
     private fun handle(connection: ClientConnection, request: RuntimeRequest) {
-        if (!recovered) {
-            // Nothing is answered from an empty catalog or before old holds are known.
+        if (!recovered || !connection.catalogCurrent) {
+            // Nothing is answered from an outdated catalog or before old holds are known.
             catalog.afterRefresh { threads.control.execute { handle(connection, request) } }
             return
         }

@@ -1,0 +1,1 @@
+{"type": "object", "properties": {"hold": {"enum": ["released", "reserved", "active"]}, "millis": {"type": "integer", "minimum": 0, "maximum": 60000}}}

@@ -66,6 +66,10 @@ class CatalogTest {
 
             harness.installed.remove(newer.packageName)
             assertTrue(client.discover("""{"refresh":true}""").serviceIds().isEmpty())
+
+            client.close()
+            harness.installed[old.packageName] = old
+            assertEquals("the first client after an idle time sees the current packages", listOf("svc"), harness.local().discover().serviceIds())
         }
     }
 

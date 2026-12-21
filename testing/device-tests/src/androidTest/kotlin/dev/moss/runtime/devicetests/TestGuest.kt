@@ -1,0 +1,127 @@
+package dev.moss.runtime.devicetests
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import dev.moss.runtime.api.IGuestChannels
+import dev.moss.runtime.contract.BoundedJson
+import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.EnvelopeCodec
+import dev.moss.runtime.contract.Frame
+import dev.moss.runtime.contract.FrameReader
+import dev.moss.runtime.contract.Frames
+import dev.moss.runtime.contract.RuntimeResponse
+import dev.moss.runtime.contract.toUtf8
+import java.io.IOException
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+/**
+ * Speaks the guest protocol over a socket pair handed to the Runtime, the way a virtual machine host
+ * hands over a vsock. It proves the guest path of the Runtime, not a virtual machine.
+ */
+class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
+    private val pair = ParcelFileDescriptor.createReliableSocketPair()
+    private val output = ParcelFileDescriptor.AutoCloseOutputStream(pair[0])
+    private val frames = FrameReader(ParcelFileDescriptor.AutoCloseInputStream(pair[0].dup()).buffered())
+    private val answers = LinkedBlockingQueue<RuntimeResponse>()
+    private val waiting = HashMap<String, CompletableFuture<RuntimeResponse>>()
+    val notices = LinkedBlockingQueue<Frame>()
+
+    /** Tests set this to false to be a slow subscriber. */
+    @Volatile
+    var acknowledge = true
+
+    private val channels = CompletableFuture<IGuestChannels>()
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            channels.complete(IGuestChannels.Stub.asInterface(service))
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) = Unit
+    }
+
+    init {
+        val intent = Intent(ContractNames.ACTION_GUEST_CHANNELS).setPackage(RUNTIME)
+        check(Device.context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) { "guest channels are not available" }
+        channels.get(10, TimeUnit.SECONDS).attach(guestId, pair[1])
+        pair[1].close()
+        send(Frames.HELLO, """{"protocolVersions":["1"],"client":"test-guest"}""")
+        check(frames.next()!!.type == Frames.WELCOME)
+        Thread(::read, "test-guest").apply { isDaemon = true }.start()
+    }
+
+    private fun read() {
+        try {
+            while (true) {
+                val frame = frames.next() ?: break
+                when (frame.type) {
+                    Frames.RESPONSE -> {
+                        val response = EnvelopeCodec.decodeResponse(frame.body.toUtf8())
+                        synchronized(waiting) { waiting.remove(response.requestId) }?.complete(response) ?: answers.add(response)
+                    }
+                    Frames.PING -> send(Frames.PONG, "{}")
+                    else -> {
+                        notices += frame
+                        if (frame.type == Frames.EVENT && acknowledge) {
+                            send(Frames.ACK_EVENTS, """{"serviceId":"${frame.body.text("serviceId")}","subscriptionId":"${frame.body.text("subscriptionId")}","count":1}""")
+                        }
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            // The test closed the stream or the Runtime was stopped.
+        }
+        notices += Frame("ended", JsonObject(emptyMap()))
+    }
+
+    private fun send(type: String, body: String) = synchronized(output) {
+        Frames.write(output, type, BoundedJson.parseObject(body.toByteArray()))
+    }
+
+    fun request(type: String, fields: String, session: String? = null, id: String = UUID.randomUUID().toString(), timeout: Long = 10_000): Pair<String, CompletableFuture<RuntimeResponse>> {
+        val future = CompletableFuture<RuntimeResponse>()
+        synchronized(waiting) { waiting[id] = future }
+        val context = session?.let { """"sessionId":"$it",""" }.orEmpty()
+        send(type, """{"requestId":"$id","protocolVersion":"1","deadline":"${Instant.now().plusMillis(timeout)}",$context$fields}""")
+        return id to future
+    }
+
+    fun start(service: String, capability: String, input: String = "{}", session: String? = null, extra: String = "", timeout: Long = 10_000) = request(
+        "call",
+        """"serviceId":"fixture.$service","capabilityId":"$capability","capabilityVersion":"1.0","payload":{"encoding":"application/json","data":$input}$extra""",
+        session, timeout = timeout,
+    )
+
+    fun call(service: String, capability: String, input: String = "{}", session: String? = null, extra: String = "", timeout: Long = 10_000): RuntimeResponse =
+        start(service, capability, input, session, extra, timeout).second.get(70, TimeUnit.SECONDS)
+
+    fun discover(fields: String = """"detail":"summary""""): RuntimeResponse = request("discover", fields).second.get(10, TimeUnit.SECONDS)
+
+    fun cancel(requestId: String, session: String? = null): Boolean =
+        request("cancel", """"targetRequestId":"$requestId"""", session).second.get(10, TimeUnit.SECONDS)
+            .let { (it.result!!.getValue("cancelAccepted") as JsonPrimitive).content.toBoolean() }
+
+    fun notice(type: String, seconds: Long = 10): Frame {
+        while (true) {
+            val frame = checkNotNull(notices.poll(seconds, TimeUnit.SECONDS)) { "no $type arrived" }
+            if (frame.type == type) return frame
+            check(frame.type != "ended") { "the stream ended before $type" }
+        }
+    }
+
+    /** Ends the stream like a virtual machine that was stopped. */
+    override fun close() {
+        android.system.Os.shutdown(pair[0].fileDescriptor, android.system.OsConstants.SHUT_RDWR)
+        output.close()
+        Device.context.unbindService(connection)
+    }
+}

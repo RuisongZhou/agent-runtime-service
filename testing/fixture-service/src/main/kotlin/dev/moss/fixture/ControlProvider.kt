@@ -1,0 +1,84 @@
+package dev.moss.fixture
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.net.Uri
+import android.os.Bundle
+import android.os.Process
+import dev.moss.runtime.contract.HealthStatus
+import dev.moss.runtime.contract.wireValueOrNull
+import dev.moss.runtime.spi.ResourceHold
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Switches shared by the fixture Services of one process. */
+object FixtureControl {
+    val invocations = AtomicInteger()
+
+    /** Old jobs that tried to go on after their hold had ended. */
+    val fenced = AtomicInteger()
+
+    @Volatile var health = HealthStatus.READY
+    @Volatile var busy = false
+    @Volatile var lastStreamEnd: String? = null
+
+    @Volatile private var pause: CountDownLatch? = null
+
+    fun waitWhilePaused() {
+        pause?.await()
+    }
+
+    fun setPaused(paused: Boolean) {
+        pause?.countDown()
+        pause = if (paused) CountDownLatch(1) else null
+    }
+}
+
+class ControlProvider : ContentProvider() {
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+        val result = Bundle()
+        when (method) {
+            "stats" -> {
+                result.putInt("pid", Process.myPid())
+                result.putInt("invocations", FixtureControl.invocations.get())
+                result.putInt("fenced", FixtureControl.fenced.get())
+                result.putInt("jobs", JobStore.of(context!!).countJobs())
+                result.putString("lastStreamEnd", FixtureControl.lastStreamEnd)
+                result.putStringArrayList("actions", ArrayList(FixtureService.ACTIONS.toList()))
+            }
+            "health" -> FixtureControl.health = wireValueOrNull<HealthStatus>(arg)!!
+            "busy" -> FixtureControl.busy = arg.toBoolean()
+            "pause" -> FixtureControl.setPaused(arg.toBoolean())
+            "crash" -> Process.killProcess(Process.myPid())
+            "raw.received" -> result.putStringArrayList("holds", ArrayList(RawService.RECEIVED.map { it.request.holdId.orEmpty() }))
+            "raw.complete" -> RawService.complete(arg!!.toInt(), extras?.getString("hold"))
+            "raw.fail" -> RawService.fail(arg!!.toInt(), extras?.getString("hold"))
+            // Optionally through the callback of an earlier binding.
+            "raw.release" -> RawService.controls.let { it[extras?.getInt("binding", it.size - 1) ?: (it.size - 1)] }.onResourceReleased(arg)
+            "raw.block" -> {
+                RawService.snapshotGate?.countDown()
+                RawService.snapshotGate = if (arg.toBoolean()) CountDownLatch(1) else null
+            }
+            "raw.ready" -> RawService.ready = arg.toBoolean()
+            "raw.snapshot" -> RawService.snapshot = arg!!.split(',').filter { it.isNotEmpty() }.map { index ->
+                val request = RawService.RECEIVED[index.toInt()].request
+                ResourceHold().also {
+                    it.resourceId = "system.ui"
+                    it.holdId = request.holdId
+                    it.callerId = request.callerId
+                    it.sessionId = request.sessionId
+                    it.holdState = "active"
+                }
+            }.toTypedArray()
+            else -> throw IllegalArgumentException("unknown method $method")
+        }
+        return result
+    }
+
+    override fun onCreate() = true
+    override fun query(uri: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?) = null
+    override fun getType(uri: Uri) = null
+    override fun insert(uri: Uri, values: ContentValues?) = null
+    override fun delete(uri: Uri, s: String?, a: Array<out String>?) = 0
+    override fun update(uri: Uri, v: ContentValues?, s: String?, a: Array<out String>?) = 0
+}

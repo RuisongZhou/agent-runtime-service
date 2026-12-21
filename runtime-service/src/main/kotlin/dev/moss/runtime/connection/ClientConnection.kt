@@ -27,6 +27,10 @@ class ClientConnection(val generation: Long, val caller: Caller, val channel: Cl
     /** Control operations in progress, counted apart from calls. */
     val controlOperations = AtomicInteger()
 
+    /** False until a rescan requested by this connection was published. Requests wait for it. */
+    @Volatile
+    var catalogCurrent = true
+
     @Volatile
     var open = true
         private set
