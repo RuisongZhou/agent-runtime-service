@@ -112,10 +112,6 @@ class AgentRuntimeClient(
         override fun onNullBinding(name: ComponentName) = refused(IllegalStateException("the Runtime returned no interface"))
     }
 
-    init {
-        bind()
-    }
-
     /** Completes with the current connection, or once one is established. */
     fun whenConnected(): CompletableFuture<Welcome> = ready
 
@@ -314,6 +310,11 @@ class AgentRuntimeClient(
             descriptions.clear()
             listener.onCatalogChanged(revision)
         }
+    }
+
+    // Last, because callbacks can arrive on another thread before the constructor returns.
+    init {
+        bind()
     }
 
     private fun route(message: JsonObject) {
