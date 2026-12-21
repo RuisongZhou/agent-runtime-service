@@ -1,0 +1,24 @@
+flowchart LR
+  subgraph G[AVF Guest]
+    H[Guest Harness]
+    A[Guest Adapter<br/>Hook and MCP<br/>Bridge and callbacks]
+    H -->|local call| A
+  end
+
+  subgraph HOST[Host Android]
+    R[Host RuntimeService<br/>single instance]
+    M[Platform management<br/>registry discovery identity<br/>permission lease lifecycle audit]
+    X[Call execution<br/>routing service calls tools<br/>results and errors]
+    S[Pluggable Host Services]
+    T[Tools storage external systems]
+    R --> M
+    R --> X
+    M --> X
+    X --> S
+    X --> T
+  end
+
+  A -->|Guest to Host RPC over vsock<br/>target design| R
+  M -.->|same Host RuntimeService| R
+  X -.->|same Host RuntimeService| R
+  S --> T

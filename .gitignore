@@ -1,0 +1,29 @@
+.DS_Store
+
+# Gradle and Android
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk
+*.aab
+
+# Rust
+target/
+
+# Signing material and secrets
+*.jks
+*.keystore
+*.pk8
+*.pem
+*.key
+.env
+.env.*
+
+# Local evidence and logs
+/out/
+*.log
+
+# IDE
+.idea/
+*.iml
