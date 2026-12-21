@@ -4,7 +4,9 @@ Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`
 
 ## 帧
 
-每帧是 4 字节大端长度加一个 UTF-8 JSON 对象 `{"type": ..., "body": {...}}`，JSON 最大 260 KiB，单个封套最大 256 KiB。长度非法、JSON 损坏或缺少 `type`、`body` 时关闭连接。未知 `type` 忽略。
+每帧是 4 字节大端长度加一个 UTF-8 JSON 对象 `{"type": ..., "body": {...}}`，JSON 最大 260 KiB，单个封套最大 256 KiB。长度非法时关闭连接。长度正确但内容不是合法消息的帧直接跳过，因为一条连接可能由多个调用方共用。未知 `type` 忽略。
+
+JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发 `NaN` 之类其他解析器会拒绝的内容。连接建立后 10 秒内没有 `hello` 时关闭。
 
 | type | 方向 | body |
 |---|---|---|
@@ -19,7 +21,7 @@ Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`
 | `dropSubscription` | 客户端 → Runtime | `serviceId`、`subscriptionId`。订阅者已离开而连接仍在时使用，例如 Bridge 的一个本地客户端退出 |
 | `subscriptionClosed` | Runtime → 客户端 | `serviceId`、`subscriptionId`、`reason`、`lastSequence` |
 | `catalogChanged` | Runtime → 客户端 | `catalogRevision` |
-| `ping`、`pong` | 双向 | 空对象 |
+| `ping`、`pong` | 双向 | Runtime 发出的 `ping` 带宿主时间 `time`，其余为空对象 |
 | `goodbye` | 双向 | `reason`，拒绝连接时带 `code` |
 
 Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主重新连接后，会再次向本地客户端发送 `welcome`，客户端据此重置时间基准、目录缓存和订阅。
@@ -28,7 +30,9 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 ## 时间
 
-`deadline` 是宿主时钟下的绝对时间。虚拟机时钟可能与宿主不同，客户端用 `welcome.time` 加本地单调时钟的流逝时间换算。
+`deadline` 是宿主时钟下的绝对时间。虚拟机时钟可能与宿主不同，客户端用 `welcome.time` 加本地单调时钟的流逝时间换算，收到带 `time` 的 `ping` 时重新校准。
+
+同一连接上的请求按到达顺序处理，紧跟在调用之后的取消一定能找到该调用。
 
 ## 事件流控
 
