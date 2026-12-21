@@ -1,0 +1,13 @@
+[package]
+name = "host-gateway"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Development gateway from host vsock to the RuntimeService guest endpoint"
+
+[lints]
+workspace = true
+
+[dependencies]
+runtime-client.workspace = true
+serde_json.workspace = true
