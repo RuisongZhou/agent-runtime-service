@@ -355,6 +355,9 @@ class RuntimeCore(
     fun acknowledgeEvents(connection: ClientConnection, serviceId: String, subscriptionId: String, count: Int) =
         events.acknowledge(connection, EventHub.Key(serviceId, subscriptionId), count)
 
+    fun dropSubscription(connection: ClientConnection, serviceId: String, subscriptionId: String) =
+        events.drop(connection, EventHub.Key(serviceId, subscriptionId))
+
     // Bindings
 
     /** The binding of an entry that is still in the catalog. An outdated entry has none. */

@@ -16,10 +16,13 @@ Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`
 | `progress` | Runtime → 客户端 | `requestId`、`sequence`、`payload`，可能丢弃 |
 | `event` | Runtime → 客户端 | `serviceId`、`subscriptionId`、`sequence`、可选 `cursor`、`payload` |
 | `ackEvents` | 客户端 → Runtime | `serviceId`、`subscriptionId`、`count` |
+| `dropSubscription` | 客户端 → Runtime | `serviceId`、`subscriptionId`。订阅者已离开而连接仍在时使用，例如 Bridge 的一个本地客户端退出 |
 | `subscriptionClosed` | Runtime → 客户端 | `serviceId`、`subscriptionId`、`reason`、`lastSequence` |
 | `catalogChanged` | Runtime → 客户端 | `catalogRevision` |
 | `ping`、`pong` | 双向 | 空对象 |
 | `goodbye` | 双向 | `reason`，拒绝连接时带 `code` |
+
+Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主重新连接后，会再次向本地客户端发送 `welcome`，客户端据此重置时间基准、目录缓存和订阅。
 
 连接的发起方不影响协议角色。宿主主动连到虚拟机时，仍由虚拟机一侧先发 `hello`。
 

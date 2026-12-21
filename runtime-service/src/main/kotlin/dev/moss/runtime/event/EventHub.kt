@@ -128,6 +128,16 @@ class EventHub(
         }
     }
 
+    /** The subscriber left while its connection stays, for example behind a guest bridge. */
+    fun drop(connection: ClientConnection, key: Key) {
+        val owner = synchronized(lock) {
+            val subscription = subscriptions[key]?.takeIf { it.connection === connection } ?: return
+            subscriptions.remove(key)
+            subscription.owner
+        }
+        abandon(owner)
+    }
+
     /** The subscriber is gone: free its buffers and stop the sources. */
     fun closeConnection(connection: ClientConnection) {
         val closed = synchronized(lock) {

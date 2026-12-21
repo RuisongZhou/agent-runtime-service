@@ -24,6 +24,7 @@ object Frames {
     const val PROGRESS = "progress"
     const val EVENT = "event"
     const val ACK_EVENTS = "ackEvents"
+    const val DROP_SUBSCRIPTION = "dropSubscription"
     const val SUBSCRIPTION_CLOSED = "subscriptionClosed"
     const val CATALOG_CHANGED = "catalogChanged"
     const val GOODBYE = "goodbye"

@@ -99,6 +99,11 @@ class GuestSession(
                 val count = (frame.body["count"] as? JsonPrimitive)?.intOrNull
                 if (service != null && subscription != null && count != null) core.acknowledgeEvents(connection, service, subscription, count)
             }
+            frame.type == Frames.DROP_SUBSCRIPTION -> {
+                val service = frame.body.string("serviceId")
+                val subscription = frame.body.string("subscriptionId")
+                if (service != null && subscription != null) core.dropSubscription(connection, service, subscription)
+            }
             frame.type == Frames.PING -> writer.control(Frames.PONG, EMPTY)
             frame.type == Frames.PONG -> Unit
             frame.type == Frames.GOODBYE -> throw FrameException("the guest said goodbye")

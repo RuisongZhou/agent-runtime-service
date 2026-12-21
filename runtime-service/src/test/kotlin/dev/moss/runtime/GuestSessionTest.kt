@@ -94,6 +94,15 @@ class GuestSessionTest {
         assertEquals("s1", guest.expect("event").body.string("subscriptionId"))
         harness.install(FakeService("later", capability("read")))
         guest.expect("catalogChanged")
+
+        guest.request("call", "c2", """"serviceId":"svc","capabilityId":"watch","capabilityVersion":"1.0",$payload""")
+        service.next().subscribe("s2")
+        guest.expect("response")
+        guest.send("dropSubscription", """{"serviceId":"svc","subscriptionId":"s2"}""")
+        assertEquals("only the dropped one ends", "s2", service.cancels.take().subscriptionId)
+        service.event("s1", 2)
+        assertEquals("s1", guest.expect("event").body.string("subscriptionId"))
+
         guest.close()
         assertEquals("s1", service.cancels.take().subscriptionId)
     }
