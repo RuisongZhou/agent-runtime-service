@@ -142,6 +142,7 @@ class EventTest {
         received.subscribe("s1")
         client.answer(request)
         assertEquals("SLOW_CONSUMER", client.channel.closedSubscriptions.poll(2, TimeUnit.SECONDS)!!.string("reason"))
+        assertEquals("the ID is announced before its end", listOf("response", "closed"), client.channel.order.toList())
         assertEquals("s1", service.cancels.poll(2, TimeUnit.SECONDS)!!.subscriptionId)
     }
 

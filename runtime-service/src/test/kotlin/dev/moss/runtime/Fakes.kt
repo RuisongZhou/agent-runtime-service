@@ -215,13 +215,17 @@ class RecordingChannel : ClientChannel {
 
     private fun queue(requestId: String) = responses.computeIfAbsent(requestId) { LinkedBlockingQueue() }
 
+    /** Kinds of messages in the order they were sent. */
+    val order = CopyOnWriteArrayList<String>()
+
     override fun response(message: JsonObject) {
+        order += "response"
         queue(message.string("requestId")!!) += message
     }
 
     override fun progress(message: JsonObject) { progress += message }
     override fun event(message: JsonObject) { events += message }
-    override fun subscriptionClosed(message: JsonObject) { closedSubscriptions += message }
+    override fun subscriptionClosed(message: JsonObject) { order += "closed"; closedSubscriptions += message }
     override fun catalogChanged(revision: String) { revisions += revision }
     override fun close(reason: String) = Unit
 
