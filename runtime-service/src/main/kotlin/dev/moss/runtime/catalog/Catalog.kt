@@ -33,7 +33,7 @@ class Catalog(
     private val queued = HashSet<String>()
     private var fullRefreshQueued = false
 
-    /** Entries whose running Service contradicted the static declaration, until the package is scanned again. */
+    /** Entries whose running Service contradicted the static declaration, until the package changes or a full rescan. */
     private val conflicts = HashMap<ComponentIdentity, String>()
 
     @Volatile
@@ -63,8 +63,11 @@ class Catalog(
             synchronized(lock) { queued.remove(packageName) }
             try {
                 timed("catalog_refresh_package") {
-                    candidates[packageName] = scanner.scanPackage(packageName)
-                    clearConflicts { it.packageName == packageName }
+                    val found = scanner.scanPackage(packageName)
+                    candidates[packageName] = found
+                    // A late report about an unchanged package says nothing new about its contract.
+                    val installed = found.filterIsInstance<Candidate.Valid>().map { it.entry.identity }
+                    clearConflicts { it.packageName == packageName && it !in installed }
                     publish()
                 }
             } finally {
@@ -90,7 +93,7 @@ class Catalog(
         }
     }
 
-    /** Stops routing to an entry whose describe() did not match. Evaluated again on the next refresh. */
+    /** Stops routing to an entry whose describe() did not match. Evaluated again after a full rescan. */
     fun reportConflict(entry: CatalogEntry, conflict: DescriptorCheck.Conflict) {
         synchronized(lock) { conflicts[entry.identity] = conflict.reason }
         executor.execute(::publish)

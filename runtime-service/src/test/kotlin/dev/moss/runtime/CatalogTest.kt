@@ -94,6 +94,10 @@ class CatalogTest {
             eventually("the liar is isolated") { client.discover().serviceIds() == listOf("good") }
             assertTrue("CONTRACT_CONFLICT" in client.discover("""{"diagnostics":true}""").diagnostics())
 
+            harness.core.catalog.refreshPackage(liar.packageName)
+            assertEquals("a late package event does not clear the finding", listOf("good"), client.discover().serviceIds())
+            assertTrue("a full rescan evaluates it again", "liar" in client.discover("""{"refresh":true}""").serviceIds())
+
             harness.uninstall(two)
             assertTrue("same" in client.discover().serviceIds())
             assertEquals("PERMISSION_DENIED", harness.guest().discover("""{"diagnostics":true}""").code())
