@@ -298,14 +298,15 @@ impl Bridge {
             let bridge = Arc::clone(self);
             std::thread::spawn(move || {
                 // A broken local client only affects itself.
-                if let Err(error) = bridge.serve_client(stream) {
+                if let Err(error) = bridge.serve(stream) {
                     log(&format!("local client ended: {error}"));
                 }
             });
         }
     }
 
-    fn serve_client(&self, mut stream: Stream) -> io::Result<()> {
+    /// Serves one local client until it disconnects.
+    pub fn serve(&self, mut stream: Stream) -> io::Result<()> {
         // A client that stops reading must not hold its writer thread forever.
         stream.set_write_timeout(Duration::from_secs(10))?;
         let hello = Frame::read(&mut stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;

@@ -9,7 +9,7 @@ data class RuntimeConfig(
     val maxControlPerConnection: Int = 16,
     val maxConnections: Int = 64,
     /** Calls that may wait for one Service to finish binding. */
-    val maxBindWaiters: Int = 16,
+    val maxBindWaiters: Int = 32,
     val maxCallMillis: Long = 10 * 60_000,
 
     val bindTimeoutMillis: Long = 5_000,

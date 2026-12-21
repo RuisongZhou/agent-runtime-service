@@ -163,8 +163,10 @@ def main():
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--filter", help="class or class#method within the test package, for example HoldsTest")
     parser.add_argument("--reboot", action="store_true", help="also run the reboot test, which restarts the device")
-    parser.add_argument("--report", type=pathlib.Path, default=ROOT / "out/device-tests.json")
+    parser.add_argument("--measure", action="store_true", help="run the performance measurements instead of the tests")
+    parser.add_argument("--report", type=pathlib.Path)
     options = parser.parse_args()
+    options.report = options.report or ROOT / ("out/device-performance.json" if options.measure else "out/device-tests.json")
 
     if not options.no_build:
         run(ROOT / "gradlew", "-q", ":runtime-service:assemble", ":testing:fixture-service:assembleDebug",
@@ -172,7 +174,11 @@ def main():
     report = install()
     print_result(report[0])
     package = "dev.moss.runtime.devicetests"
-    if options.filter:
+    measurements = None
+    if options.measure:
+        report += instrument("-e", "class", f"{package}.PerformanceTest")
+        measurements = json.loads(adb("shell", "run-as", f"{package}.test", "cat", "files/performance.json", check=False) or "{}")
+    elif options.filter:
         report += instrument("-e", "class", f"{package}.{options.filter}")
     else:
         report += instrument("-e", "notClass", f"{package}.RebootTest,{package}.PerformanceTest")
@@ -184,7 +190,8 @@ def main():
     commit = run("git", "rev-parse", "HEAD", cwd=ROOT).strip()
     changed = bool(run("git", "status", "--porcelain", "--untracked-files=no", cwd=ROOT).strip())
     options.report.parent.mkdir(parents=True, exist_ok=True)
-    options.report.write_text(json.dumps({"device": device_info(), "commit": commit, "uncommittedChanges": changed, "results": report}, indent=2, ensure_ascii=False))
+    options.report.write_text(json.dumps({"device": device_info(), "commit": commit, "uncommittedChanges": changed, "results": report,
+                                          **({"measurements": measurements} if measurements is not None else {})}, indent=2, ensure_ascii=False))
     counts = {status: sum(r["status"] == status for r in report) for status in ("passed", "failed", "skipped")}
     print(f"{counts}, report: {options.report}")
     sys.exit(1 if counts["failed"] else 0)

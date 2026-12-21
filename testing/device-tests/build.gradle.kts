@@ -10,6 +10,8 @@ android {
         minSdk = 34
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    // Directory with arm64-v8a/libavf_payload.so, see README. Without it the AVF test is skipped.
+    providers.gradleProperty("avfPayloadDir").orNull?.let { sourceSets["androidTest"].jniLibs.directories.add(it) }
 }
 
 dependencies {
