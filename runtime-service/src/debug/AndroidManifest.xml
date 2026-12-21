@@ -1,0 +1,13 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application
+        android:name=".debug.DebugRuntimeApplication"
+        tools:replace="android:name">
+        <!-- Lets device tests lose a package broadcast. Not part of release builds. -->
+        <provider
+            android:name=".debug.TestControlProvider"
+            android:authorities="dev.moss.runtime.testcontrol"
+            android:exported="true"
+            android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+    </application>
+</manifest>

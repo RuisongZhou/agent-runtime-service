@@ -1,0 +1,228 @@
+package dev.moss.runtime.resource
+
+import dev.moss.runtime.contract.HoldState
+import dev.moss.runtime.contract.wireValueOrNull
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.spi.ResourceSnapshot
+import java.io.IOException
+import java.util.UUID
+
+/** Who holds a resource. [sessionId] is the Agent session or an internal ID of a local connection. */
+data class Holder(val callerId: String, val sessionId: String)
+
+data class Hold(
+    val holdId: String,
+    val resourceId: String,
+    val holder: Holder,
+    val serviceId: String,
+    val packageName: String,
+    val state: HoldState,
+)
+
+sealed interface AcquireResult {
+    data class Granted(val holdId: String) : AcquireResult
+    data class Refused(val unconfirmed: Boolean) : AcquireResult
+}
+
+/**
+ * Coordinates exclusive resources. At any time a resource has one holder and at most one active
+ * operation. Every change is written to [store] inside the same critical section.
+ */
+class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetry) {
+    private class Record(
+        val hold: Hold,
+        /** Binding that owns the hold. Null for holds loaded from disk until the Service confirms them. */
+        val generation: Long?,
+        val confirmed: Boolean,
+        val updatedNanos: Long,
+        /** Registry change that last touched the record. */
+        val change: Long,
+    )
+
+    private val lock = Any()
+    private val records = LinkedHashMap<String, Record>()
+
+    /** Released hold IDs, so late callbacks and older snapshots cannot bring them back. */
+    private val released = object : LinkedHashMap<String, Unit>() {
+        override fun removeEldestEntry(eldest: Map.Entry<String, Unit>) = size > MAX_RELEASED
+    }
+
+    /** Services that must report before anything is granted, because the local record was lost. */
+    private val unreported = mutableSetOf<String>()
+    private var changes = 0L
+
+    init {
+        synchronized(lock) {
+            for (hold in store.initial.holds) records[hold.holdId] = Record(hold, null, confirmed = false, System.nanoTime(), 0)
+            save()
+        }
+    }
+
+    /** True when the stored record was missing or damaged and every declaring Service must be asked. */
+    val recordLost: Boolean = store.initial.lost
+
+    /**
+     * Atomically checks the resource and registers a new active hold. Throws [IOException] without
+     * granting anything when the hold cannot be recorded.
+     */
+    fun acquire(resourceId: String, holder: Holder, serviceId: String, packageName: String, generation: Long): AcquireResult =
+        synchronized(lock) {
+            refusal(resourceId, holder)?.let { return it }
+            val hold = Hold("hold-${UUID.randomUUID()}", resourceId, holder, serviceId, packageName, HoldState.ACTIVE)
+            put(hold, generation, confirmed = true)
+            try {
+                write()
+            } catch (e: IOException) {
+                records.remove(hold.holdId)
+                throw e
+            }
+            telemetry.event("hold_acquired", "hold" to hold.holdId, "resource" to resourceId, "service" to serviceId)
+            AcquireResult.Granted(hold.holdId)
+        }
+
+    /** Whether a request would be refused right now. Avoids binding a Service only to refuse the call. */
+    fun wouldRefuse(resourceId: String, holder: Holder): AcquireResult.Refused? = synchronized(lock) { refusal(resourceId, holder) }
+
+    private fun refusal(resourceId: String, holder: Holder): AcquireResult.Refused? {
+        if (unreported.isNotEmpty()) return AcquireResult.Refused(unconfirmed = true)
+        val current = records.values.filter { it.hold.resourceId == resourceId }
+        if (current.any { !it.confirmed }) return AcquireResult.Refused(unconfirmed = true)
+        val conflict = current.any { it.hold.holder != holder || it.hold.state == HoldState.ACTIVE }
+        return if (conflict) AcquireResult.Refused(unconfirmed = false) else null
+    }
+
+    /** The call was never dispatched. */
+    fun withdraw(holdId: String) = synchronized(lock) { remove(holdId, "withdrawn") }
+
+    /**
+     * Applies the hold state of a terminal callback. Returns false when the state was missing, in
+     * which case the hold stays active and has to be checked with the Service.
+     */
+    fun onTerminal(holdId: String, generation: Long, state: HoldState?): Boolean = synchronized(lock) {
+        val record = records[holdId]?.takeIf { it.generation == generation } ?: return true
+        when (state) {
+            HoldState.RELEASED -> remove(holdId, "terminal")
+            HoldState.RESERVED -> {
+                put(record.hold.copy(state = HoldState.RESERVED), generation, record.confirmed)
+                save()
+            }
+            HoldState.ACTIVE, null -> put(record.hold, generation, record.confirmed)
+        }
+        return state != null
+    }
+
+    /**
+     * A release reported after the terminal callback. The caller has checked that it came through the
+     * Service's current binding. Only the owner of a hold can release it.
+     */
+    fun onReleased(holdId: String, serviceId: String): Boolean = synchronized(lock) {
+        if (records[holdId]?.hold?.serviceId != serviceId) {
+            telemetry.event("hold_release_ignored", "hold" to holdId, "service" to serviceId)
+            return false
+        }
+        remove(holdId, "notified")
+        true
+    }
+
+    /** The holds of the Service can no longer be trusted. Returns false when it has none. */
+    fun markUnconfirmed(serviceId: String): Boolean = synchronized(lock) {
+        val affected = records.values.filter { it.hold.serviceId == serviceId }
+        for (record in affected) {
+            records[record.hold.holdId] = Record(record.hold, record.generation, confirmed = false, record.updatedNanos, record.change)
+        }
+        affected.isNotEmpty()
+    }
+
+    /** Marks the start of a check. Changes made after it win over the snapshot. */
+    fun beginCheck(): Long = synchronized(lock) { changes }
+
+    /**
+     * Replaces the holds of a Service with its ready snapshot. Holds changed after [since] keep their
+     * newer state, and released holds are not restored.
+     */
+    fun applySnapshot(serviceId: String, packageName: String, generation: Long, snapshot: ResourceSnapshot, since: Long) {
+        require(snapshot.ready) { "only a ready snapshot can be applied" }
+        synchronized(lock) {
+            val reported = snapshot.holds.orEmpty().filter { it.holdId != null }.associateBy { it.holdId }
+            for (record in records.values.filter { it.hold.serviceId == serviceId }) {
+                if (record.change <= since && record.hold.holdId !in reported) remove(record.hold.holdId, "checked", persist = false)
+            }
+            for ((holdId, item) in reported) {
+                val known = records[holdId]
+                if (holdId in released || (known != null && known.change > since)) continue
+                if (known != null && known.hold.serviceId != serviceId) continue
+                val state = wireValueOrNull<HoldState>(item.holdState)?.takeIf { it != HoldState.RELEASED } ?: HoldState.ACTIVE
+                val hold = known?.hold?.copy(state = state) ?: Hold(
+                    holdId, item.resourceId ?: continue, Holder(item.callerId ?: continue, item.sessionId ?: continue),
+                    serviceId, packageName, state,
+                )
+                put(hold, generation, confirmed = true)
+            }
+            unreported -= serviceId
+            save()
+        }
+    }
+
+    /** The host itself verified that the old operation is gone and cannot resume. */
+    fun clearVerified(serviceId: String) = synchronized(lock) {
+        records.values.filter { it.hold.serviceId == serviceId }.forEach { remove(it.hold.holdId, "host_verified", persist = false) }
+        unreported -= serviceId
+        save()
+    }
+
+    /** Requires a report from each of [serviceIds] before anything is granted. */
+    fun requireReports(serviceIds: Collection<String>) = synchronized(lock) { unreported += serviceIds }
+
+    /** An unreported Service left the catalog without any hold known for it. */
+    fun dropReport(serviceId: String) = synchronized(lock) { unreported -= serviceId }
+
+    fun holds(): List<Hold> = synchronized(lock) { records.values.map { it.hold } }
+
+    fun holdsOf(serviceId: String): List<Hold> = holds().filter { it.serviceId == serviceId }
+
+    fun needsCheck(serviceId: String): Boolean = synchronized(lock) {
+        serviceId in unreported || records.values.any { it.hold.serviceId == serviceId && !it.confirmed }
+    }
+
+    /** Services with holds that have not changed for [millis]. */
+    fun staleServices(millis: Long): Set<String> = synchronized(lock) {
+        val limit = System.nanoTime() - millis * 1_000_000
+        records.values.filter { it.updatedNanos < limit }.mapTo(mutableSetOf()) { it.hold.serviceId }
+    }
+
+    fun describe(): List<String> = synchronized(lock) {
+        records.values.map { "${it.hold.resourceId} ${it.hold.holdId} ${it.hold.serviceId} ${it.hold.state.wire} confirmed=${it.confirmed}" } +
+            unreported.map { "waiting for a report from $it" }
+    }
+
+    private fun put(hold: Hold, generation: Long, confirmed: Boolean) {
+        records[hold.holdId] = Record(hold, generation, confirmed, System.nanoTime(), ++changes)
+    }
+
+    private fun remove(holdId: String, cause: String, persist: Boolean = true) {
+        val record = records.remove(holdId) ?: return
+        changes++
+        released[holdId] = Unit
+        if (persist) save()
+        telemetry.event("hold_released", "hold" to holdId, "service" to record.hold.serviceId, "cause" to cause)
+    }
+
+    /** A stale file is safe: after a restart its holds are checked with their Services. */
+    private fun save() {
+        try {
+            write()
+        } catch (e: IOException) {
+            telemetry.failure("hold_record", e)
+        }
+    }
+
+    private fun write() {
+        val start = System.nanoTime()
+        store.save(records.values.map { it.hold })
+        telemetry.time("hold_record_write", System.nanoTime() - start)
+    }
+
+    private companion object {
+        const val MAX_RELEASED = 1024
+    }
+}

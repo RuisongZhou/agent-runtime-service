@@ -1,0 +1,112 @@
+package dev.moss.runtime
+
+import dev.moss.runtime.catalog.CatalogIssue
+import dev.moss.runtime.contract.string
+import dev.moss.runtime.contract.toSpi
+import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CatalogTest {
+    private fun JsonObject.services() = getValue("result").jsonObject.getValue("services").jsonArray.map { it.jsonObject }
+    private fun JsonObject.serviceIds() = services().map { it.string("serviceId") }
+    private fun JsonObject.revision() = getValue("result").jsonObject.string("catalogRevision")
+    private fun JsonObject.diagnostics() = getValue("result").jsonObject.getValue("diagnostics").jsonArray.map { it.jsonObject.string("code") }
+
+    @Test
+    fun installUpgradeAndRemovalTakeEffectWithoutARestart() {
+        val old = FakeService("svc", capability("read"))
+        Harness().use { harness ->
+            val client = harness.local()
+            val empty = client.discover().revision()
+            harness.install(old)
+            val installed = client.channel.revisions.poll(2, TimeUnit.SECONDS)
+            assertNotEquals(empty, installed)
+            assertEquals(listOf("svc"), client.discover().serviceIds())
+            val request = client.call("svc", "read")
+            old.next().complete()
+            assertEquals("ok", client.answer(request).status())
+
+            val newer = FakeService("svc", capability("read", version = "1.1"), capability("extra")).also { it.versionCode = 2 }
+            harness.install(newer)
+            assertNotNull(client.channel.revisions.poll(2, TimeUnit.SECONDS))
+            for (capability in listOf("read", "extra")) {
+                val call = client.call("svc", capability)
+                newer.next().complete()
+                assertEquals("ok", client.answer(call).status())
+            }
+
+            harness.install(FakeService("svc", capability("read")).also { it.versionCode = 3 })
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("svc", "extra")).code())
+            harness.uninstall(newer)
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("svc", "read")).code())
+            assertTrue(client.discover().serviceIds().isEmpty())
+        }
+    }
+
+    @Test
+    fun aMissedPackageEventIsFoundByARescanOrByTheNextBinding() {
+        val old = FakeService("svc", capability("read"))
+        Harness(old).use { harness ->
+            val client = harness.local()
+            client.discover()
+            val newer = FakeService("svc", capability("read"), capability("extra")).also { it.versionCode = 2 }
+            harness.installed[newer.packageName] = newer
+            assertEquals("the old catalog is still published", 1, client.discover().services().single()["capabilities"]!!.jsonArray.size)
+            val request = client.call("svc", "read")
+            newer.next().complete()
+            assertEquals("the binding notices the new version and resolves again", "ok", client.answer(request).status())
+            assertEquals(2, client.discover().services().single()["capabilities"]!!.jsonArray.size)
+
+            harness.installed.remove(newer.packageName)
+            assertTrue(client.discover("""{"refresh":true}""").serviceIds().isEmpty())
+        }
+    }
+
+    @Test
+    fun duplicatesConflictsAndRejectedPackagesAreIsolatedWithDiagnostics() {
+        val good = FakeService("good", capability("read"))
+        val one = FakeService("same", capability("read"), packageName = "pkg.one")
+        val two = FakeService("same", capability("read"), packageName = "pkg.two")
+        val liar = FakeService("liar", capability("read"))
+        liar.describe = { liar.entry().declaration.copy(serviceId = "someone").toSpi() }
+        Harness(good, one, two, liar).use { harness ->
+            harness.rejected["pkg.evil"] = CatalogIssue("pkg.evil", "S", null, null, CatalogIssue.Code.UNTRUSTED, "the signer is not trusted")
+            harness.core.catalog.refreshAll()
+            val client = harness.local()
+            val before = client.discover("""{"diagnostics":true}""")
+            assertEquals(listOf("good", "liar"), before.serviceIds())
+            assertEquals(setOf("DUPLICATE_SERVICE_ID", "UNTRUSTED"), before.diagnostics().toSet())
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("same", "read")).code())
+            assertEquals(0, one.binds.get() + two.binds.get())
+
+            assertEquals("not_started", client.answer(client.call("liar", "read")).execution())
+            eventually("the liar is isolated") { client.discover().serviceIds() == listOf("good") }
+            assertTrue("CONTRACT_CONFLICT" in client.discover("""{"diagnostics":true}""").diagnostics())
+
+            harness.uninstall(two)
+            assertTrue("same" in client.discover().serviceIds())
+            assertEquals("PERMISSION_DENIED", harness.guest().discover("""{"diagnostics":true}""").code())
+        }
+    }
+
+    @Test
+    fun aCapabilityTheRunningServiceLacksIsRefusedWhileOthersWork() {
+        val service = FakeService("svc", capability("read"), capability("extra"))
+        val full = service.describe
+        service.describe = { full().also { it.capabilities = it.capabilities.filter { c -> c.id == "read" }.toTypedArray() } }
+        Harness(service).use { harness ->
+            val client = harness.local()
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("svc", "extra")).code())
+            val request = client.call("svc", "read")
+            service.next().complete()
+            assertEquals("ok", client.answer(request).status())
+        }
+    }
+}

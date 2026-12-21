@@ -1,0 +1,81 @@
+package dev.moss.runtime.client
+
+import android.os.RemoteException
+import dev.moss.runtime.api.IAgentRuntime
+import dev.moss.runtime.api.IRuntimeClientCallback
+import dev.moss.runtime.api.IRuntimeConnection
+import dev.moss.runtime.api.IRuntimeEventReceiver
+import dev.moss.runtime.contract.BoundedJson
+import dev.moss.runtime.contract.ContractVersion
+import dev.moss.runtime.contract.EnvelopeCodec
+import dev.moss.runtime.contract.Hello
+import dev.moss.runtime.contract.Operation
+import dev.moss.runtime.contract.Welcome
+import dev.moss.runtime.contract.string
+import dev.moss.runtime.contract.toUtf8
+import kotlinx.serialization.json.JsonObject
+
+/** The Runtime refused the connection. */
+class ConnectionRefusedException(val code: String, message: String) : Exception(message)
+
+/** One generation of the connection. Never reused after it was lost. */
+internal class RuntimeConnection private constructor(private val remote: IRuntimeConnection, val welcome: Welcome) {
+    interface Receiver {
+        fun onResponse(message: ByteArray)
+        fun onProgress(message: JsonObject)
+        fun onEvent(message: JsonObject)
+        fun onSubscriptionClosed(message: JsonObject)
+        fun onCatalogChanged(revision: String)
+    }
+
+    /** Throws [RemoteException] when the request was not delivered. */
+    fun send(operation: Operation, message: ByteArray) = when (operation) {
+        Operation.DISCOVER -> remote.discover(message)
+        Operation.CALL -> remote.call(message)
+        Operation.GET_HEALTH -> remote.getHealth(message)
+        Operation.CANCEL -> remote.cancel(message)
+    }
+
+    fun acknowledge(serviceId: String, subscriptionId: String, count: Int) = ignoringLoss { remote.ackEvents(serviceId, subscriptionId, count) }
+
+    fun close() = ignoringLoss { remote.close() }
+
+    private inline fun ignoringLoss(action: () -> Unit) {
+        try {
+            action()
+        } catch (e: RemoteException) {
+            // The connection is gone, which ends everything it carried.
+        }
+    }
+
+    companion object {
+        /** Blocks for one Binder round trip. */
+        fun open(runtime: IAgentRuntime, clientName: String, receiver: Receiver): RuntimeConnection {
+            val callback = object : IRuntimeClientCallback.Stub() {
+                override fun onResponse(response: ByteArray) = receiver.onResponse(response)
+                override fun onProgress(progress: ByteArray) = receiver.onProgress(BoundedJson.parseObject(progress))
+                override fun onCatalogChanged(catalogRevision: String) = receiver.onCatalogChanged(catalogRevision)
+            }
+            val events = object : IRuntimeEventReceiver.Stub() {
+                override fun onEvent(event: ByteArray) = receiver.onEvent(BoundedJson.parseObject(event))
+                override fun onSubscriptionClosed(notice: ByteArray) = receiver.onSubscriptionClosed(BoundedJson.parseObject(notice))
+            }
+            val hello = Hello(listOf(ContractVersion.PROTOCOL), clientName).toJson().toUtf8()
+            val result = runtime.connect(hello, callback, events)
+            val connection = result.connection
+            if (connection == null) {
+                val error = EnvelopeCodec.decodeResponse(result.message).error!!
+                throw ConnectionRefusedException(error.code, error.message ?: error.code)
+            }
+            return RuntimeConnection(connection, Welcome.fromJson(BoundedJson.parseObject(result.message)))
+        }
+    }
+}
+
+internal data class StreamKey(val serviceId: String, val subscriptionId: String) {
+    companion object {
+        fun of(message: JsonObject): StreamKey? {
+            return StreamKey(message.string("serviceId") ?: return null, message.string("subscriptionId") ?: return null)
+        }
+    }
+}

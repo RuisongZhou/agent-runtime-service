@@ -1,0 +1,36 @@
+# 对上协议
+
+Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`IAgentRuntime`）传递封套的 UTF-8 字节，Guest 经任意可靠字节流传递帧。`fixtures/` 是 Kotlin 与 Rust 两侧共用的样例，两边的单元测试都读取它。
+
+## 帧
+
+每帧是 4 字节大端长度加一个 UTF-8 JSON 对象 `{"type": ..., "body": {...}}`，JSON 最大 260 KiB，单个封套最大 256 KiB。长度非法、JSON 损坏或缺少 `type`、`body` 时关闭连接。未知 `type` 忽略。
+
+| type | 方向 | body |
+|---|---|---|
+| `guest` | 网关 → Runtime | `guestId`。只在宿主网关接入时作为首帧，由宿主侧组件担保 |
+| `hello` | 客户端 → Runtime | `protocolVersions`、`client` |
+| `welcome` | Runtime → 客户端 | `protocolVersion`、`instanceId`、`buildId`、`catalogRevision`、`maxInFlight`、`maxMessageBytes`、`time` |
+| `discover`、`call`、`getHealth`、`cancel` | 客户端 → Runtime | 请求封套 |
+| `response` | Runtime → 客户端 | 响应封套 |
+| `progress` | Runtime → 客户端 | `requestId`、`sequence`、`payload`，可能丢弃 |
+| `event` | Runtime → 客户端 | `serviceId`、`subscriptionId`、`sequence`、可选 `cursor`、`payload` |
+| `ackEvents` | 客户端 → Runtime | `serviceId`、`subscriptionId`、`count` |
+| `subscriptionClosed` | Runtime → 客户端 | `serviceId`、`subscriptionId`、`reason`、`lastSequence` |
+| `catalogChanged` | Runtime → 客户端 | `catalogRevision` |
+| `ping`、`pong` | 双向 | 空对象 |
+| `goodbye` | 双向 | `reason`，拒绝连接时带 `code` |
+
+连接的发起方不影响协议角色。宿主主动连到虚拟机时，仍由虚拟机一侧先发 `hello`。
+
+## 时间
+
+`deadline` 是宿主时钟下的绝对时间。虚拟机时钟可能与宿主不同，客户端用 `welcome.time` 加本地单调时钟的流逝时间换算。
+
+## 事件流控
+
+每个订阅各有一个窗口，未确认的事件最多 16 条。客户端处理完一条后发 `ackEvents`。窗口满时 Runtime 最多再缓冲 64 条或 256 KiB，超出后以 `SLOW_CONSUMER` 结束该订阅，其他订阅和调用不受影响。序号出现缺口说明事件丢失，调用方重新读取当前状态。
+
+## 重启与断连
+
+`instanceId` 变化表示 Runtime 已重启，目录、Schema 缓存和订阅全部失效。断连时已发出的调用按 `unknown` 处理，尚未发出的按 `error` 加 `not_started` 处理，客户端和 Bridge 都不自动重发。

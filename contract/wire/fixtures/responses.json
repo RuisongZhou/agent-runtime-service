@@ -1,0 +1,11 @@
+[
+  {"name": "ok", "message": {"requestId": "req-101", "status": "ok", "result": {"encoding": "application/json", "data": {"text": "示例文字"}}}},
+  {"name": "accepted", "message": {"requestId": "req-102", "status": "accepted", "jobRef": {"serviceId": "memory", "jobId": "job-82", "queryCapability": "index.getJob"}}},
+  {"name": "unknown", "message": {"requestId": "req-104", "status": "unknown", "error": {"code": "DEADLINE_EXCEEDED", "message": "派发后未取得确定回执"}}},
+  {"name": "not started", "message": {"requestId": "req-106", "status": "error", "error": {"code": "RESOURCE_BUSY", "execution": "not_started"}}},
+  {"name": "partial with result", "message": {"requestId": "req-107", "status": "error", "error": {"code": "IMPORT_FAILED", "execution": "partial"}, "result": {"encoding": "application/json", "data": {"items": [{"id": "a", "status": "ok"}, {"id": "b", "status": "error"}]}}}},
+  {"name": "unknown impact stays absent", "message": {"requestId": "req-108", "status": "error", "error": {"code": "IMPORT_FAILED"}}},
+  {"name": "accepted without job", "invalid": true, "message": {"requestId": "req-1", "status": "accepted"}},
+  {"name": "execution on unknown", "invalid": true, "message": {"requestId": "req-1", "status": "unknown", "error": {"code": "X", "execution": "not_started"}}},
+  {"name": "error without error body", "invalid": true, "message": {"requestId": "req-1", "status": "error"}}
+]

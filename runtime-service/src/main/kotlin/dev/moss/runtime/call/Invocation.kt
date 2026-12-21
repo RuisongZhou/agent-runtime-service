@@ -1,0 +1,45 @@
+package dev.moss.runtime.call
+
+import dev.moss.runtime.binding.BoundService
+import dev.moss.runtime.catalog.CatalogEntry
+import dev.moss.runtime.connection.ClientConnection
+import dev.moss.runtime.contract.CapabilityDeclaration
+import dev.moss.runtime.contract.RequestBody
+import dev.moss.runtime.contract.RuntimeRequest
+import java.util.concurrent.ScheduledFuture
+
+/**
+ * One call in flight. Guarded by its own monitor, which is also held while the request is handed to
+ * the Service so that a cancellation can never overtake it.
+ */
+class Invocation(
+    val id: String,
+    val connection: ClientConnection,
+    val request: RuntimeRequest,
+    val call: RequestBody.Call,
+) {
+    enum class Phase {
+        /** Nothing has been sent. The platform can end the call with certainty. */
+        PENDING,
+
+        /** The Service may have acted. Only its answer is authoritative. */
+        DISPATCHED,
+
+        /** The caller has its answer. A late terminal callback may still update the hold. */
+        SETTLED,
+    }
+
+    var phase = Phase.PENDING
+    var entry: CatalogEntry? = null
+    var capability: CapabilityDeclaration? = null
+    var bound: BoundService? = null
+    var holdId: String? = null
+
+    /** Set by the first terminal callback. Later ones are ignored. */
+    var terminalSeen = false
+    var timer: ScheduledFuture<*>? = null
+    val startedNanos = System.nanoTime()
+    var dispatchedNanos = 0L
+    var progressWindowNanos = 0L
+    var progressInWindow = 0
+}

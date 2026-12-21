@@ -1,0 +1,204 @@
+package dev.moss.runtime.event
+
+import dev.moss.runtime.RuntimeConfig
+import dev.moss.runtime.connection.ClientConnection
+import dev.moss.runtime.contract.BoundedJson
+import dev.moss.runtime.contract.ContractLimits
+import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.MalformedJsonException
+import dev.moss.runtime.contract.Payload
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.spi.ServiceEvent
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * Forwards business events to the connection that subscribed.
+ *
+ * Each subscription has its own window of unacknowledged events and its own bounded buffer. When the
+ * buffer overflows only that subscription ends. Events are never dropped silently.
+ */
+class EventHub(
+    private val config: RuntimeConfig,
+    private val telemetry: Telemetry,
+    /** Asks the Service to stop a subscription nobody listens to any more. */
+    private val abandon: (Owner) -> Unit,
+) {
+    data class Key(val serviceId: String, val subscriptionId: String)
+
+    /** Everything needed to stop the subscription at the Service. */
+    data class Owner(
+        val key: Key,
+        val generation: Long,
+        val callerId: String,
+        val sessionId: String?,
+        val projectId: String?,
+        val requestId: String,
+    )
+
+    private class Subscription(val owner: Owner, val connection: ClientConnection) {
+        val buffer = ArrayDeque<Pair<JsonObject, Int>>()
+        var bufferedBytes = 0
+        var unacknowledged = 0
+        var lastSequence = 0L
+
+        /** Events wait until the subscriber has been told the subscription ID. */
+        var active = false
+
+        /** Set once the Service ended the subscription. Buffered events are delivered first. */
+        var endReason: String? = null
+    }
+
+    private class Early(val generation: Long, val event: ServiceEvent, val nanos: Long)
+
+    private val lock = Any()
+    private val subscriptions = HashMap<Key, Subscription>()
+    private val early = ArrayDeque<Pair<Key, Early>>()
+
+    /**
+     * Starts tracking a subscription. Events are buffered until [activate]. Returns a reason when the
+     * subscription cannot be tracked.
+     */
+    fun register(owner: Owner, connection: ClientConnection): String? {
+        synchronized(lock) {
+            if (!connection.open) return "the subscriber is gone"
+            val existing = subscriptions[owner.key]
+            if (existing != null && existing.connection !== connection) return "the subscription ID is already in use"
+            if (existing == null && subscriptions.values.count { it.connection === connection } >= config.maxSubscriptionsPerConnection) {
+                return "too many subscriptions on this connection"
+            }
+            subscriptions[owner.key] = Subscription(owner, connection)
+            val pending = early.filter { it.first == owner.key && it.second.generation == owner.generation }.map { it.second }
+            early.removeAll { it.first == owner.key }
+            pending.forEach { onEvent(owner.key.serviceId, it.generation, it.event) }
+        }
+        telemetry.event("subscription_opened", "service" to owner.key.serviceId, "request" to owner.requestId)
+        return null
+    }
+
+    /** The subscriber knows the subscription now. */
+    fun activate(key: Key) {
+        synchronized(lock) {
+            val subscription = subscriptions[key] ?: return
+            subscription.active = true
+            drain(subscription)
+        }
+    }
+
+    fun onEvent(serviceId: String, generation: Long, event: ServiceEvent) {
+        val key = Key(serviceId, event.subscriptionId ?: return)
+        synchronized(lock) {
+            val subscription = subscriptions[key]
+            if (subscription == null || subscription.owner.generation != generation) {
+                // The terminal callback travels on another Binder object and may arrive after the first events.
+                keepEarly(key, Early(generation, event, System.nanoTime()))
+                return
+            }
+            if (subscription.endReason != null) return
+            subscription.lastSequence = event.sequence
+            val hasData = event.data != null && event.data.isNotEmpty()
+            if (hasData || event.endReason == null) {
+                val message = encode(key, event)
+                if (message == null) {
+                    end(subscription, "INVALID_EVENT")
+                    abandon(subscription.owner)
+                    return
+                }
+                subscription.buffer.addLast(message to event.data.size)
+                subscription.bufferedBytes += event.data.size
+            }
+            subscription.endReason = event.endReason
+            drain(subscription)
+            val overflow = subscription.buffer.size > config.eventBufferPerSubscription ||
+                subscription.bufferedBytes > config.eventBufferBytesPerSubscription
+            if (overflow) {
+                end(subscription, "SLOW_CONSUMER")
+                abandon(subscription.owner)
+            }
+        }
+    }
+
+    fun acknowledge(connection: ClientConnection, key: Key, count: Int) {
+        synchronized(lock) {
+            val subscription = subscriptions[key]?.takeIf { it.connection === connection } ?: return
+            subscription.unacknowledged = (subscription.unacknowledged - count.coerceAtLeast(0)).coerceAtLeast(0)
+            drain(subscription)
+        }
+    }
+
+    /** The subscriber is gone: free its buffers and stop the sources. */
+    fun closeConnection(connection: ClientConnection) {
+        val closed = synchronized(lock) {
+            subscriptions.values.filter { it.connection === connection }.onEach { subscriptions.remove(it.owner.key) }
+        }
+        closed.forEach { abandon(it.owner) }
+    }
+
+    /** The Service or this version of it is gone. */
+    fun closeGeneration(generation: Long, reason: String) {
+        synchronized(lock) {
+            subscriptions.values.filter { it.owner.generation == generation }.forEach { end(it, reason) }
+            early.removeAll { it.second.generation == generation }
+        }
+    }
+
+    /** Ends one subscription from the platform side, for example when its events exceed the limits. */
+    fun closeKey(key: Key, reason: String) {
+        synchronized(lock) {
+            val subscription = subscriptions[key] ?: return
+            end(subscription, reason)
+            abandon(subscription.owner)
+        }
+    }
+
+    fun size(): Int = synchronized(lock) { subscriptions.size }
+
+    private fun drain(subscription: Subscription) {
+        if (!subscription.active) return
+        while (subscription.unacknowledged < config.eventWindow) {
+            val (message, bytes) = subscription.buffer.removeFirstOrNull() ?: break
+            subscription.bufferedBytes -= bytes
+            subscription.unacknowledged++
+            subscription.connection.channel.event(message)
+        }
+        val reason = subscription.endReason
+        if (reason != null && subscription.buffer.isEmpty()) end(subscription, reason)
+    }
+
+    private fun end(subscription: Subscription, reason: String) {
+        subscriptions.remove(subscription.owner.key)
+        telemetry.event("subscription_closed", "service" to subscription.owner.key.serviceId, "request" to subscription.owner.requestId, "reason" to reason)
+        subscription.connection.channel.subscriptionClosed(buildJsonObject {
+            put("serviceId", subscription.owner.key.serviceId)
+            put("subscriptionId", subscription.owner.key.subscriptionId)
+            put("reason", reason)
+            put("lastSequence", subscription.lastSequence)
+        })
+    }
+
+    private fun keepEarly(key: Key, item: Early) {
+        val limit = System.nanoTime() - config.earlyEventMillis * 1_000_000
+        early.removeAll { it.second.nanos < limit }
+        // Beyond the buffer the sequence gap tells the subscriber that something is missing.
+        if (early.size >= config.earlyEventBuffer) telemetry.count("early_event_dropped") else early.addLast(key to item)
+    }
+
+    private fun encode(key: Key, event: ServiceEvent): JsonObject? {
+        val data = event.data ?: return null
+        if (event.encoding != ContractNames.ENCODING_JSON) return null
+        val content = try {
+            if (data.isEmpty()) JsonNull else BoundedJson.parse(data, ContractLimits.MAX_EVENT_BYTES)
+        } catch (e: MalformedJsonException) {
+            return null
+        }
+        return buildJsonObject {
+            put("serviceId", key.serviceId)
+            put("subscriptionId", key.subscriptionId)
+            put("sequence", event.sequence)
+            event.cursor?.let { put("cursor", it) }
+            put("payload", Payload(event.encoding, content).toJson())
+        }
+    }
+}

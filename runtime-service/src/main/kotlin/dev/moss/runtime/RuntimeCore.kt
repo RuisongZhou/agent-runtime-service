@@ -1,0 +1,463 @@
+package dev.moss.runtime
+
+import android.os.RemoteException
+import dev.moss.runtime.binding.BindOutcome
+import dev.moss.runtime.binding.BindingState
+import dev.moss.runtime.binding.BoundService
+import dev.moss.runtime.binding.ServiceBinder
+import dev.moss.runtime.binding.ServiceBinding
+import dev.moss.runtime.binding.SyncLane
+import dev.moss.runtime.call.CallRouter
+import dev.moss.runtime.catalog.Catalog
+import dev.moss.runtime.catalog.CatalogEntry
+import dev.moss.runtime.catalog.CatalogIssue
+import dev.moss.runtime.catalog.PackageScanner
+import dev.moss.runtime.connection.ClientChannel
+import dev.moss.runtime.connection.ClientConnection
+import dev.moss.runtime.contract.CancelTarget
+import dev.moss.runtime.contract.CapabilityDeclaration
+import dev.moss.runtime.contract.ContractLimits
+import dev.moss.runtime.contract.ContractVersion
+import dev.moss.runtime.contract.DescriptorCheck
+import dev.moss.runtime.contract.EnvelopeCodec
+import dev.moss.runtime.contract.ErrorCodes
+import dev.moss.runtime.contract.HealthStatus
+import dev.moss.runtime.contract.Hello
+import dev.moss.runtime.contract.InvalidEnvelopeException
+import dev.moss.runtime.contract.Operation
+import dev.moss.runtime.contract.RequestBody
+import dev.moss.runtime.contract.RuntimeRequest
+import dev.moss.runtime.contract.RuntimeResponse
+import dev.moss.runtime.contract.Welcome
+import dev.moss.runtime.contract.toUtf8
+import dev.moss.runtime.contract.wireValueOrNull
+import dev.moss.runtime.event.EventHub
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Caller
+import dev.moss.runtime.policy.CallerPolicy
+import dev.moss.runtime.resource.HoldReconciler
+import dev.moss.runtime.resource.HoldRegistry
+import dev.moss.runtime.resource.HoldStore
+import dev.moss.runtime.resource.HostHoldVerifier
+import dev.moss.runtime.spi.IRuntimeControlCallback
+import dev.moss.runtime.spi.IRuntimeEventCallback
+import dev.moss.runtime.spi.ServiceEvent
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/** Everything the core needs from the platform it runs on. */
+class RuntimePlatform(
+    val scanner: PackageScanner,
+    val binder: ServiceBinder,
+    val holdStore: HoldStore,
+    val buildId: String,
+    /** UID of the process whose Binder call is being handled. */
+    val callingUid: () -> Int,
+    val policy: CallerPolicy = CallerPolicy.ADMITTED,
+    val holdVerifier: HostHoldVerifier = HostHoldVerifier { false },
+)
+
+/** The single RuntimeService instance of the host, independent of transports and Android components. */
+class RuntimeCore(
+    private val platform: RuntimePlatform,
+    private val telemetry: Telemetry,
+    private val config: RuntimeConfig = RuntimeConfig(),
+) : AutoCloseable {
+    val instanceId: String = UUID.randomUUID().toString()
+
+    private val threads = RuntimeThreads { telemetry.failure("task", it) }
+    private val generations = AtomicLong()
+    private val connections = ConcurrentHashMap<Long, ClientConnection>()
+    private val bindings = HashMap<String, ServiceBinding>()
+
+    /** Set once the first catalog is published and holds of the previous process are being checked. */
+    @Volatile
+    private var recovered = false
+
+    val catalog = Catalog(platform.scanner, threads.catalog, telemetry, instanceId)
+    private val holds = HoldRegistry(platform.holdStore, telemetry)
+    private val reconciler = HoldReconciler(holds, threads, config, telemetry, platform.holdVerifier) { serviceId ->
+        catalog.snapshot.entries[serviceId]?.let(::bindingOf)
+    }
+    private val events = EventHub(config, telemetry) { router.cancelSubscription(it) }
+    private val router: CallRouter = CallRouter(
+        config, threads, telemetry, catalog, platform.policy, holds, reconciler, events, ::bindingOf, platform.callingUid,
+    )
+
+    fun start() {
+        catalog.onChange = ::onCatalogChange
+        catalog.refreshAll()
+        catalog.afterRefresh(::recoverHolds)
+        threads.every(config.catalogRescanMillis) { catalog.refreshAll() }
+        threads.every(config.holdStaleMillis) { holds.staleServices(config.holdStaleMillis).forEach(reconciler::checkRoutine) }
+        telemetry.event("runtime_started", "instance" to instanceId, "build" to platform.buildId)
+    }
+
+    /** After a restart only Services named in the record are contacted, unless the record itself was lost. */
+    private fun recoverHolds() {
+        val affected = if (holds.recordLost) {
+            catalog.snapshot.entries.values
+                .filter { entry -> entry.declaration.capabilities.any { it.exclusiveResource != null } }
+                .map { it.serviceId }
+                .also(holds::requireReports)
+        } else {
+            holds.holds().map { it.serviceId }.distinct()
+        }
+        if (affected.isNotEmpty()) telemetry.event("hold_recovery", "services" to affected.size, "record_lost" to holds.recordLost)
+        affected.forEach(reconciler::checkUncertain)
+        recovered = true
+    }
+
+    /** Runs [action] later without blocking the caller. For channels that have to retry a delivery. */
+    fun after(millis: Long, action: () -> Unit) {
+        threads.after(millis, action = action)
+    }
+
+    // Connections
+
+    sealed interface ConnectResult {
+        class Connected(val connection: ClientConnection, val welcome: Welcome) : ConnectResult
+        class Refused(val code: String, val message: String) : ConnectResult
+    }
+
+    fun connect(hello: Hello, caller: Caller, channel: ClientChannel): ConnectResult {
+        if (ContractVersion.PROTOCOL !in hello.protocolVersions) {
+            return ConnectResult.Refused(ErrorCodes.UNSUPPORTED_PROTOCOL, "supported protocol versions: ${ContractVersion.PROTOCOL}")
+        }
+        if (connections.size >= config.maxConnections) {
+            return ConnectResult.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connections")
+        }
+        val connection = ClientConnection(generations.incrementAndGet(), caller, channel, instanceId)
+        connections[connection.generation] = connection
+        telemetry.event("connected", "caller" to caller.callerId, "connection" to connection.generation)
+        val welcome = Welcome(
+            ContractVersion.PROTOCOL, instanceId, platform.buildId, catalog.snapshot.revision,
+            config.maxInFlightPerConnection, Instant.now(),
+        )
+        return ConnectResult.Connected(connection, welcome)
+    }
+
+    fun disconnect(connection: ClientConnection, reason: String) {
+        if (!connection.markClosed()) return
+        connections.remove(connection.generation)
+        telemetry.event("disconnected", "caller" to connection.caller.callerId, "connection" to connection.generation, "reason" to reason)
+        connection.channel.close(reason)
+        threads.control.execute {
+            router.onConnectionClosed(connection)
+            events.closeConnection(connection)
+        }
+    }
+
+    // Requests. These methods only hand over to a pool and are safe to call from Binder threads.
+
+    fun submit(connection: ClientConnection, operation: Operation, message: ByteArray) =
+        submit(connection, operation) { EnvelopeCodec.decodeRequest(operation, message) }
+
+    fun submit(connection: ClientConnection, operation: Operation, message: JsonObject) =
+        submit(connection, operation) { EnvelopeCodec.decodeRequest(operation, message) }
+
+    private fun submit(connection: ClientConnection, operation: Operation, decode: () -> RuntimeRequest) {
+        if (!connection.open) return
+        // Discovery can wait for a rescan and calls can be plentiful. Neither may delay a cancellation.
+        val pool = if (operation == Operation.CANCEL) threads.control else threads.calls
+        try {
+            pool.execute { decoded(connection, decode) { handle(connection, it) } }
+        } catch (e: RejectedExecutionException) {
+            telemetry.count("entry_rejected")
+            decoded(connection, decode) {
+                connection.respond(RuntimeResponse.notStarted(it.requestId, ErrorCodes.RESOURCE_EXHAUSTED, "the platform is busy"))
+            }
+        }
+    }
+
+    private inline fun decoded(connection: ClientConnection, decode: () -> RuntimeRequest, action: (RuntimeRequest) -> Unit) {
+        val request = try {
+            decode()
+        } catch (e: InvalidEnvelopeException) {
+            telemetry.count("result.${e.code}")
+            connection.respond(RuntimeResponse.notStarted(e.requestId, e.code, e.message!!))
+            return
+        }
+        action(request)
+    }
+
+    private fun handle(connection: ClientConnection, request: RuntimeRequest) {
+        if (!recovered) {
+            // Nothing is answered from an empty catalog or before old holds are known.
+            catalog.afterRefresh { threads.control.execute { handle(connection, request) } }
+            return
+        }
+        when (val body = request.body) {
+            is RequestBody.Call -> router.call(connection, request, body)
+            is RequestBody.Discover -> control(connection, request) { reply -> discover(connection.caller, request, body, reply) }
+            is RequestBody.GetHealth -> control(connection, request) { reply -> health(connection.caller, request, body, reply) }
+            is RequestBody.Cancel -> control(connection, request) { reply -> cancel(connection, request, body, reply) }
+        }
+    }
+
+    /** Bounds control operations per connection and answers each exactly once, at the deadline at the latest. */
+    private fun control(connection: ClientConnection, request: RuntimeRequest, action: ((RuntimeResponse) -> Unit) -> Unit) {
+        val remaining = request.deadline.toEpochMilli() - Instant.now().toEpochMilli()
+        if (remaining <= 0) {
+            connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline has passed"))
+            return
+        }
+        if (connection.controlOperations.incrementAndGet() > config.maxControlPerConnection) {
+            connection.controlOperations.decrementAndGet()
+            connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.RESOURCE_EXHAUSTED, "too many control operations"))
+            return
+        }
+        val answered = AtomicBoolean()
+        val reply = { response: RuntimeResponse ->
+            if (answered.compareAndSet(false, true)) {
+                connection.controlOperations.decrementAndGet()
+                connection.respond(response)
+            }
+        }
+        val timer = threads.after(remaining.coerceAtMost(config.maxCallMillis)) {
+            reply(RuntimeResponse.unknown(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "no result was received before the deadline"))
+        }
+        action { response ->
+            timer.cancel(false)
+            reply(response)
+        }
+    }
+
+    // Discovery
+
+    private fun discover(caller: Caller, request: RuntimeRequest, query: RequestBody.Discover, reply: (RuntimeResponse) -> Unit) {
+        if (query.diagnostics && !caller.diagnostics) {
+            return reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.PERMISSION_DENIED, "diagnostics are not available to this caller"))
+        }
+        if (query.refresh || catalog.ageMillis() > config.catalogMaxAgeMillis) catalog.refreshAll()
+        // Also waits for package changes that were reported but not published yet.
+        catalog.afterRefresh { reply(describeCatalog(caller, request.requestId, query)) }
+    }
+
+    private fun describeCatalog(caller: Caller, requestId: String, query: RequestBody.Discover): RuntimeResponse {
+        val snapshot = catalog.snapshot
+        val result = buildJsonObject {
+            put("catalogRevision", snapshot.revision)
+            put("services", buildJsonArray {
+                for (entry in snapshot.entries.values) {
+                    if (query.serviceId != null && query.serviceId != entry.serviceId) continue
+                    val visible = entry.declaration.capabilities.filter {
+                        (query.capabilityId == null || query.capabilityId == it.id) &&
+                            platform.policy.allows(caller, Operation.DISCOVER, entry, it)
+                    }
+                    if (visible.isNotEmpty()) add(describeService(entry, visible, query.detail))
+                }
+            })
+            if (query.diagnostics) put("diagnostics", buildJsonArray { snapshot.issues.forEach { add(describeIssue(it)) } })
+        }
+        val response = RuntimeResponse.ok(requestId, result)
+        val size = EnvelopeCodec.encodeResponse(response).toUtf8().size
+        if (size <= ContractLimits.MAX_MESSAGE_BYTES) return response
+        return RuntimeResponse.notStarted(requestId, ErrorCodes.RESPONSE_TOO_LARGE, "narrow the filter or ask for a summary")
+    }
+
+    private fun describeService(entry: CatalogEntry, visible: List<CapabilityDeclaration>, detail: Boolean) = buildJsonObject {
+        put("serviceId", entry.serviceId)
+        put("serviceVersion", entry.declaration.serviceVersion)
+        put("name", entry.declaration.name)
+        entry.declaration.description?.let { put("description", it) }
+        put("capabilities", buildJsonArray { visible.forEach { add(if (detail) it.detail() else it.summary()) } })
+    }
+
+    private fun describeIssue(issue: CatalogIssue) = buildJsonObject {
+        put("package", issue.packageName)
+        put("component", issue.component)
+        issue.serviceId?.let { put("serviceId", it) }
+        issue.capabilityId?.let { put("capabilityId", it) }
+        put("code", issue.code.name)
+        put("reason", issue.reason)
+    }
+
+    // Health
+
+    private fun health(caller: Caller, request: RuntimeRequest, body: RequestBody.GetHealth, reply: (RuntimeResponse) -> Unit) {
+        val entry = catalog.snapshot.entries[body.serviceId]?.takeIf { platform.policy.allows(caller, Operation.GET_HEALTH, it, null) }
+        val binding = entry?.let(::bindingOf)
+        if (binding == null) {
+            return reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.CAPABILITY_UNAVAILABLE, "${body.serviceId} is not available"))
+        }
+        fun answer(fill: JsonObjectBuilder.() -> Unit) = reply(RuntimeResponse.ok(request.requestId, buildJsonObject {
+            put("serviceId", body.serviceId)
+            put("bindingState", binding.state().wire)
+            // The caller is reading this over its own connection.
+            put("connectionState", "connected")
+            fill()
+            reconciler.suspension(body.serviceId)?.let { put("exclusiveSuspended", it) }
+        }))
+        binding.whenBound { outcome ->
+            when (outcome) {
+                is BindOutcome.Failed -> answer {
+                    put("serviceHealth", "unknown")
+                    put("detail", outcome.message)
+                }
+                is BindOutcome.Ready -> binding.health { result ->
+                    when (result) {
+                        is SyncLane.Outcome.Failed -> answer {
+                            put("serviceHealth", "unknown")
+                            put("detail", result.reason)
+                        }
+                        is SyncLane.Outcome.Done -> answer {
+                            put("serviceHealth", wireValueOrNull<HealthStatus>(result.value?.status)?.wire ?: "unknown")
+                            result.value?.detail?.let { put("detail", it.take(256)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cancellation
+
+    private fun cancel(connection: ClientConnection, request: RuntimeRequest, body: RequestBody.Cancel, reply: (RuntimeResponse) -> Unit) {
+        val finish = { accepted: Boolean, reason: String? ->
+            telemetry.event("cancel_answered", "request" to request.requestId, "accepted" to accepted, "reason" to reason)
+            reply(RuntimeResponse.ok(request.requestId, buildJsonObject {
+                put("cancelAccepted", accepted)
+                reason?.let { put("reason", it) }
+            }))
+        }
+        when (val target = body.target) {
+            is CancelTarget.Request -> router.cancelCall(connection, request, target.requestId, finish)
+            is CancelTarget.Job -> {
+                val entry = catalog.snapshot.entries[target.job.serviceId]
+                    ?.takeIf { platform.policy.allows(connection.caller, Operation.CANCEL, it, null) }
+                val binding = entry?.let(::bindingOf)
+                    ?: return reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.CAPABILITY_UNAVAILABLE, "${target.job.serviceId} is not available"))
+                binding.whenBound { outcome ->
+                    when (outcome) {
+                        is BindOutcome.Failed -> reply(RuntimeResponse.notStarted(request.requestId, outcome.code, outcome.message))
+                        // Ownership of the job is checked by the Service.
+                        is BindOutcome.Ready -> router.forwardCancel(
+                            outcome.bound, router.cancelRequest(connection, request) { jobId = target.job.jobId }, finish,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun acknowledgeEvents(connection: ClientConnection, serviceId: String, subscriptionId: String, count: Int) =
+        events.acknowledge(connection, EventHub.Key(serviceId, subscriptionId), count)
+
+    // Bindings
+
+    /** The binding of an entry that is still in the catalog. An outdated entry has none. */
+    private fun bindingOf(entry: CatalogEntry): ServiceBinding? = synchronized(bindings) {
+        bindings[entry.serviceId]?.takeIf { it.entry == entry }?.let { return it }
+        if (catalog.snapshot.entries[entry.serviceId] != entry) return null
+        ServiceBinding(entry, platform.binder, threads, config, telemetry, generations, { platform.scanner.isCurrent(it.identity) }, bindingEvents)
+            .also { bindings[entry.serviceId] = it }
+    }
+
+    private val bindingEvents = object : ServiceBinding.Events {
+        override fun callbacks(entry: CatalogEntry, generation: Long, eventLane: Executor): Pair<IRuntimeControlCallback, IRuntimeEventCallback> {
+            val pending = AtomicInteger()
+            val control = object : IRuntimeControlCallback.Stub() {
+                override fun onResourceReleased(holdId: String?) {
+                    if (holdId == null || platform.callingUid() != entry.identity.uid) return
+                    threads.control.execute { onResourceReleased(entry, generation, holdId) }
+                }
+            }
+            val eventCallback = object : IRuntimeEventCallback.Stub() {
+                override fun onEvent(event: ServiceEvent) {
+                    if (platform.callingUid() != entry.identity.uid) return
+                    if (pending.incrementAndGet() > config.maxPendingEventsPerService) {
+                        pending.decrementAndGet()
+                        telemetry.count("event_overflow")
+                        event.subscriptionId?.let { id -> threads.control.execute { events.closeKey(EventHub.Key(entry.serviceId, id), "EVENT_OVERFLOW") } }
+                        return
+                    }
+                    eventLane.execute {
+                        try {
+                            if (isCurrent(entry, generation)) events.onEvent(entry.serviceId, generation, event)
+                        } finally {
+                            pending.decrementAndGet()
+                            try {
+                                event.credit?.onEventsHandled(1)
+                            } catch (e: RemoteException) {
+                                telemetry.count("credit_not_delivered")
+                            }
+                        }
+                    }
+                }
+            }
+            return control to eventCallback
+        }
+
+        override fun onBound(bound: BoundService) = reconciler.onBound(bound.entry.serviceId)
+
+        override fun onLost(entry: CatalogEntry, generation: Long, bound: Boolean) {
+            if (!bound) return
+            router.onBindingLost(entry.serviceId, generation)
+            events.closeGeneration(generation, ErrorCodes.SERVICE_DISCONNECTED)
+            // Off this thread: the check binds again, and the caller may be closing the old binding.
+            threads.control.execute { reconciler.checkUncertain(entry.serviceId) }
+        }
+
+        override fun onOutdated(entry: CatalogEntry) = catalog.refreshPackage(entry.identity.packageName)
+
+        override fun onConflict(entry: CatalogEntry, conflict: DescriptorCheck.Conflict) {
+            telemetry.event("contract_conflict", "service" to entry.serviceId, "reason" to conflict.reason)
+            catalog.reportConflict(entry, conflict)
+        }
+    }
+
+    private fun isCurrent(entry: CatalogEntry, generation: Long): Boolean =
+        synchronized(bindings) { bindings[entry.serviceId] }?.takeIf { it.entry == entry }?.isCurrent(generation) == true
+
+    private fun onResourceReleased(entry: CatalogEntry, generation: Long, holdId: String) {
+        if (!isCurrent(entry, generation)) {
+            telemetry.event("hold_release_ignored", "hold" to holdId, "service" to entry.serviceId)
+            return
+        }
+        // A valid update from a Service whose check gave up is a reason to ask it again.
+        if (holds.onReleased(holdId, entry.serviceId)) reconciler.onBound(entry.serviceId)
+    }
+
+    /** Runs on the catalog thread, right after the new snapshot became visible. */
+    private fun onCatalogChange(change: Catalog.Change) {
+        for (entry in change.removed + change.changed) {
+            val old = synchronized(bindings) { bindings[entry.serviceId]?.takeIf { it.entry == entry }?.also { bindings.remove(entry.serviceId) } }
+            old?.close("the Service was removed or replaced")
+            threads.control.execute { reconciler.checkUncertain(entry.serviceId) }
+        }
+        for (entry in change.added) threads.control.execute { reconciler.onBound(entry.serviceId) }
+        connections.values.forEach { it.channel.catalogChanged(change.snapshot.revision) }
+    }
+
+    fun dump(): String = buildString {
+        val snapshot = catalog.snapshot
+        appendLine("AgentRuntimeService ${platform.buildId} instance=$instanceId")
+        appendLine("catalog ${snapshot.revision}: ${snapshot.entries.size} services")
+        for (entry in snapshot.entries.values) {
+            val state = synchronized(bindings) { bindings[entry.serviceId] }?.state() ?: BindingState.UNBOUND
+            appendLine("  ${entry.serviceId} ${entry.declaration.serviceVersion} ${entry.identity.packageName} ${state.wire}")
+        }
+        snapshot.issues.forEach { appendLine("  isolated ${it.packageName} ${it.serviceId.orEmpty()} ${it.capabilityId.orEmpty()} ${it.code}: ${it.reason}") }
+        appendLine("connections=${connections.size} calls=${router.table.size()} subscriptions=${events.size()}")
+        (holds.describe() + reconciler.describe()).forEach { appendLine("  $it") }
+        append(telemetry.dump())
+    }
+
+    override fun close() {
+        connections.values.forEach { disconnect(it, "the Runtime is stopping") }
+        synchronized(bindings) { bindings.values.toList().also { bindings.clear() } }.forEach { it.close("the Runtime is stopping") }
+        threads.close()
+    }
+}

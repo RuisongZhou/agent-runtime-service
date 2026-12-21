@@ -1,0 +1,156 @@
+package dev.moss.runtime.service
+
+import android.os.RemoteException
+import android.util.Log
+import dev.moss.runtime.contract.CallStatus
+import dev.moss.runtime.contract.CapabilityDeclaration
+import dev.moss.runtime.contract.ContractLimits
+import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.ErrorCodes
+import dev.moss.runtime.contract.Execution
+import dev.moss.runtime.contract.HoldState
+import dev.moss.runtime.contract.toUtf8
+import dev.moss.runtime.spi.IAgentCallback
+import dev.moss.runtime.spi.InvokeError
+import dev.moss.runtime.spi.InvokeRequest
+import dev.moss.runtime.spi.InvokeResult
+import dev.moss.runtime.spi.JobRef
+import dev.moss.runtime.spi.ProgressEvent
+import dev.moss.runtime.spi.SessionRef
+import dev.moss.runtime.spi.SubscriptionRef
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.serialization.json.JsonElement
+
+/** One invocation. Answer it exactly once with [complete], [accept] or [fail], from any thread. */
+class AgentCall internal constructor(
+    private val request: InvokeRequest,
+    private val callback: IAgentCallback,
+    val capability: CapabilityDeclaration,
+    val payload: JsonElement,
+    /** Present when the capability declares an exclusive resource. */
+    val lease: HoldLease?,
+    private val onAnswered: (AgentCall) -> Unit,
+) {
+    val invocationId: String get() = request.invocationId
+
+    /** Confirmed by the host. Session and project only describe the context and grant nothing. */
+    val callerId: String get() = request.callerId
+    val sessionId: String? get() = request.sessionId
+    val projectId: String? get() = request.projectId
+    val idempotencyKey: String? get() = request.idempotencyKey
+    val deadline: Instant get() = Instant.ofEpochMilli(request.deadlineEpochMillis)
+
+    private val answered = AtomicBoolean()
+    private val progressSequence = AtomicLong()
+    private val cancelActions = mutableListOf<() -> Unit>()
+
+    @Volatile
+    var isCancelled = false
+        private set
+
+    /** Runs [action] when cancellation arrives, or right away when it already did. Must return quickly. */
+    fun onCancel(action: () -> Unit) {
+        val now = synchronized(cancelActions) { isCancelled.also { if (!it) cancelActions += action } }
+        if (now) action()
+    }
+
+    internal fun cancel(): Boolean {
+        if (answered.get()) return false
+        val actions = synchronized(cancelActions) {
+            isCancelled = true
+            cancelActions.toList().also { cancelActions.clear() }
+        }
+        actions.forEach { it() }
+        return true
+    }
+
+    /** Best effort. The Runtime limits rate and size. */
+    fun progress(data: JsonElement) {
+        if (answered.get()) return
+        send {
+            callback.onProgress(ProgressEvent().also {
+                it.invocationId = invocationId
+                it.sequence = progressSequence.incrementAndGet()
+                it.encoding = ContractNames.ENCODING_JSON
+                it.data = data.toUtf8()
+            })
+        }
+    }
+
+    /** [hold] tells what happens to the lease: keep it for later operations or release it (default). */
+    fun complete(
+        result: JsonElement? = null,
+        session: SessionRef? = null,
+        subscription: SubscriptionRef? = null,
+        hold: HoldState = HoldState.RELEASED,
+    ) = answer(CallStatus.OK, result, hold) {
+        it.sessionRef = session
+        it.subscriptionRef = subscription
+    }
+
+    /** The job is stored and will continue on its own. Commit job and idempotency key before calling this. */
+    fun accept(jobId: String, queryCapability: String, result: JsonElement? = null, hold: HoldState = HoldState.RELEASED) =
+        answer(CallStatus.ACCEPTED, result, hold) {
+            it.jobRef = JobRef().also { ref ->
+                ref.jobId = jobId
+                ref.queryCapability = queryCapability
+            }
+        }
+
+    /** Leave [execution] null when the impact is not known. Never guess NOT_STARTED. */
+    fun fail(
+        code: String,
+        message: String? = null,
+        execution: Execution? = null,
+        result: JsonElement? = null,
+        hold: HoldState = HoldState.RELEASED,
+    ) {
+        if (!answered.compareAndSet(false, true)) return
+        val bytes = result?.toUtf8()?.takeIf { it.size <= ContractLimits.MAX_PAYLOAD_BYTES }
+        val state = lease?.settle(hold)
+        onAnswered(this)
+        send {
+            callback.onError(InvokeError().also {
+                it.invocationId = invocationId
+                it.code = code
+                it.message = message
+                it.execution = execution?.wire
+                it.encoding = bytes?.let { ContractNames.ENCODING_JSON }
+                it.result = bytes
+                it.holdState = state?.wire
+            })
+        }
+    }
+
+    private fun answer(status: CallStatus, result: JsonElement?, hold: HoldState, fill: (InvokeResult) -> Unit) {
+        val bytes = result?.toUtf8()
+        if (bytes != null && bytes.size > ContractLimits.MAX_PAYLOAD_BYTES) {
+            fail(ErrorCodes.RESPONSE_TOO_LARGE, "the result exceeds ${ContractLimits.MAX_PAYLOAD_BYTES} bytes", Execution.EXECUTED, hold = hold)
+            return
+        }
+        if (!answered.compareAndSet(false, true)) return
+        val state = lease?.settle(hold)
+        onAnswered(this)
+        send {
+            callback.onComplete(InvokeResult().also {
+                it.invocationId = invocationId
+                it.status = status.wire
+                it.encoding = bytes?.let { ContractNames.ENCODING_JSON }
+                it.result = bytes
+                it.holdState = state?.wire
+                fill(it)
+            })
+        }
+    }
+
+    private inline fun send(transaction: () -> Unit) {
+        try {
+            transaction()
+        } catch (e: RemoteException) {
+            // The caller gets "unknown" from the Runtime, or finds the job again with its key.
+            Log.w("AgentService", "answer of $invocationId was not delivered: ${e.javaClass.simpleName}")
+        }
+    }
+}
