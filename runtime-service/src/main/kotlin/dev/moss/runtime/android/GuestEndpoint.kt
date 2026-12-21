@@ -4,6 +4,9 @@ import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import dev.moss.runtime.RuntimeConfig
 import dev.moss.runtime.RuntimeCore
 import dev.moss.runtime.api.IGuestChannels
@@ -14,6 +17,7 @@ import dev.moss.runtime.contract.Frames
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.observe.Telemetry
 import java.io.Closeable
+import java.io.FileDescriptor
 import java.io.IOException
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicInteger
@@ -24,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeConfig, private val telemetry: Telemetry) : IGuestChannels.Stub() {
     private val sessions = AtomicInteger()
+    private val streams = HashMap<String, ArrayDeque<Closeable>>()
 
     /** Protected by the permission of the exporting component. */
     override fun attach(guestId: String?, channel: ParcelFileDescriptor?) {
@@ -31,7 +36,8 @@ class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeCo
         require(guestId != null && EnvelopeCodec.isValidId(guestId)) { "guestId is invalid" }
         val input = ParcelFileDescriptor.AutoCloseInputStream(channel)
         val output = ParcelFileDescriptor.AutoCloseOutputStream(channel)
-        start("guest-$guestId", channel) { serve(guestId, FrameReader(input.buffered()), output, channel) }
+        val stream = closing(channel.fileDescriptor, channel)
+        start("guest-$guestId", stream) { serve(guestId, FrameReader(input.buffered()), output, stream) }
     }
 
     /**
@@ -67,15 +73,38 @@ class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeCo
             socket.close()
             return
         }
-        start("guest-gateway", socket) {
+        val stream = closing(socket.fileDescriptor, socket)
+        start("guest-gateway", stream) {
             val frames = FrameReader(socket.inputStream.buffered())
             val guestId = frames.next()?.takeIf { it.type == Frames.GUEST }?.body?.string("guestId")
-            if (guestId != null && EnvelopeCodec.isValidId(guestId)) serve(guestId, frames, socket.outputStream, socket)
+            if (guestId != null && EnvelopeCodec.isValidId(guestId)) serve(guestId, frames, socket.outputStream, stream)
         }
     }
 
-    private fun serve(guestId: String, frames: FrameReader, output: OutputStream, stream: Closeable) =
-        GuestSession(core, config, guestId, frames, output, stream).run()
+    /** Closing a descriptor does not wake a thread that is blocked on it, shutting the socket down does. */
+    private fun closing(descriptor: FileDescriptor, owner: Closeable) = Closeable {
+        try {
+            Os.shutdown(descriptor, OsConstants.SHUT_RDWR)
+        } catch (e: ErrnoException) {
+            // Already closed or disconnected.
+        }
+        owner.close()
+    }
+
+    /** One machine needs one stream, and briefly two while it reconnects. The oldest makes room. */
+    private fun serve(guestId: String, frames: FrameReader, output: OutputStream, stream: Closeable) {
+        val surplus = synchronized(streams) {
+            val own = streams.getOrPut(guestId, ::ArrayDeque)
+            own.addLast(stream)
+            if (own.size > MAX_STREAMS_PER_GUEST) own.removeFirst() else null
+        }
+        surplus?.close()
+        try {
+            GuestSession(core, config, guestId, frames, output, stream).run()
+        } finally {
+            synchronized(streams) { if (streams[guestId]?.also { it.remove(stream) }?.isEmpty() == true) streams.remove(guestId) }
+        }
+    }
 
     private fun start(name: String, stream: Closeable, action: () -> Unit) {
         if (sessions.incrementAndGet() > MAX_SESSIONS) {
@@ -97,7 +126,8 @@ class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeCo
     }
 
     private companion object {
-        const val MAX_SESSIONS = 8
+        const val MAX_SESSIONS = 16
+        const val MAX_STREAMS_PER_GUEST = 2
         const val ACCEPT_RETRY_MILLIS = 1_000L
         val TRUSTED_GATEWAY_UIDS = setOf(Process.ROOT_UID, Process.SYSTEM_UID)
     }

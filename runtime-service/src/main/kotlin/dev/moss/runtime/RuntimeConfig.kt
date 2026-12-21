@@ -8,6 +8,8 @@ data class RuntimeConfig(
     /** Separate budget so that cancellation and health checks still work when calls are saturated. */
     val maxControlPerConnection: Int = 16,
     val maxConnections: Int = 64,
+    /** Requests of one connection that were received but not looked at yet. */
+    val maxUnreadPerConnection: Int = 64,
     /** Calls that may wait for one Service to finish binding. */
     val maxBindWaiters: Int = 32,
     val maxCallMillis: Long = 10 * 60_000,
@@ -38,6 +40,7 @@ data class RuntimeConfig(
     val catalogMaxAgeMillis: Long = 5 * 60_000,
     val catalogRescanMillis: Long = 15 * 60_000,
 
+    val handshakeMillis: Long = 10_000,
     val pingMillis: Long = 20_000,
     val silenceMillis: Long = 60_000,
 )

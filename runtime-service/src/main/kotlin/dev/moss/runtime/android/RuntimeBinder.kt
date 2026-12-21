@@ -5,7 +5,6 @@ import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.IBinder
 import android.os.RemoteException
-import android.os.TransactionTooLargeException
 import dev.moss.runtime.RuntimeCore
 import dev.moss.runtime.api.ConnectResult
 import dev.moss.runtime.api.IAgentRuntime
@@ -16,12 +15,14 @@ import dev.moss.runtime.connection.ClientChannel
 import dev.moss.runtime.connection.ClientConnection
 import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.Delivery
 import dev.moss.runtime.contract.EnvelopeCodec
 import dev.moss.runtime.contract.ErrorCodes
 import dev.moss.runtime.contract.Hello
 import dev.moss.runtime.contract.MalformedJsonException
 import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.contract.RuntimeResponse
+import dev.moss.runtime.contract.sendOneway
 import dev.moss.runtime.contract.toUtf8
 import dev.moss.runtime.policy.Caller
 import kotlinx.serialization.json.JsonObject
@@ -111,9 +112,32 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
         }
 
         override fun response(message: JsonObject) = message.toUtf8().let { deliver { callback.onResponse(it) } }
-        override fun event(message: JsonObject) = message.toUtf8().let { deliver { events.onEvent(it) } }
-        override fun subscriptionClosed(message: JsonObject) = message.toUtf8().let { deliver { events.onSubscriptionClosed(it) } }
+        override fun event(message: JsonObject) = message.toUtf8().let { inOrder { events.onEvent(it) } }
+        override fun subscriptionClosed(message: JsonObject) = message.toUtf8().let { inOrder { events.onSubscriptionClosed(it) } }
         override fun catalogChanged(revision: String) = deliver { callback.onCatalogChanged(revision) }
+
+        /** Bounded by the event window of each subscription. */
+        private val waitingEvents = ArrayDeque<() -> Unit>()
+
+        private fun inOrder(send: () -> Unit) = synchronized(waitingEvents) {
+            waitingEvents.addLast(send)
+            if (waitingEvents.size == 1) sendEvents(attempt = 1)
+        }
+
+        /** An event that has to be repeated holds back the ones after it. */
+        private fun sendEvents(attempt: Int) {
+            synchronized(waitingEvents) {
+                while (true) {
+                    val next = waitingEvents.firstOrNull() ?: return
+                    if (sendOneway(events, next) == Delivery.BUSY) {
+                        if (attempt < MAX_ATTEMPTS) core.after(RETRY_MILLIS * attempt) { sendEvents(attempt + 1) }
+                        else connection?.let { core.disconnect(it, "the client does not take events") }
+                        return
+                    }
+                    waitingEvents.removeFirst()
+                }
+            }
+        }
 
         override fun progress(message: JsonObject) {
             try {
@@ -129,19 +153,15 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
 
         /** The client's Binder buffer can be full for a moment. A client that stays full is dropped. */
         private fun deliver(attempt: Int = 1, send: () -> Unit) {
-            try {
-                send()
-            } catch (e: TransactionTooLargeException) {
-                if (attempt < MAX_ATTEMPTS) core.after(RETRY_MILLIS * attempt) { deliver(attempt + 1, send) }
-                else connection?.let { core.disconnect(it, "the client does not take messages") }
-            } catch (e: RemoteException) {
-                // binderDied follows.
-            }
+            // When the client is gone, binderDied follows.
+            if (sendOneway(callback, send) != Delivery.BUSY) return
+            if (attempt < MAX_ATTEMPTS) core.after(RETRY_MILLIS * attempt) { deliver(attempt + 1, send) }
+            else connection?.let { core.disconnect(it, "the client does not take messages") }
         }
     }
 
     private companion object {
-        const val MAX_ATTEMPTS = 6
+        const val MAX_ATTEMPTS = 12
         const val RETRY_MILLIS = 20L
 
         /** UserHandle.PER_USER_RANGE, which is not public. */

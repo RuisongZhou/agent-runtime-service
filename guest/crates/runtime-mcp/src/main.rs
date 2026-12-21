@@ -29,10 +29,16 @@ struct Server {
     timeout: Duration,
     client: Mutex<Option<Client>>,
     catalog: RwLock<Option<Catalog>>,
-    /// Running tool calls by JSON-RPC ID, for cancellation.
-    running: Mutex<HashMap<String, (Client, String)>>,
+    /// Tool calls by JSON-RPC ID, for cancellation.
+    running: Mutex<HashMap<String, Running>>,
     /// Progress tokens by request ID.
     progress: Mutex<HashMap<String, Value>>,
+}
+
+/// A cancellation can arrive while the call is still being prepared on its own thread.
+enum Running {
+    Preparing { cancelled: bool },
+    Sent(Client, String),
 }
 
 fn main() -> ExitCode {
@@ -101,11 +107,16 @@ impl Server {
         let method = message["method"].as_str().unwrap_or_default().to_owned();
         let Some(id) = message.get("id").cloned() else {
             if method == "notifications/cancelled" {
-                let server = Arc::clone(self);
-                std::thread::spawn(move || server.cancel(&message["params"]["requestId"]));
+                self.cancel(&message["params"]["requestId"]);
             }
             return;
         };
+        if method == "tools/call" {
+            self.running
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), Running::Preparing { cancelled: false });
+        }
         // Tool calls can take long, and cancellation has to be read meanwhile.
         let server = Arc::clone(self);
         std::thread::spawn(move || {
@@ -113,6 +124,7 @@ impl Server {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 Err((code, text)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}),
             };
+            server.running.lock().unwrap().remove(&id.to_string());
             send(&answer);
         });
     }
@@ -245,23 +257,30 @@ impl Server {
             timeout: self.timeout,
         });
         let request_id = pending.request_id.clone();
-        self.running
+        let before = self
+            .running
             .lock()
             .unwrap()
-            .insert(id.to_string(), (client, request_id.clone()));
+            .insert(id.to_string(), Running::Sent(client.clone(), request_id.clone()));
+        if matches!(before, Some(Running::Preparing { cancelled: true })) {
+            client.cancel(&request_id, &self.context, LIST_TIMEOUT);
+        }
         if let Some(token) = params["_meta"].get("progressToken") {
             self.progress.lock().unwrap().insert(request_id.clone(), token.clone());
         }
         let response = pending.wait();
-        self.running.lock().unwrap().remove(&id.to_string());
         self.progress.lock().unwrap().remove(&request_id);
         Ok(tools::result(&response, key.as_deref()))
     }
 
-    fn cancel(&self, id: &Value) {
-        let running = self.running.lock().unwrap().get(&id.to_string()).cloned();
-        if let Some((client, request_id)) = running {
-            client.cancel(&request_id, &self.context, LIST_TIMEOUT);
+    fn cancel(self: &Arc<Self>, id: &Value) {
+        match self.running.lock().unwrap().get_mut(&id.to_string()) {
+            Some(Running::Preparing { cancelled }) => *cancelled = true,
+            Some(Running::Sent(client, request_id)) => {
+                let (server, client, request_id) = (Arc::clone(self), client.clone(), request_id.clone());
+                std::thread::spawn(move || client.cancel(&request_id, &server.context, LIST_TIMEOUT));
+            }
+            None => {}
         }
     }
 }

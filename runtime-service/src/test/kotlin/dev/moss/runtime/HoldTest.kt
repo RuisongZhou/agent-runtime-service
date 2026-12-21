@@ -315,7 +315,7 @@ class HoldTest {
         val file = folder.root.resolve("holds.json")
         assertTrue("a missing record is a lost record", FileHoldStore(file, "boot-1").initial.lost)
         val hold = stored(first)
-        FileHoldStore(file, "boot-1").save(listOf(hold))
+        FileHoldStore(file, "boot-1").save(listOf(hold), complete = true)
         FileHoldStore(file, "boot-1").initial.let {
             assertEquals(listOf(hold), it.holds)
             assertFalse(it.lost)
@@ -324,9 +324,93 @@ class HoldTest {
             assertTrue(it.holds.isEmpty())
             assertFalse("a reboot is not damage", it.lost)
         }
+        FileHoldStore(file, "boot-1").save(listOf(hold), complete = false)
+        FileHoldStore(file, "boot-1").initial.let {
+            assertEquals(listOf(hold), it.holds)
+            assertTrue("reports are still missing", it.lost)
+        }
         file.writeText(file.readText().replace("active", "reserved"))
         assertTrue("edited content fails the digest", FileHoldStore(file, "boot-1").initial.lost)
         file.writeText(file.readText().take(20))
         assertTrue(FileHoldStore(file, "boot-1").initial.lost)
+    }
+
+    private val frequentChecks = RuntimeConfig(
+        syncCallTimeoutMillis = 150, holdCheckAttempts = 2, holdCheckRetryMillis = 20, holdCheckAfterTimeoutMillis = 20, holdStaleMillis = 30,
+    )
+
+    @Test
+    fun aSnapshotThatOvertookTheRequestDoesNotFreeTheResource(): Unit = Harness(first, second, config = frequentChecks).use { harness ->
+        val client = harness.guest()
+        val open = client.call("first", "act", session = "a")
+        val h1 = first.next()
+        h1.complete(hold = "reserved")
+        client.answer(open)
+        first.snapshot = { readySnapshot(*first.received.map { holdOf(it.request, if (it === h1) "reserved" else "active") }.toTypedArray()) }
+
+        // The next action of A waits in the queue of the Service, which therefore does not report it.
+        first.queueing = true
+        val act = client.call("first", "act", session = "a")
+        eventually("the action was dispatched") { harness.store.saved.size == 2 }
+        val checks = harness.telemetry.counter("hold_check_started")
+        eventually("several checks ran") { harness.telemetry.counter("hold_check_started") > checks + 2 }
+        assertEquals("both holds are still known", 2, harness.store.saved.size)
+        assertEquals("not_started", client.outcome("second", "b").execution())
+        assertEquals("not_started", client.outcome("second", "a").execution())
+
+        first.deliverQueued()
+        val h2 = first.next()
+        eventually("confirmed") { client.outcome("second", "a").code() == "RESOURCE_BUSY" }
+        h2.complete(hold = "released")
+        assertEquals("ok", client.answer(act).status())
+    }
+
+    @Test
+    fun aRequestOfTheEarlierRuntimeStillInTheQueueKeepsItsHold() {
+        first.queueing = true
+        Harness(first, second, store = MemoryHoldStore(listOf(stored(first)))).use { harness ->
+            val client = harness.guest()
+            // The Service has not even seen the old request and would truthfully report nothing.
+            assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+            Thread.sleep(400)
+            assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+            first.deliverQueued()
+            eventually("released after the queue was handled") { harness.store.saved.isEmpty() }
+        }
+    }
+
+    @Test
+    fun aSuspendedServiceRecoversAlsoWithoutAnyHoldLeft(): Unit = Harness(first).use { harness ->
+        val client = harness.guest()
+        val request = client.call("first", "act", session = "a", timeoutMillis = 100)
+        val received = first.next()
+        val gate = CountDownLatch(1)
+        first.snapshot = { gate.await(); readySnapshot() }
+        client.answer(request)
+        eventually("the check gave up") { harness.core.dump().contains("suspended first") }
+        gate.countDown()
+        received.complete(hold = "released")
+        eventually("exclusive calls work again") {
+            val attempt = client.call("first", "act", session = "b")
+            first.invocations.poll(50, TimeUnit.MILLISECONDS)?.also { it.complete(hold = "released") } != null && client.answer(attempt).status() == "ok"
+        }
+    }
+
+    @Test
+    fun aServiceThatReportsLateAfterALostRecordIsAskedAgain() {
+        val ready = AtomicBoolean()
+        first.snapshot = { if (ready.get()) readySnapshot() else unready() }
+        Harness(first, second, store = MemoryHoldStore(lost = true)).use { harness ->
+            val client = harness.guest()
+            eventually("the check gave up") { harness.core.dump().contains("suspended first") }
+            assertFalse("a restart now must not trust the record", harness.store.complete)
+            assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "a").code())
+            ready.set(true)
+            eventually("the other Service can be used") {
+                client.call("second", "act", session = "a")
+                second.invocations.poll(50, TimeUnit.MILLISECONDS) != null
+            }
+            assertTrue(harness.store.complete)
+        }
     }
 }

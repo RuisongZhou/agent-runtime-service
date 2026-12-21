@@ -119,4 +119,14 @@ class ContractTest {
         assertThrows(FrameException::class.java) { FrameReader(ByteArrayInputStream(byteArrayOf(0, 0, 0, 0))).next() }
         assertThrows(FrameException::class.java) { FrameReader(ByteArrayInputStream(bytes.copyOf(8))).next() }
     }
+
+    @Test
+    fun onlyJsonThatEveryParserAcceptsIsAccepted() {
+        for (text in listOf("NaN", "abc", "-", "01", "1.", ".5", "+1", "1e", "[tru]", "{\"a\":Infinity}", "\"\u0001\"")) {
+            assertThrows(text, MalformedJsonException::class.java) { BoundedJson.parse(text.toByteArray()) }
+        }
+        for (text in listOf("null", "-0", "1e999", "0.10", "12345678901234567890123", "[true,false]", "\"NaN\"")) {
+            assertEquals(text, BoundedJson.parse(text.toByteArray()).toString())
+        }
+    }
 }

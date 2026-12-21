@@ -1,8 +1,6 @@
 package dev.moss.runtime.call
 
-import android.os.DeadObjectException
 import android.os.RemoteException
-import android.os.TransactionTooLargeException
 import dev.moss.runtime.RuntimeConfig
 import dev.moss.runtime.RuntimeThreads
 import dev.moss.runtime.binding.BindOutcome
@@ -16,6 +14,7 @@ import dev.moss.runtime.contract.CallStatus
 import dev.moss.runtime.contract.CapabilityDeclaration
 import dev.moss.runtime.contract.ContractLimits
 import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.EnvelopeCodec
 import dev.moss.runtime.contract.ErrorCodes
 import dev.moss.runtime.contract.Execution
 import dev.moss.runtime.contract.HoldState
@@ -47,6 +46,7 @@ import dev.moss.runtime.spi.InvokeResult
 import dev.moss.runtime.spi.ProgressEvent
 import java.io.IOException
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -69,13 +69,17 @@ class CallRouter(
     val table = CallTable(config)
     private val ids = AtomicLong()
 
+    /** Services keep invocations across a Runtime restart, so the IDs of two processes must differ. */
+    private val idPrefix = "inv-${UUID.randomUUID().toString().take(8)}"
+
     fun call(connection: ClientConnection, request: RuntimeRequest, body: RequestBody.Call) {
         val remaining = request.deadline.toEpochMilli() - Instant.now().toEpochMilli()
         if (remaining <= 0) {
             connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline has passed"))
             return
         }
-        val invocation = Invocation("inv-${ids.incrementAndGet()}", connection, request, body)
+        val limit = remaining.coerceAtMost(config.maxCallMillis)
+        val invocation = Invocation("$idPrefix-${ids.incrementAndGet()}", connection, request, body, System.nanoTime() + limit * 1_000_000)
         val refusal = table.add(invocation)
         if (refusal != null) {
             val code = if (refusal == CallTable.Refusal.DUPLICATE) ErrorCodes.INVALID_REQUEST else ErrorCodes.RESOURCE_EXHAUSTED
@@ -83,7 +87,7 @@ class CallRouter(
             connection.respond(RuntimeResponse.notStarted(request.requestId, code, refusal.message))
             return
         }
-        invocation.timer = threads.after(remaining.coerceAtMost(config.maxCallMillis)) { expire(invocation) }
+        invocation.timer = threads.after(limit) { expire(invocation) }
         route(invocation, rebindsLeft = 1)
     }
 
@@ -153,8 +157,7 @@ class CallRouter(
 
     private fun refuseResource(invocation: Invocation, resource: String, refused: AcquireResult.Refused) {
         if (refused.unconfirmed) {
-            holds.holds().filter { it.resourceId == resource }.map { it.serviceId }.distinct()
-                .filter(holds::needsCheck).forEach(reconciler::checkUncertain)
+            holds.servicesToCheck().forEach(reconciler::checkUncertain)
             refuse(invocation, ErrorCodes.RESOURCE_UNCONFIRMED, "$resource is being checked")
         } else {
             refuse(invocation, ErrorCodes.RESOURCE_BUSY, "$resource is in use")
@@ -172,7 +175,7 @@ class CallRouter(
         val holder = if (resource != null) holderOf(invocation) else null
         synchronized(invocation) {
             if (invocation.phase != Invocation.Phase.PENDING) return
-            if (invocation.request.deadline <= Instant.now()) {
+            if (invocation.isExpired) {
                 return refuse(invocation, ErrorCodes.DEADLINE_EXCEEDED, "the deadline passed before dispatch")
             }
             if (resource != null && holder != null) {
@@ -197,10 +200,12 @@ class CallRouter(
                 invocation.phase = Invocation.Phase.PENDING
                 invocation.holdId?.let(holds::withdraw)
                 invocation.holdId = null
-                val code = if (e is TransactionTooLargeException) ErrorCodes.RESOURCE_EXHAUSTED else ErrorCodes.SERVICE_UNAVAILABLE
-                val message = if (e is DeadObjectException) "the Service process ended" else "the request could not be delivered"
-                return refuse(invocation, code, message)
+                // Small transactions report a full buffer like an ended process.
+                val alive = bound.service.asBinder()?.isBinderAlive == true
+                val code = if (alive) ErrorCodes.RESOURCE_EXHAUSTED else ErrorCodes.SERVICE_UNAVAILABLE
+                return refuse(invocation, code, if (alive) "the Service does not take more requests" else "the Service process ended")
             }
+            invocation.holdId?.let(holds::onDispatched)
         }
         telemetry.time("dispatch_wait", invocation.dispatchedNanos - invocation.startedNanos)
         telemetry.event(
@@ -287,6 +292,7 @@ class CallRouter(
             telemetry.event("hold_state_missing", "invocation" to invocation.id, "hold" to holdId)
             reconciler.checkRoutine(bound.entry.serviceId)
         }
+        if (current && reconciler.suspension(bound.entry.serviceId) != null) reconciler.onUpdate(bound.entry.serviceId)
     }
 
     private fun complete(invocation: Invocation, bound: BoundService, result: InvokeResult) {
@@ -315,8 +321,8 @@ class CallRouter(
                 jobRef = result.jobRef?.let { ref ->
                     buildJsonObject {
                         put("serviceId", bound.entry.serviceId)
-                        put("jobId", ref.jobId ?: throw MalformedJsonException("jobId is missing"))
-                        put("queryCapability", ref.queryCapability ?: throw MalformedJsonException("queryCapability is missing"))
+                        put("jobId", identifier("jobId", ref.jobId))
+                        put("queryCapability", identifier("queryCapability", ref.queryCapability))
                     }
                 },
                 sessionRef = result.sessionRef?.let { reference(bound, "id", it.id, it.closeCapability, it.expiresAtEpochMillis) },
@@ -335,8 +341,14 @@ class CallRouter(
                 return
             }
         }
-        settle(invocation, response)
-        owner?.let { events.activate(it.key) }
+        val told = settle(invocation, response)
+        if (owner == null || response.status == CallStatus.UNKNOWN) return
+        // The deadline may have answered in the meantime.
+        if (told) events.activate(owner.key) else events.drop(invocation.connection, owner.key)
+        // An answer that was still queued when its binding ended. The subscription ended with it.
+        if (bindingOf(bound.entry)?.isCurrent(bound.generation) != true) {
+            events.closeGeneration(bound.generation, ErrorCodes.SERVICE_DISCONNECTED)
+        }
     }
 
     private fun fail(invocation: Invocation, bound: BoundService, error: InvokeError) {
@@ -348,7 +360,7 @@ class CallRouter(
                 status = CallStatus.ERROR,
                 result = payload(error.encoding, error.result),
                 error = RuntimeError(
-                    code = error.code?.takeIf { it.length <= ContractLimits.MAX_ID_LENGTH } ?: throw MalformedJsonException("code is missing"),
+                    code = identifier("code", error.code),
                     message = error.message?.take(MAX_ERROR_MESSAGE),
                     // An absent or unknown value stays absent: the impact is not known.
                     execution = wireValueOrNull<Execution>(error.execution),
@@ -373,10 +385,13 @@ class CallRouter(
 
     private fun reference(bound: BoundService, idKey: String, id: String?, closeCapability: String?, expiresAt: Long) = buildJsonObject {
         put("serviceId", bound.entry.serviceId)
-        put(idKey, id ?: throw MalformedJsonException("$idKey is missing"))
-        closeCapability?.let { put("closeCapability", it) }
+        put(idKey, identifier(idKey, id))
+        closeCapability?.let { put("closeCapability", identifier("closeCapability", it)) }
         if (expiresAt > 0) put("expiresAt", Instant.ofEpochMilli(expiresAt).toString())
     }
+
+    private fun identifier(name: String, value: String?): String =
+        value?.takeIf(EnvelopeCodec::isValidId) ?: throw MalformedJsonException("$name is missing or invalid")
 
     private fun refuse(invocation: Invocation, code: String, message: String) {
         settle(invocation, RuntimeResponse.notStarted(invocation.request.requestId, code, message), onlyIn = Invocation.Phase.PENDING)
@@ -408,6 +423,8 @@ class CallRouter(
     }
 
     private fun expire(invocation: Invocation) {
+        // The answer has arrived and is about to be processed.
+        if (synchronized(invocation) { invocation.terminalSeen }) return
         val requestId = invocation.request.requestId
         if (settle(invocation, RuntimeResponse.notStarted(requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline passed before dispatch"), onlyIn = Invocation.Phase.PENDING)) return
         if (!settle(invocation, RuntimeResponse.unknown(requestId, ErrorCodes.DEADLINE_EXCEEDED, "no result was received before the deadline"))) return
@@ -424,7 +441,8 @@ class CallRouter(
     /** Ends calls that can no longer get an answer because the binding is gone. */
     fun onBindingLost(serviceId: String, generation: Long) {
         for (invocation in table.ofService(serviceId)) {
-            if (invocation.bound?.generation != generation) continue
+            // An answer that arrived before the end of the process is still authoritative.
+            if (synchronized(invocation) { invocation.bound?.generation != generation || invocation.terminalSeen }) continue
             settle(
                 invocation,
                 RuntimeResponse.unknown(invocation.request.requestId, ErrorCodes.SERVICE_DISCONNECTED, "the Service went away before answering"),

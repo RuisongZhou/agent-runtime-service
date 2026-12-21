@@ -21,7 +21,10 @@ interface IAgentService {
     /** Validates, registers and submits. Work runs on the Service's own threads. */
     oneway void invoke(in InvokeRequest request, IAgentCallback callback);
 
-    /** Signals the target. Must not queue behind business work. */
+    /**
+     * Signals the target. Must not queue behind business work, and always answers, also when the
+     * target is unknown: the Runtime uses that to learn that earlier requests have arrived.
+     */
     oneway void cancel(in CancelRequest request, ICancelCallback callback);
 
     /** Called after every bind. Replaces callbacks from an earlier binding. */

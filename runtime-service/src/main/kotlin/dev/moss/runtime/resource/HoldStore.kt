@@ -13,19 +13,25 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** Persists current holds across Runtime restarts. */
 interface HoldStore {
-    /** [lost] is true when the record was missing or damaged, so [holds] cannot be trusted to be complete. */
+    /**
+     * [lost] is true when the record was missing or damaged, or when an earlier process had not yet
+     * heard from every Service after such a loss. [holds] may then be incomplete.
+     */
     class Initial(val holds: List<Hold>, val lost: Boolean)
 
     /** State found at start-up. */
     val initial: Initial
 
-    fun save(holds: List<Hold>)
+    /** [complete] is false until every Service has reported after a lost record. */
+    fun save(holds: List<Hold>, complete: Boolean)
 }
 
 /**
@@ -50,15 +56,17 @@ class FileHoldStore(private val file: File, private val bootMarker: String) : Ho
             val body = json["record"] as? JsonObject ?: return lost
             if (json.string("sha256") != sha256(BoundedJson.canonical(body))) return lost
             if (body.string("boot") != bootMarker) return HoldStore.Initial(emptyList(), lost = false)
-            HoldStore.Initial((body["holds"] as JsonArray).map { decode(it as JsonObject) }, lost = false)
+            val complete = (body["complete"] as? JsonPrimitive)?.booleanOrNull == true
+            HoldStore.Initial((body["holds"] as JsonArray).map { decode(it as JsonObject) }, lost = !complete)
         } catch (e: MalformedJsonException) {
             lost
         }
     }
 
-    override fun save(holds: List<Hold>) {
+    override fun save(holds: List<Hold>, complete: Boolean) {
         val body = buildJsonObject {
             put("boot", bootMarker)
+            put("complete", complete)
             put("holds", buildJsonArray { holds.forEach { add(encode(it)) } })
         }
         val json = buildJsonObject {

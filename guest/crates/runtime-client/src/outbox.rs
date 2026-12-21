@@ -36,21 +36,26 @@ impl<T> Outbox<T> {
     }
 
     pub fn push(&self, item: T) -> Result<(), Rejected> {
-        self.add(item, false)
+        self.add(item, false, self.capacity)
     }
 
-    /// For cancellations, acknowledgements and other control frames.
+    /// For cancellations: accepted when the queue is full, but never ahead of the call they refer to.
+    pub fn push_reserved(&self, item: T) -> Result<(), Rejected> {
+        self.add(item, false, self.capacity + self.capacity / 4)
+    }
+
+    /// For acknowledgements and other control frames that do not depend on the order.
     pub fn push_urgent(&self, item: T) -> Result<(), Rejected> {
-        self.add(item, true)
+        self.add(item, true, self.capacity)
     }
 
-    fn add(&self, item: T, urgent: bool) -> Result<(), Rejected> {
+    fn add(&self, item: T, urgent: bool, capacity: usize) -> Result<(), Rejected> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err(Rejected::Closed);
         }
         let queue = if urgent { &mut state.urgent } else { &mut state.ordinary };
-        if queue.len() >= self.capacity {
+        if queue.len() >= capacity {
             return Err(Rejected::Full);
         }
         queue.push_back(item);
@@ -109,16 +114,15 @@ mod tests {
 
     #[test]
     fn urgent_items_overtake_and_limits_apply_separately() {
-        let outbox = Outbox::new(2);
-        outbox.push(1).unwrap();
-        outbox.push(2).unwrap();
-        assert_eq!(outbox.push(3), Err(Rejected::Full));
-        outbox.push_urgent(4).unwrap();
+        let outbox = Outbox::new(4);
+        (1..=4).for_each(|item| outbox.push(item).unwrap());
+        assert_eq!(outbox.push(5), Err(Rejected::Full));
+        outbox.push_reserved(6).unwrap();
+        assert_eq!(outbox.push_reserved(7), Err(Rejected::Full));
+        outbox.push_urgent(8).unwrap();
         outbox.close();
-        assert_eq!(outbox.push(5), Err(Rejected::Closed));
-        assert_eq!(
-            [outbox.pop(), outbox.pop(), outbox.pop(), outbox.pop()],
-            [Some(4), Some(1), Some(2), None]
-        );
+        assert_eq!(outbox.push(9), Err(Rejected::Closed));
+        let items: Vec<_> = std::iter::from_fn(|| outbox.pop()).collect();
+        assert_eq!(items, [8, 1, 2, 3, 4, 6]);
     }
 }

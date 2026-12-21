@@ -6,6 +6,7 @@ import dev.moss.runtime.api.IRuntimeClientCallback
 import dev.moss.runtime.api.IRuntimeConnection
 import dev.moss.runtime.api.IRuntimeEventReceiver
 import dev.moss.runtime.contract.BoundedJson
+import dev.moss.runtime.contract.ContractLimits
 import dev.moss.runtime.contract.ContractVersion
 import dev.moss.runtime.contract.EnvelopeCodec
 import dev.moss.runtime.contract.Hello
@@ -49,16 +50,18 @@ internal class RuntimeConnection private constructor(private val remote: IRuntim
     }
 
     companion object {
+        private fun parse(message: ByteArray) = BoundedJson.parseObject(message, maxDepth = ContractLimits.MAX_ENVELOPE_DEPTH)
+
         /** Blocks for one Binder round trip. */
         fun open(runtime: IAgentRuntime, clientName: String, receiver: Receiver): RuntimeConnection {
             val callback = object : IRuntimeClientCallback.Stub() {
                 override fun onResponse(response: ByteArray) = receiver.onResponse(response)
-                override fun onProgress(progress: ByteArray) = receiver.onProgress(BoundedJson.parseObject(progress))
+                override fun onProgress(progress: ByteArray) = receiver.onProgress(parse(progress))
                 override fun onCatalogChanged(catalogRevision: String) = receiver.onCatalogChanged(catalogRevision)
             }
             val events = object : IRuntimeEventReceiver.Stub() {
-                override fun onEvent(event: ByteArray) = receiver.onEvent(BoundedJson.parseObject(event))
-                override fun onSubscriptionClosed(notice: ByteArray) = receiver.onSubscriptionClosed(BoundedJson.parseObject(notice))
+                override fun onEvent(event: ByteArray) = receiver.onEvent(parse(event))
+                override fun onSubscriptionClosed(notice: ByteArray) = receiver.onSubscriptionClosed(parse(notice))
             }
             val hello = Hello(listOf(ContractVersion.PROTOCOL), clientName).toJson().toUtf8()
             val result = runtime.connect(hello, callback, events)

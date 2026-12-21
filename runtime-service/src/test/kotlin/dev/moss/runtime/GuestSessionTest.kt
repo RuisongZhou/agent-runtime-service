@@ -23,7 +23,7 @@ import org.junit.Test
 class GuestSessionTest {
     private val service = FakeService("svc", capability("read"), capability("watch"), capability("act", exclusive = true))
 
-    private class Guest(harness: Harness) : Closeable {
+    private class Guest(harness: Harness, config: RuntimeConfig = RuntimeConfig()) : Closeable {
         private val client: Socket
         val frames: FrameReader
 
@@ -32,7 +32,7 @@ class GuestSessionTest {
                 client = Socket(server.inetAddress, server.localPort)
                 val accepted = server.accept()
                 Thread {
-                    GuestSession(harness.core, RuntimeConfig(), "vm-1", FrameReader(accepted.getInputStream()), accepted.getOutputStream(), accepted).run()
+                    GuestSession(harness.core, config, "vm-1", FrameReader(accepted.getInputStream()), accepted.getOutputStream(), accepted).run()
                 }.start()
             }
             client.soTimeout = 5_000
@@ -147,6 +147,31 @@ class GuestSessionTest {
             guest.hello()
             guest.request("discover", "d1", """"detail":"summary"""")
             assertEquals(1, (guest.expect("response").body["result"]!!.jsonObject["services"] as JsonArray).size)
+        }
+    }
+
+    @Test
+    fun badContentIsSkippedAndTheStreamGoesOn(): Unit = Harness(service).use { harness ->
+        Guest(harness).use { guest ->
+            guest.hello()
+            for (content in listOf("NaN", "[]", "{\"type\":\"call\",\"body\":${"[".repeat(200)}${"]".repeat(200)}}")) {
+                guest.raw(byteArrayOf(0, 0, (content.length shr 8).toByte(), content.length.toByte()) + content.toByteArray())
+            }
+            guest.request("discover", "d1", """"detail":"summary"""")
+            assertEquals("d1", guest.expect("response").body.string("requestId"))
+        }
+    }
+
+    @Test
+    fun aStreamThatNeverSaysHelloIsClosedAndPingsCarryTheHostTime(): Unit = Harness(service).use { harness ->
+        val config = RuntimeConfig(handshakeMillis = 100, pingMillis = 50)
+        Guest(harness, config).use { guest -> assertTrue(runCatching { guest.frames.next() }.getOrNull().let { it == null || it.type == "goodbye" }) }
+        Guest(harness, config).use { guest ->
+            guest.hello()
+            Instant.parse(guest.expect("ping").body.string("time"))
+            Thread.sleep(150)
+            guest.request("discover", "d1", """"detail":"summary"""")
+            assertEquals("ok", guest.expect("response").body.status())
         }
     }
 }

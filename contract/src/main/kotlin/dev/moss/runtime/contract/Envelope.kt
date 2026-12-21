@@ -110,11 +110,14 @@ class InvalidEnvelopeException(val requestId: String, val code: String, message:
 object EnvelopeCodec {
     private val ID = Regex("[A-Za-z0-9_.:@/-]{1,${ContractLimits.MAX_ID_LENGTH}}")
 
+    private const val MAX_ECHO_LENGTH = 1024
+    private val DEADLINES = Instant.EPOCH..Instant.parse("9999-12-31T23:59:59Z")
+
     fun isValidId(value: String): Boolean = ID.matches(value)
 
     fun decodeRequest(operation: Operation, bytes: ByteArray): RuntimeRequest {
         val json = try {
-            BoundedJson.parseObject(bytes)
+            BoundedJson.parseObject(bytes, maxDepth = ContractLimits.MAX_ENVELOPE_DEPTH)
         } catch (e: MalformedJsonException) {
             throw InvalidEnvelopeException("", ErrorCodes.INVALID_REQUEST, e.message!!)
         }
@@ -122,8 +125,12 @@ object EnvelopeCodec {
     }
 
     fun decodeRequest(operation: Operation, json: JsonObject): RuntimeRequest {
-        val requestId = json.string("requestId")?.takeIf(::isValidId)
-            ?: throw InvalidEnvelopeException("", ErrorCodes.INVALID_REQUEST, "requestId is missing or invalid")
+        val requestId = json.string("requestId").orEmpty()
+        if (!isValidId(requestId)) {
+            // Returned as sent where possible, so the sender can still match the refusal.
+            val echo = requestId.takeIf { it.length <= MAX_ECHO_LENGTH }.orEmpty()
+            throw InvalidEnvelopeException(echo, ErrorCodes.INVALID_REQUEST, "requestId is missing or invalid")
+        }
         return RequestReader(requestId, json).read(operation)
     }
 
@@ -142,6 +149,7 @@ object EnvelopeCodec {
             } catch (e: DateTimeException) {
                 fail("deadline is not an RFC 3339 timestamp")
             }
+            if (deadline !in DEADLINES) fail("deadline is out of range")
             val sessionId = json.optionalId("sessionId")
             if (sessionId?.startsWith(ContractNames.INTERNAL_SESSION_PREFIX) == true) fail("sessionId uses a reserved prefix")
             val body = when (operation) {
@@ -179,7 +187,9 @@ object EnvelopeCodec {
                 idempotencyKey = json.optionalId("idempotencyKey"),
                 payload = Payload(
                     encoding = payload.string("encoding") ?: fail("payload.encoding is missing"),
-                    data = payload["data"] ?: fail("payload.data is missing"),
+                    data = payload["data"]?.also {
+                        if (BoundedJson.depth(it) > ContractLimits.MAX_JSON_DEPTH) fail("payload.data is nested too deeply")
+                    } ?: fail("payload.data is missing"),
                 ),
             )
         }
@@ -266,7 +276,7 @@ object EnvelopeCodec {
 
     /** Used by clients. Throws [MalformedJsonException] when the message breaks the contract. */
     fun decodeResponse(bytes: ByteArray): RuntimeResponse {
-        val json = BoundedJson.parseObject(bytes)
+        val json = BoundedJson.parseObject(bytes, maxDepth = ContractLimits.MAX_ENVELOPE_DEPTH)
         val error = json["error"] as? JsonObject
         return try {
             RuntimeResponse(

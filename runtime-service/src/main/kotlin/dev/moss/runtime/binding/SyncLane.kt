@@ -20,7 +20,7 @@ class SyncLane(private val threads: RuntimeThreads, private val timeoutMillis: L
 
     private val lock = Any()
     private val waiting = ArrayDeque<Task>()
-    private var running = false
+    private var running: Task? = null
 
     /** Set while a call has exceeded its time limit and has not returned. */
     @Volatile
@@ -32,13 +32,11 @@ class SyncLane(private val threads: RuntimeThreads, private val timeoutMillis: L
         fun finish(outcome: Outcome<T>) {
             if (finished.compareAndSet(false, true)) threads.control.execute { callback(outcome) }
         }
-        val task = Task(
+        lateinit var task: Task
+        task = Task(
             run = {
                 val timer = threads.after(timeoutMillis) {
-                    if (!finished.get()) {
-                        markStuck()
-                        finish(Outcome.Failed("the Service did not answer within $timeoutMillis ms"))
-                    }
+                    if (markStuck(task)) finish(Outcome.Failed("the Service did not answer within $timeoutMillis ms"))
                 }
                 val outcome = try {
                     Outcome.Done(call())
@@ -64,20 +62,21 @@ class SyncLane(private val threads: RuntimeThreads, private val timeoutMillis: L
         if (rejection != null) task.reject(rejection) else startNext()
     }
 
-    private fun markStuck() {
+    /** Returns false when the call returned just before its time limit. */
+    private fun markStuck(task: Task): Boolean {
         val dropped = synchronized(lock) {
+            if (running !== task) return false
             stuck = true
             waiting.toList().also { waiting.clear() }
         }
         dropped.forEach { it.reject("an earlier synchronous call has not returned") }
+        return true
     }
 
     private fun startNext() {
         val task = synchronized(lock) {
-            if (running) return
-            val next = waiting.removeFirstOrNull() ?: return
-            running = true
-            next
+            if (running != null) return
+            (waiting.removeFirstOrNull() ?: return).also { running = it }
         }
         try {
             threads.blocking.execute {
@@ -95,7 +94,7 @@ class SyncLane(private val threads: RuntimeThreads, private val timeoutMillis: L
 
     private fun finishRunning() {
         synchronized(lock) {
-            running = false
+            running = null
             stuck = false
         }
         startNext()

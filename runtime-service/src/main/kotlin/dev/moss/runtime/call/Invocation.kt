@@ -17,6 +17,8 @@ class Invocation(
     val connection: ClientConnection,
     val request: RuntimeRequest,
     val call: RequestBody.Call,
+    /** Monotonic, so a step of the wall clock does not affect calls under way. */
+    private val expiresNanos: Long,
 ) {
     enum class Phase {
         /** Nothing has been sent. The platform can end the call with certainty. */
@@ -28,6 +30,8 @@ class Invocation(
         /** The caller has its answer. A late terminal callback may still update the hold. */
         SETTLED,
     }
+
+    val isExpired: Boolean get() = System.nanoTime() - expiresNanos >= 0
 
     var phase = Phase.PENDING
     var entry: CatalogEntry? = null

@@ -15,6 +15,7 @@ import dev.moss.runtime.policy.Caller
 import java.io.Closeable
 import java.io.IOException
 import java.io.OutputStream
+import java.time.Instant
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -41,6 +42,9 @@ class GuestSession(
     private var lastHeardNanos = System.nanoTime()
 
     @Volatile
+    private var established = false
+
+    @Volatile
     private var closed = false
 
     /** Blocks until the stream ends. The caller provides the thread. */
@@ -50,7 +54,9 @@ class GuestSession(
         try {
             val writerThread = Thread(writer::run, "guest-writer-$guestId").apply { isDaemon = true }
             writerThread.start()
+            core.after(config.handshakeMillis) { if (!established) stream.close() }
             connection = handshake() ?: return
+            established = true
             keepAlive()
             while (true) {
                 val frame = frames.next() ?: break
@@ -119,7 +125,8 @@ class GuestSession(
             val silentMillis = (System.nanoTime() - lastHeardNanos) / 1_000_000
             if (silentMillis > config.silenceMillis) stream.close()
             else {
-                writer.control(Frames.PING, EMPTY)
+                // Lets the guest follow a host clock that was adjusted.
+                writer.control(Frames.PING, buildJsonObject { put("time", Instant.now().toString()) })
                 keepAlive()
             }
         }
@@ -140,6 +147,7 @@ class GuestSession(
         private val lock = Object()
         private val control = ArrayDeque<ByteArray>()
         private val events = ArrayDeque<ByteArray>()
+        private var queuedBytes = 0
         private var finished = false
 
         fun control(type: String, body: JsonElement) = enqueue(control, Frames.encode(type, body))
@@ -156,8 +164,9 @@ class GuestSession(
             val overflow = synchronized(lock) {
                 if (finished) return
                 queue.addLast(frame)
+                queuedBytes += frame.size
                 lock.notifyAll()
-                control.size > MAX_CONTROL_FRAMES
+                control.size > MAX_CONTROL_FRAMES || queuedBytes > MAX_QUEUED_BYTES
             }
             if (overflow) stream.close()
         }
@@ -179,7 +188,7 @@ class GuestSession(
                 while (true) {
                     val frame = synchronized(lock) {
                         while (control.isEmpty() && events.isEmpty() && !finished) lock.wait()
-                        control.removeFirstOrNull() ?: events.removeFirstOrNull()
+                        (control.removeFirstOrNull() ?: events.removeFirstOrNull())?.also { queuedBytes -= it.size }
                     } ?: break
                     output.write(frame)
                     output.flush()
@@ -195,5 +204,6 @@ class GuestSession(
     private companion object {
         val EMPTY = JsonObject(emptyMap())
         const val MAX_CONTROL_FRAMES = 512
+        const val MAX_QUEUED_BYTES = 8 * 1024 * 1024
     }
 }

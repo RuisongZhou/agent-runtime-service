@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.os.RemoteException
 import dev.moss.runtime.api.IAgentRuntime
 import dev.moss.runtime.contract.CancelTarget
+import dev.moss.runtime.contract.ContractLimits
 import dev.moss.runtime.contract.ContractNames
 import dev.moss.runtime.contract.ContractVersion
 import dev.moss.runtime.contract.EnvelopeCodec
@@ -169,11 +170,10 @@ class AgentRuntimeClient(
     /** Receives the events of the subscription returned by a call. Events so far are delivered first. */
     fun listen(subscriptionRef: JsonObject, listener: SubscriptionListener) {
         val key = requireNotNull(StreamKey.of(subscriptionRef)) { "not a subscriptionRef" }
-        val missed = synchronized(subscriptions) {
+        synchronized(subscriptions) {
             subscriptions[key] = listener
-            early.remove(key).orEmpty()
+            early.remove(key).orEmpty().forEach { deliver(key, listener, it) }
         }
-        missed.forEach { deliver(key, listener, it) }
     }
 
     private fun send(
@@ -191,6 +191,11 @@ class AgentRuntimeClient(
             return PendingCall(requestId, future)
         }
         val request = RuntimeRequest(requestId, Instant.now().plus(timeout), context.sessionId, context.projectId, body)
+        val message = EnvelopeCodec.encodeRequest(request).toUtf8()
+        if (message.size > ContractLimits.MAX_MESSAGE_BYTES) {
+            future.complete(RuntimeResponse.notStarted(requestId, ErrorCodes.INVALID_REQUEST, "the request is too large"))
+            return PendingCall(requestId, future)
+        }
         val entry = Waiting(future, current, onProgress)
         waiting[requestId] = entry
         // The Runtime answers at the deadline. This only covers an answer that got lost.
@@ -198,7 +203,7 @@ class AgentRuntimeClient(
             finish(requestId, RuntimeResponse.unknown(requestId, ErrorCodes.DEADLINE_EXCEEDED, "no answer from the Runtime"))
         }, timeout.toMillis() + ANSWER_GRACE_MILLIS, TimeUnit.MILLISECONDS)
         try {
-            current.send(operation, EnvelopeCodec.encodeRequest(request).toUtf8())
+            current.send(operation, message)
         } catch (e: RemoteException) {
             finish(requestId, RuntimeResponse.notStarted(requestId, ErrorCodes.CONNECTION_LOST, "the request was not delivered"))
         }
@@ -262,6 +267,12 @@ class AgentRuntimeClient(
         }
         descriptions.clear()
         connection = opened
+        if (closed) {
+            // close() ran meanwhile and did not know this connection.
+            opened.close()
+            lost()
+            return
+        }
         if (ready.isDone) ready = CompletableFuture()
         ready.complete(opened.welcome)
         listener.onConnected(opened.welcome)
@@ -307,14 +318,15 @@ class AgentRuntimeClient(
 
     private fun route(message: JsonObject) {
         val key = StreamKey.of(message) ?: return
-        val target = synchronized(subscriptions) {
-            subscriptions[key] ?: run {
+        // Queued under the lock, so events cannot overtake the ones that waited for listen().
+        synchronized(subscriptions) {
+            val target = subscriptions[key]
+            when {
+                target != null -> deliver(key, target, message)
                 // Bounded by the Runtime's window, because these events are not acknowledged yet.
-                if (early.size < MAX_EARLY_STREAMS) early.getOrPut(key, ::mutableListOf) += message
-                return
+                early.size < MAX_EARLY_STREAMS || key in early -> early.getOrPut(key, ::mutableListOf) += message
             }
         }
-        deliver(key, target, message)
     }
 
     private fun deliver(key: StreamKey, target: SubscriptionListener, message: JsonObject) = onEventThread {

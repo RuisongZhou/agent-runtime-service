@@ -131,4 +131,35 @@ class EventTest {
             flood.join()
         }
     }
+
+    @Test
+    fun anOverflowBeforeTheSubscriberKnowsTheIdIsReportedAfterwards(): Unit = Harness(service, config = config).use { harness ->
+        val client = harness.guest()
+        val request = client.call("svc", "watch")
+        val received = service.next()
+        (1L..60L).forEach { service.event("s1", it) }
+        Thread.sleep(50)
+        received.subscribe("s1")
+        client.answer(request)
+        assertEquals("SLOW_CONSUMER", client.channel.closedSubscriptions.poll(2, TimeUnit.SECONDS)!!.string("reason"))
+        assertEquals("s1", service.cancels.poll(2, TimeUnit.SECONDS)!!.subscriptionId)
+    }
+
+    @Test
+    fun strayEventsOfOneServiceDoNotDisplaceTheFirstEventsOfAnother() {
+        val stray = FakeService("stray", capability("read"))
+        Harness(service, stray, config = config).use { harness ->
+            val client = harness.guest()
+            client.call("stray", "read")
+            stray.next()
+            (1L..200L).forEach { stray.event("nobody", it) }
+            val request = client.call("svc", "watch")
+            val received = service.next()
+            service.event("s1", 1)
+            Thread.sleep(50)
+            received.subscribe("s1")
+            client.answer(request)
+            assertEquals(1L, client.channel.events.poll(2, TimeUnit.SECONDS)!!.sequence())
+        }
+    }
 }

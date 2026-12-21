@@ -1,6 +1,5 @@
 package dev.moss.runtime
 
-import android.os.RemoteException
 import dev.moss.runtime.binding.BindOutcome
 import dev.moss.runtime.binding.BindingState
 import dev.moss.runtime.binding.BoundService
@@ -18,6 +17,7 @@ import dev.moss.runtime.contract.CancelTarget
 import dev.moss.runtime.contract.CapabilityDeclaration
 import dev.moss.runtime.contract.ContractLimits
 import dev.moss.runtime.contract.ContractVersion
+import dev.moss.runtime.contract.Delivery
 import dev.moss.runtime.contract.DescriptorCheck
 import dev.moss.runtime.contract.EnvelopeCodec
 import dev.moss.runtime.contract.ErrorCodes
@@ -29,6 +29,7 @@ import dev.moss.runtime.contract.RequestBody
 import dev.moss.runtime.contract.RuntimeRequest
 import dev.moss.runtime.contract.RuntimeResponse
 import dev.moss.runtime.contract.Welcome
+import dev.moss.runtime.contract.sendOneway
 import dev.moss.runtime.contract.toUtf8
 import dev.moss.runtime.contract.wireValueOrNull
 import dev.moss.runtime.event.EventHub
@@ -39,6 +40,7 @@ import dev.moss.runtime.resource.HoldReconciler
 import dev.moss.runtime.resource.HoldRegistry
 import dev.moss.runtime.resource.HoldStore
 import dev.moss.runtime.resource.HostHoldVerifier
+import dev.moss.runtime.spi.IEventCredit
 import dev.moss.runtime.spi.IRuntimeControlCallback
 import dev.moss.runtime.spi.IRuntimeEventCallback
 import dev.moss.runtime.spi.ServiceEvent
@@ -46,7 +48,6 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -100,7 +101,10 @@ class RuntimeCore(
         catalog.refreshAll()
         catalog.afterRefresh(::recoverHolds)
         threads.every(config.catalogRescanMillis) { catalog.refreshAll() }
-        threads.every(config.holdStaleMillis) { holds.staleServices(config.holdStaleMillis).forEach(reconciler::checkRoutine) }
+        threads.every(config.holdStaleMillis) {
+            holds.staleServices(config.holdStaleMillis).forEach(reconciler::checkRoutine)
+            holds.servicesToCheck().forEach(reconciler::checkUncertain)
+        }
         telemetry.event("runtime_started", "instance" to instanceId, "build" to platform.buildId)
     }
 
@@ -110,6 +114,8 @@ class RuntimeCore(
             catalog.snapshot.entries.values
                 .filter { entry -> entry.declaration.capabilities.any { it.exclusiveResource != null } }
                 .map { it.serviceId }
+                .plus(holds.holds().map { it.serviceId })
+                .distinct()
                 .also(holds::requireReports)
         } else {
             holds.holds().map { it.serviceId }.distinct()
@@ -138,7 +144,7 @@ class RuntimeCore(
         if (connections.size >= config.maxConnections) {
             return ConnectResult.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connections")
         }
-        val connection = ClientConnection(generations.incrementAndGet(), caller, channel, instanceId)
+        val connection = ClientConnection(generations.incrementAndGet(), caller, channel, instanceId, threads.serial(threads.calls))
         if (connections.isEmpty()) {
             // An idle process can be cached by the system, which delays package broadcasts.
             connection.catalogCurrent = false
@@ -175,15 +181,19 @@ class RuntimeCore(
 
     private fun submit(connection: ClientConnection, operation: Operation, decode: () -> RuntimeRequest) {
         if (!connection.open) return
-        // Discovery can wait for a rescan and calls can be plentiful. Neither may delay a cancellation.
-        val pool = if (operation == Operation.CANCEL) threads.control else threads.calls
-        try {
-            pool.execute { decoded(connection, decode) { handle(connection, it) } }
-        } catch (e: RejectedExecutionException) {
+        // Nothing on the lane blocks, so a cancellation in the same order is quick as well.
+        val limit = config.maxUnreadPerConnection + if (operation == Operation.CANCEL) config.maxControlPerConnection else 0
+        if (connection.unread.incrementAndGet() > limit) {
+            connection.unread.decrementAndGet()
             telemetry.count("entry_rejected")
             decoded(connection, decode) {
-                connection.respond(RuntimeResponse.notStarted(it.requestId, ErrorCodes.RESOURCE_EXHAUSTED, "the platform is busy"))
+                connection.respond(RuntimeResponse.notStarted(it.requestId, ErrorCodes.RESOURCE_EXHAUSTED, "too many unread requests"))
             }
+            return
+        }
+        connection.lane.execute {
+            connection.unread.decrementAndGet()
+            decoded(connection, decode) { handle(connection, it) }
         }
     }
 
@@ -201,7 +211,7 @@ class RuntimeCore(
     private fun handle(connection: ClientConnection, request: RuntimeRequest) {
         if (!recovered || !connection.catalogCurrent) {
             // Nothing is answered from an outdated catalog or before old holds are known.
-            catalog.afterRefresh { threads.control.execute { handle(connection, request) } }
+            catalog.afterRefresh { connection.lane.execute { handle(connection, request) } }
             return
         }
         when (val body = request.body) {
@@ -397,11 +407,7 @@ class RuntimeCore(
                             if (isCurrent(entry, generation)) events.onEvent(entry.serviceId, generation, event)
                         } finally {
                             pending.decrementAndGet()
-                            try {
-                                event.credit?.onEventsHandled(1)
-                            } catch (e: RemoteException) {
-                                telemetry.count("credit_not_delivered")
-                            }
+                            event.credit?.let(::returnCredit)
                         }
                     }
                 }
@@ -409,7 +415,7 @@ class RuntimeCore(
             return control to eventCallback
         }
 
-        override fun onBound(bound: BoundService) = reconciler.onBound(bound.entry.serviceId)
+        override fun onBound(bound: BoundService) = reconciler.onUpdate(bound.entry.serviceId)
 
         override fun onLost(entry: CatalogEntry, generation: Long, bound: Boolean) {
             if (!bound) return
@@ -427,6 +433,13 @@ class RuntimeCore(
         }
     }
 
+    /** The sender's window shrinks for good when a credit gets lost while its process is alive. */
+    private fun returnCredit(credit: IEventCredit, attempt: Int = 1) {
+        if (sendOneway(credit) { credit.onEventsHandled(1) } == Delivery.BUSY && attempt < MAX_CREDIT_ATTEMPTS) {
+            threads.after(CREDIT_RETRY_MILLIS * attempt) { returnCredit(credit, attempt + 1) }
+        }
+    }
+
     private fun isCurrent(entry: CatalogEntry, generation: Long): Boolean =
         synchronized(bindings) { bindings[entry.serviceId] }?.takeIf { it.entry == entry }?.isCurrent(generation) == true
 
@@ -436,7 +449,7 @@ class RuntimeCore(
             return
         }
         // A valid update from a Service whose check gave up is a reason to ask it again.
-        if (holds.onReleased(holdId, entry.serviceId)) reconciler.onBound(entry.serviceId)
+        if (holds.onReleased(holdId, entry.serviceId)) reconciler.onUpdate(entry.serviceId)
     }
 
     /** Runs on the catalog thread, right after the new snapshot became visible. */
@@ -446,7 +459,7 @@ class RuntimeCore(
             old?.close("the Service was removed or replaced")
             threads.control.execute { reconciler.checkUncertain(entry.serviceId) }
         }
-        for (entry in change.added) threads.control.execute { reconciler.onBound(entry.serviceId) }
+        for (entry in change.added) threads.control.execute { reconciler.onUpdate(entry.serviceId) }
         connections.values.forEach { it.channel.catalogChanged(change.snapshot.revision) }
     }
 
@@ -468,5 +481,10 @@ class RuntimeCore(
         connections.values.forEach { disconnect(it, "the Runtime is stopping") }
         synchronized(bindings) { bindings.values.toList().also { bindings.clear() } }.forEach { it.close("the Runtime is stopping") }
         threads.close()
+    }
+
+    private companion object {
+        const val MAX_CREDIT_ATTEMPTS = 20
+        const val CREDIT_RETRY_MILLIS = 20L
     }
 }

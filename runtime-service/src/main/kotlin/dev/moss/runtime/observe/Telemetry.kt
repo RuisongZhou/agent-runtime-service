@@ -31,13 +31,18 @@ class Telemetry(private val sink: EventSink) {
         synchronized(this) {
             if (recent.size == MAX_RECENT) recent.removeFirst()
             recent.addLast("${Instant.now()} $line")
-            counters.merge(kind, 1, Long::plus)
+            increment(kind)
         }
         sink.write(line, error)
     }
 
     fun count(name: String) {
-        synchronized(this) { counters.merge(name, 1, Long::plus) }
+        synchronized(this) { increment(name) }
+    }
+
+    /** Error codes come from Services, so the number of names has to be limited. */
+    private fun increment(name: String) {
+        counters.merge(if (name in counters || counters.size < MAX_COUNTERS) name else "other", 1, Long::plus)
     }
 
     fun time(name: String, nanos: Long) {
@@ -69,5 +74,6 @@ class Telemetry(private val sink: EventSink) {
 
     private companion object {
         const val MAX_RECENT = 256
+        const val MAX_COUNTERS = 2_000
     }
 }

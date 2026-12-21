@@ -4,6 +4,7 @@ import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.contract.RetryPolicy
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.spi.JobRef
+import dev.moss.runtime.spi.SessionRef
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonArray
@@ -226,6 +227,73 @@ class CallTest {
             assertEquals("bound", result.string("bindingState"))
             assertEquals("connected", result.string("connectionState"))
             assertEquals(state, result.string("serviceHealth"))
+        }
+    }
+
+    @Test
+    fun anAnswerThatArrivedBeforeTheProcessEndedCounts(): Unit = Harness(service).use { harness ->
+        val client = harness.local()
+        repeat(200) {
+            val request = client.call("svc", "read")
+            service.next().complete()
+            service.die()
+            assertEquals("ok", client.answer(request).status())
+        }
+    }
+
+    @Test
+    fun aCancellationSentRightAfterItsCallFindsIt(): Unit = Harness(service).use { harness ->
+        val client = harness.local()
+        repeat(300) {
+            val request = client.call("svc", "read")
+            val answer = client.answer(client.cancel(request))
+            assertTrue("$answer", answer.accepted())
+            service.invocations.poll(20, TimeUnit.MILLISECONDS)?.fail("CANCELLED")
+            client.answer(request)
+        }
+    }
+
+    @Test
+    fun answersThatOtherParsersWouldRejectNeverReachTheClient(): Unit = Harness(service).use { harness ->
+        val client = harness.local()
+        for (result in listOf("NaN", "[1e]", "{\"a\":abc}", "\"\u0001\"", "[".repeat(33) + "]".repeat(33))) {
+            val request = client.call("svc", "read")
+            service.next().complete { it.result = result.toByteArray() }
+            assertEquals(result, "INVALID_SERVICE_RESPONSE", client.answer(request).code())
+        }
+        val request = client.call("svc", "read")
+        service.next().complete { it.sessionRef = SessionRef().also { ref -> ref.id = "x".repeat(300_000) } }
+        assertEquals("INVALID_SERVICE_RESPONSE", client.answer(request).code())
+    }
+
+    @Test
+    fun unusableRequestsAreAnsweredWithTheIdTheyCameWith(): Unit = Harness(service).use { harness ->
+        val client = harness.local()
+        val fields = """"protocolVersion":"1","serviceId":"svc","capabilityId":"read","capabilityVersion":"1.0""""
+        for (message in listOf(
+            """{"requestId":"r1","deadline":"+999999999-12-31T23:59:59Z",$fields,"payload":{"encoding":"application/json","data":{}}}""",
+            """{"requestId":"r1","deadline":"2099-01-01T00:00:00Z",$fields,"payload":{"encoding":"application/json","data":${"[".repeat(34)}${"]".repeat(34)}}}""",
+        )) {
+            harness.core.submit(client.connection, Operation.CALL, message.toByteArray())
+            assertEquals("INVALID_REQUEST", client.answer("r1").code())
+        }
+        harness.core.submit(client.connection, Operation.CALL, """{"requestId":"not a valid id"}""".toByteArray())
+        assertEquals("INVALID_REQUEST", client.answer("not a valid id").code())
+    }
+
+    @Test
+    fun removingAServiceWhileCallsWaitForItsBindingAnswersThem(): Unit = Harness(service).use { harness ->
+        val client = harness.local()
+        repeat(100) { round ->
+            val requests = List(4) { client.call("svc", "read", timeoutMillis = 60_000) }
+            harness.uninstall(service)
+            requests.forEach { request ->
+                service.invocations.poll(5, TimeUnit.MILLISECONDS)?.complete()
+                assertTrue("round $round", client.answer(request).status() != null)
+            }
+            service.invocations.clear()
+            harness.install(service)
+            client.discover()
         }
     }
 }

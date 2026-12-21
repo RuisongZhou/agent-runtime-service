@@ -219,10 +219,15 @@ class ServiceBinding(
 
     /** Ends the binding for good because the entry left the catalog. */
     fun close(reason: String) {
-        val current = synchronized(lock) {
+        val current: Long
+        val dropped: List<(BindOutcome) -> Unit>
+        synchronized(lock) {
             closed = true
-            generation
+            current = generation
+            // Nobody will start binding for calls that arrived just before.
+            dropped = if (state == BindingState.UNBOUND) waiters.toList().also { waiters.clear() } else emptyList()
         }
+        dropped.forEach { it(unavailable(reason)) }
         fail(current, reason)
     }
 

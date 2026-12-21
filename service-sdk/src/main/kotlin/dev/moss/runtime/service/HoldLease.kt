@@ -55,6 +55,11 @@ class HoldLease internal constructor(
         }
     }
 
+    /** The answer that said "released" was lost, so the Runtime has to be told separately. */
+    internal fun announceIfReleased() {
+        if (isReleased) table.announce(holdId)
+    }
+
     internal fun snapshot(): ResourceHold? = gate.read {
         if (released) return null
         ResourceHold().also {
@@ -95,6 +100,8 @@ class HoldTable internal constructor(private val notifyReleased: (holdId: String
         synchronized(leases) { leases.remove(lease.holdId) }
         if (notify) notifyReleased(lease.holdId)
     }
+
+    internal fun announce(holdId: String) = notifyReleased(holdId)
 
     internal fun snapshot(): Array<ResourceHold> = all().mapNotNull { it.snapshot() }.toTypedArray()
 }

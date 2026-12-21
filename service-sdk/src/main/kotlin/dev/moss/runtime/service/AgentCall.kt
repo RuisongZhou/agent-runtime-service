@@ -1,7 +1,5 @@
 package dev.moss.runtime.service
 
-import android.os.RemoteException
-import android.util.Log
 import dev.moss.runtime.contract.CallStatus
 import dev.moss.runtime.contract.CapabilityDeclaration
 import dev.moss.runtime.contract.ContractLimits
@@ -9,6 +7,7 @@ import dev.moss.runtime.contract.ContractNames
 import dev.moss.runtime.contract.ErrorCodes
 import dev.moss.runtime.contract.Execution
 import dev.moss.runtime.contract.HoldState
+import dev.moss.runtime.contract.sendOneway
 import dev.moss.runtime.contract.toUtf8
 import dev.moss.runtime.spi.IAgentCallback
 import dev.moss.runtime.spi.InvokeError
@@ -69,14 +68,13 @@ class AgentCall internal constructor(
     /** Best effort. The Runtime limits rate and size. */
     fun progress(data: JsonElement) {
         if (answered.get()) return
-        send {
-            callback.onProgress(ProgressEvent().also {
-                it.invocationId = invocationId
-                it.sequence = progressSequence.incrementAndGet()
-                it.encoding = ContractNames.ENCODING_JSON
-                it.data = data.toUtf8()
-            })
+        val event = ProgressEvent().also {
+            it.invocationId = invocationId
+            it.sequence = progressSequence.incrementAndGet()
+            it.encoding = ContractNames.ENCODING_JSON
+            it.data = data.toUtf8()
         }
+        sendOneway(callback) { callback.onProgress(event) }
     }
 
     /** [hold] tells what happens to the lease: keep it for later operations or release it (default). */
@@ -111,17 +109,16 @@ class AgentCall internal constructor(
         val bytes = result?.toUtf8()?.takeIf { it.size <= ContractLimits.MAX_PAYLOAD_BYTES }
         val state = lease?.settle(hold)
         onAnswered(this)
-        send {
-            callback.onError(InvokeError().also {
-                it.invocationId = invocationId
-                it.code = code
-                it.message = message
-                it.execution = execution?.wire
-                it.encoding = bytes?.let { ContractNames.ENCODING_JSON }
-                it.result = bytes
-                it.holdState = state?.wire
-            })
+        val error = InvokeError().also {
+            it.invocationId = invocationId
+            it.code = code
+            it.message = message
+            it.execution = execution?.wire
+            it.encoding = bytes?.let { ContractNames.ENCODING_JSON }
+            it.result = bytes
+            it.holdState = state?.wire
         }
+        sendAnswer { callback.onError(error) }
     }
 
     private fun answer(status: CallStatus, result: JsonElement?, hold: HoldState, fill: (InvokeResult) -> Unit) {
@@ -133,24 +130,21 @@ class AgentCall internal constructor(
         if (!answered.compareAndSet(false, true)) return
         val state = lease?.settle(hold)
         onAnswered(this)
-        send {
-            callback.onComplete(InvokeResult().also {
-                it.invocationId = invocationId
-                it.status = status.wire
-                it.encoding = bytes?.let { ContractNames.ENCODING_JSON }
-                it.result = bytes
-                it.holdState = state?.wire
-                fill(it)
-            })
+        val answer = InvokeResult().also {
+            it.invocationId = invocationId
+            it.status = status.wire
+            it.encoding = bytes?.let { ContractNames.ENCODING_JSON }
+            it.result = bytes
+            it.holdState = state?.wire
+            fill(it)
         }
+        sendAnswer { callback.onComplete(answer) }
     }
 
-    private inline fun send(transaction: () -> Unit) {
-        try {
-            transaction()
-        } catch (e: RemoteException) {
-            // The caller gets "unknown" from the Runtime, or finds the job again with its key.
-            Log.w("AgentService", "answer of $invocationId was not delivered: ${e.javaClass.simpleName}")
-        }
-    }
+    /**
+     * Without an answer the caller gets "unknown" from the Runtime, or finds a job again with its key.
+     * A release that was only part of the answer is announced to the Runtime that runs now.
+     */
+    private fun sendAnswer(call: () -> Unit) =
+        Retry.send(callback, "answer of $invocationId", onGone = { lease?.announceIfReleased() }, call = call)
 }

@@ -53,5 +53,5 @@ fn run() -> Result<(), String> {
     } else {
         std::thread::spawn(move || host.run_upstream(upstream));
     }
-    bridge.run_local(&listener).map_err(|error| format!("{local}: {error}"))
+    bridge.run_local(&listener)
 }

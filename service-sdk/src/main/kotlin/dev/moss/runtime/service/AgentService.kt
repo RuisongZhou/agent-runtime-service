@@ -6,7 +6,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.IBinder
-import android.os.RemoteException
 import android.util.Log
 import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.ContractLimits
@@ -146,7 +145,7 @@ abstract class AgentService : Service() {
             val lease = request.holdId?.let {
                 state.holds.open(it, capability!!.exclusiveResource ?: ContractNames.RESOURCE_SYSTEM_UI, request.callerId, request.sessionId.orEmpty())
             }
-            val call = AgentCall(request, callback, capability!!, payload!!, lease) { state.calls.remove(it.invocationId) }
+            val call = AgentCall(request, callback, capability!!, payload!!, lease) { state.calls.remove(it.invocationId, it) }
             state.calls[call.invocationId] = call
             try {
                 state.workers.execute { run(call) }
@@ -171,15 +170,12 @@ abstract class AgentService : Service() {
                         } == true
                     else -> false
                 }
-                try {
-                    callback.onCancelResult(CancelResult().also {
-                        it.requestId = request.requestId
-                        it.accepted = accepted
-                        if (!accepted) it.reason = "NOT_ACTIVE"
-                    })
-                } catch (e: RemoteException) {
-                    Log.w(TAG, "cancel result was not delivered")
+                val result = CancelResult().also {
+                    it.requestId = request.requestId
+                    it.accepted = accepted
+                    if (!accepted) it.reason = "NOT_ACTIVE"
                 }
+                Retry.send(callback, "cancel result") { callback.onCancelResult(result) }
             }
         }
     }
@@ -196,17 +192,14 @@ abstract class AgentService : Service() {
     }
 
     private fun reject(request: InvokeRequest, callback: IAgentCallback, code: String, message: String) {
-        try {
-            callback.onError(InvokeError().also {
-                it.invocationId = request.invocationId
-                it.code = code
-                it.message = message
-                it.execution = Execution.NOT_STARTED.wire
-                it.holdState = request.holdId?.let { HoldState.RELEASED.wire }
-            })
-        } catch (e: RemoteException) {
-            Log.w(TAG, "rejection was not delivered")
+        val error = InvokeError().also {
+            it.invocationId = request.invocationId
+            it.code = code
+            it.message = message
+            it.execution = Execution.NOT_STARTED.wire
+            it.holdState = request.holdId?.let { HoldState.RELEASED.wire }
         }
+        Retry.send(callback, "rejection") { callback.onError(error) }
     }
 
     private fun requireRuntime() {
@@ -256,11 +249,7 @@ abstract class AgentService : Service() {
 
         /** Without a Runtime the release is found through the next snapshot. */
         val holds = HoldTable { holdId ->
-            try {
-                control?.onResourceReleased(holdId)
-            } catch (e: RemoteException) {
-                Log.w(TAG, "release of $holdId was not delivered")
-            }
+            control?.let { target -> Retry.send(target, "release of $holdId") { target.onResourceReleased(holdId) } }
         }
         val workers: ExecutorService = pool("agent-worker", threads = 8, queue = 32)
 

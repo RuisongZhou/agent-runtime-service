@@ -235,7 +235,7 @@ impl Client {
             if waiting.connected {
                 waiting.answers.insert(request_id.clone(), sender.clone());
                 let queued = if kind == frame::CANCEL {
-                    self.0.outbox.push_urgent(bytes)
+                    self.0.outbox.push_reserved(bytes)
                 } else {
                     self.0.outbox.push(bytes)
                 };
@@ -286,7 +286,13 @@ impl Shared {
                     notify(Notice::Renewed);
                 }
             }
-            frame::PING => drop(self.outbox.push_urgent(Frame::new(frame::PONG, json!({})).encode())),
+            frame::PING => {
+                // The host clock may have been adjusted since the welcome.
+                if let Some(clock) = clock_of(&frame.body) {
+                    self.welcome.write().unwrap().1 = clock;
+                }
+                drop(self.outbox.push_urgent(Frame::new(frame::PONG, json!({})).encode()));
+            }
             _ => {}
         }
     }

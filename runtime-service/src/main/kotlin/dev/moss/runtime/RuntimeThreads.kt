@@ -4,6 +4,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.SynchronousQueue
@@ -14,7 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** Bounded pools, split so that cancellations and releases never wait behind calls or events. */
 class RuntimeThreads(private val onUncaught: (Throwable) -> Unit) : AutoCloseable {
-    /** Parses requests and dispatches calls. Rejects when full. */
+    /** Parses and dispatches requests, one lane per connection. */
     val calls: ExecutorService = pool("calls", threads = 8, queue = 128)
 
     /** Terminal callbacks, releases and cancellations. Its load is bounded by the calls in flight. */
@@ -47,7 +48,16 @@ class RuntimeThreads(private val onUncaught: (Throwable) -> Unit) : AutoCloseabl
                 waiting.addLast(task)
                 !running.also { running = true }
             }
-            if (start) pool.execute(::drain)
+            if (!start) return@Executor
+            try {
+                pool.execute(::drain)
+            } catch (e: RejectedExecutionException) {
+                synchronized(waiting) {
+                    running = false
+                    waiting.clear()
+                }
+                throw e
+            }
         }
     }
 

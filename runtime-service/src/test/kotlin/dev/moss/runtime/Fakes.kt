@@ -23,6 +23,7 @@ import dev.moss.runtime.contract.toSpi
 import dev.moss.runtime.observe.Telemetry
 import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.resource.Hold
+import dev.moss.runtime.resource.HoldReconciler
 import dev.moss.runtime.resource.HoldStore
 import dev.moss.runtime.resource.HostHoldVerifier
 import dev.moss.runtime.spi.CancelRequest
@@ -44,6 +45,7 @@ import dev.moss.runtime.spi.SubscriptionRef
 import java.time.Instant
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -80,6 +82,9 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     val binds = AtomicInteger()
     val invocations: BlockingQueue<Received> = LinkedBlockingQueue()
     val invokeCount = AtomicInteger()
+
+    /** Everything that has arrived, unlike [invocations] never taken away. */
+    val received = CopyOnWriteArrayList<Received>()
     val cancels: BlockingQueue<CancelRequest> = LinkedBlockingQueue()
 
     @Volatile var cancelAnswer: Boolean? = true
@@ -87,6 +92,20 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     @Volatile var describe: () -> ServiceDescriptor = { entry().declaration.toSpi() }
     @Volatile var snapshot: () -> ResourceSnapshot = { ResourceSnapshot().also { it.ready = true; it.holds = emptyArray() } }
     @Volatile var dead = false
+
+    /** While set, oneway calls wait in order, like in the Binder queue of a busy process. Synchronous calls overtake them. */
+    @Volatile var queueing = false
+    private val queued = ArrayDeque<() -> Unit>()
+
+    private fun oneway(call: () -> Unit) {
+        val later = synchronized(queued) { queueing.also { if (it) queued.addLast(call) } }
+        if (!later) call()
+    }
+
+    fun deliverQueued() {
+        val calls = synchronized(queued) { queueing = false; queued.toList().also { queued.clear() } }
+        calls.forEach { it() }
+    }
     @Volatile var control: IRuntimeControlCallback? = null
     @Volatile var events: IRuntimeEventCallback? = null
     @Volatile var listener: ServiceBinder.Listener? = null
@@ -109,15 +128,22 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
 
         override fun invoke(request: InvokeRequest, callback: IAgentCallback) {
             if (dead) throw DeadObjectException()
-            invokeCount.incrementAndGet()
-            invocations += Received(request, callback)
+            oneway {
+                invokeCount.incrementAndGet()
+                val item = Received(request, callback)
+                received += item
+                invocations += item
+            }
         }
 
         override fun cancel(request: CancelRequest, callback: ICancelCallback) {
             if (dead) throw DeadObjectException()
-            cancels += request
-            cancelAnswer?.let { answer ->
-                callback.onCancelResult(CancelResult().also { it.requestId = request.requestId; it.accepted = answer })
+            oneway {
+                val marker = request.requestId.startsWith(HoldReconciler.MARKER_PREFIX)
+                if (!marker) cancels += request
+                (if (marker) false else cancelAnswer)?.let { answer ->
+                    callback.onCancelResult(CancelResult().also { it.requestId = request.requestId; it.accepted = answer })
+                }
             }
         }
     }
@@ -173,8 +199,10 @@ class MemoryHoldStore(holds: List<Hold> = emptyList(), lost: Boolean = false) : 
     override val initial = HoldStore.Initial(holds, lost)
 
     @Volatile var saved = holds
-    override fun save(holds: List<Hold>) {
+    @Volatile var complete = !lost
+    override fun save(holds: List<Hold>, complete: Boolean) {
         saved = holds
+        this.complete = complete
     }
 }
 

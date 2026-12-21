@@ -10,9 +10,19 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-/** Bounded JSON helpers. Input from another process is parsed only through this object. */
+/**
+ * Bounded JSON helpers. Input from another process is parsed only through this object, which is
+ * stricter than the library: whatever it accepts is valid for every other JSON parser as well, and
+ * does not grow when it is written again.
+ */
 object BoundedJson {
-    fun parse(bytes: ByteArray, maxBytes: Int = ContractLimits.MAX_MESSAGE_BYTES): JsonElement {
+    private val NUMBER = Regex("""-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?""")
+
+    fun parse(
+        bytes: ByteArray,
+        maxBytes: Int = ContractLimits.MAX_MESSAGE_BYTES,
+        maxDepth: Int = ContractLimits.MAX_JSON_DEPTH,
+    ): JsonElement {
         if (bytes.size > maxBytes) throw MalformedJsonException("message exceeds $maxBytes bytes")
         val text = try {
             Charsets.UTF_8.newDecoder()
@@ -22,29 +32,55 @@ object BoundedJson {
         } catch (e: CharacterCodingException) {
             throw MalformedJsonException("not valid UTF-8")
         }
-        requireDepth(text)
-        return try {
+        requireStructure(text, maxDepth)
+        val element = try {
             Json.parseToJsonElement(text)
         } catch (e: SerializationException) {
             throw MalformedJsonException("not valid JSON")
         }
+        requireLiterals(element)
+        return element
     }
 
-    fun parseObject(bytes: ByteArray, maxBytes: Int = ContractLimits.MAX_MESSAGE_BYTES): JsonObject =
-        parse(bytes, maxBytes) as? JsonObject ?: throw MalformedJsonException("expected a JSON object")
+    fun parseObject(
+        bytes: ByteArray,
+        maxBytes: Int = ContractLimits.MAX_MESSAGE_BYTES,
+        maxDepth: Int = ContractLimits.MAX_JSON_DEPTH,
+    ): JsonObject = parse(bytes, maxBytes, maxDepth) as? JsonObject ?: throw MalformedJsonException("expected a JSON object")
 
-    /** Checked before parsing because the parser recurses. */
-    private fun requireDepth(text: String) {
+    fun depth(element: JsonElement): Int = when (element) {
+        is JsonObject -> 1 + (element.values.maxOfOrNull(::depth) ?: 0)
+        is JsonArray -> 1 + (element.maxOfOrNull(::depth) ?: 0)
+        else -> 0
+    }
+
+    /** The library passes unquoted words such as NaN through as literals. */
+    private fun requireLiterals(element: JsonElement) {
+        when (element) {
+            is JsonObject -> element.values.forEach(::requireLiterals)
+            is JsonArray -> element.forEach(::requireLiterals)
+            is JsonPrimitive -> {
+                val valid = element.isString || element.content in KEYWORDS || NUMBER.matches(element.content)
+                if (!valid) throw MalformedJsonException("not valid JSON")
+            }
+        }
+    }
+
+    private val KEYWORDS = setOf("true", "false", "null")
+
+    /** Checked before parsing because the parser recurses. Control characters would be escaped and grow. */
+    private fun requireStructure(text: String, maxDepth: Int) {
         var depth = 0
         var inString = false
         var i = 0
         while (i < text.length) {
             val c = text[i]
             if (inString) {
+                if (c < ' ') throw MalformedJsonException("control character in a string")
                 if (c == '\\') i++ else if (c == '"') inString = false
             } else when (c) {
                 '"' -> inString = true
-                '{', '[' -> if (++depth > ContractLimits.MAX_JSON_DEPTH) throw MalformedJsonException("nesting is too deep")
+                '{', '[' -> if (++depth > maxDepth) throw MalformedJsonException("nesting is too deep")
                 '}', ']' -> depth--
             }
             i++

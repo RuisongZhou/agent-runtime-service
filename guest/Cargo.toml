@@ -11,7 +11,8 @@ publish = false
 
 [workspace.dependencies]
 libc = "0.2"
-serde_json = "1"
+# Numbers pass through the Bridge exactly as they were written.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 runtime-client = { path = "crates/runtime-client" }
 
 [workspace.lints.rust]

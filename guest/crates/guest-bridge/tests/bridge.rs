@@ -35,6 +35,7 @@ impl Setup {
             min_backoff: Duration::from_millis(5),
             max_backoff: Duration::from_millis(20),
             connect_wait: Duration::from_millis(500),
+            handshake: Duration::from_millis(500),
             ..Config::default()
         });
         let local = endpoint(&setup.directory, "down").listen().unwrap();
@@ -306,4 +307,79 @@ fn duplicate_ids_and_other_protocols_are_refused_locally() {
         Frame::read(&mut other).unwrap().unwrap().text("code"),
         Some("UNSUPPORTED_PROTOCOL")
     );
+}
+
+#[test]
+fn bad_messages_of_one_client_do_not_reach_the_shared_connection() {
+    let setup = Setup::new();
+    let mut runtime = setup.accept("one");
+    let mut raw = endpoint(&setup.directory, "down").connect().unwrap();
+    raw.set_read_timeout(SHORT).unwrap();
+    Frame::new(frame::HELLO, json!({"protocolVersions": ["1"], "client": "raw"}))
+        .write(&mut raw)
+        .unwrap();
+    Frame::read(&mut raw).unwrap();
+    let nested = (0..60).fold(json!(1), |inner, _| json!([inner]));
+    for (id, payload) in [("deep", nested), ("not a valid id", json!(1))] {
+        Frame::new(frame::CALL, json!({"requestId": id, "payload": payload}))
+            .write(&mut raw)
+            .unwrap();
+        let refusal = Frame::read(&mut raw).unwrap().unwrap();
+        assert_eq!(
+            (refusal.text("requestId"), &refusal.body["error"]["execution"]),
+            (Some(id), &json!("not_started"))
+        );
+    }
+    std::io::Write::write_all(&mut raw, b"\0\0\0\x03NaN").unwrap();
+
+    let (client, _) = setup.client();
+    let pending = client.call(call("a"));
+    let request = runtime.next(frame::CALL);
+    std::io::Write::write_all(&mut runtime.0, b"\0\0\0\x03NaN").unwrap();
+    runtime.answer(&request, json!({}));
+    assert_eq!(pending.wait().status, Status::Ok);
+}
+
+#[test]
+fn a_cancellation_follows_its_call_and_the_host_clock_is_followed() {
+    let setup = Setup::new();
+    let mut runtime = setup.accept("one");
+    let (client, _) = setup.client();
+    let pending = client.call(call("slow"));
+    let id = pending.request_id.clone();
+    let canceller = client.clone();
+    std::thread::spawn(move || canceller.cancel(&id, &Context::default(), SHORT));
+    // Both were sent before the Runtime read anything.
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(runtime.next(frame::CALL).text("requestId"), Some(pending.request_id.as_str()));
+    runtime.next(frame::CANCEL);
+
+    runtime.send(frame::PING, json!({"time": "2027-01-01T00:00:00Z"}));
+    runtime.next(frame::PONG);
+    std::thread::sleep(Duration::from_millis(50));
+    client.call(call("later"));
+    assert!(
+        runtime
+            .next(frame::CALL)
+            .text("deadline")
+            .unwrap()
+            .starts_with("2027-01-01T00:00:0")
+    );
+    drop(setup.client().0.call(call("new client")));
+    assert!(
+        runtime
+            .next(frame::CALL)
+            .text("deadline")
+            .unwrap()
+            .starts_with("2027-01-01T00:00:0")
+    );
+}
+
+#[test]
+fn a_client_that_never_introduces_itself_is_disconnected() {
+    let setup = Setup::new();
+    let _runtime = setup.accept("one");
+    let mut silent = endpoint(&setup.directory, "down").connect().unwrap();
+    silent.set_read_timeout(SHORT).unwrap();
+    assert_eq!(Frame::read(&mut silent).unwrap(), None);
 }

@@ -1,8 +1,9 @@
 package dev.moss.runtime.service
 
-import android.os.RemoteException
 import dev.moss.runtime.contract.ContractLimits
 import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.Delivery
+import dev.moss.runtime.contract.sendOneway
 import dev.moss.runtime.contract.toUtf8
 import dev.moss.runtime.spi.IEventCredit
 import dev.moss.runtime.spi.IRuntimeEventCallback
@@ -60,14 +61,17 @@ class EventStream internal constructor(
 internal class EventSender {
     private val waiting = ArrayDeque<ServiceEvent>()
     private var target: IRuntimeEventCallback? = null
-    private var underWay = 0
+
+    /** Sizes of the events under way, oldest first. */
+    private val underWay = ArrayDeque<Int>()
+    private var retrying = false
     private var credit: IEventCredit = newCredit()
 
     /** A new binding starts with an empty window. Its subscriptions start over as well. */
     fun connect(callback: IRuntimeEventCallback?) = synchronized(this) {
         target = callback
         waiting.clear()
-        underWay = 0
+        underWay.clear()
         credit = newCredit()
     }
 
@@ -80,17 +84,33 @@ internal class EventSender {
 
     private fun pump() {
         val callback = target ?: return
-        while (underWay < WINDOW) {
-            val event = waiting.removeFirstOrNull() ?: return
+        while (underWay.size < WINDOW && underWay.sum() < WINDOW_BYTES) {
+            val event = waiting.firstOrNull() ?: return
             event.credit = credit
-            try {
-                callback.onEvent(event)
-                underWay++
-            } catch (e: RemoteException) {
-                // The Runtime is gone. It starts over with a new binding.
-                target = null
-                waiting.clear()
-                return
+            when (sendOneway(callback) { callback.onEvent(event) }) {
+                Delivery.SENT -> {
+                    waiting.removeFirst()
+                    underWay.addLast(event.data.size)
+                }
+                // Other transactions fill the buffer. A credit continues, or the timer when none is due.
+                Delivery.BUSY -> return retryLater()
+                Delivery.GONE -> {
+                    // The Runtime starts over with a new binding.
+                    target = null
+                    waiting.clear()
+                    return
+                }
+            }
+        }
+    }
+
+    private fun retryLater() {
+        if (retrying) return
+        retrying = true
+        Retry.later(Retry.DELAY_MILLIS) {
+            synchronized(this) {
+                retrying = false
+                pump()
             }
         }
     }
@@ -98,7 +118,7 @@ internal class EventSender {
     private fun newCredit(): IEventCredit = object : IEventCredit.Stub() {
         override fun onEventsHandled(count: Int) = synchronized(this@EventSender) {
             if (credit === this) {
-                underWay = (underWay - count).coerceAtLeast(0)
+                repeat(count.coerceIn(0, underWay.size)) { underWay.removeFirst() }
                 pump()
             }
         }
@@ -106,6 +126,9 @@ internal class EventSender {
 
     private companion object {
         const val WINDOW = 32
+
+        /** The asynchronous half of the Runtime's Binder buffer is about 500 KB and shared by everyone. */
+        const val WINDOW_BYTES = 128 * 1024
         const val MAX_WAITING = 256
     }
 }

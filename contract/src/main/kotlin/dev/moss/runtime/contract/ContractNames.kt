@@ -38,7 +38,13 @@ object ContractLimits {
     const val MAX_DESCRIPTOR_BYTES = 64 * 1024
     const val MAX_SCHEMA_BYTES = 64 * 1024
     const val MAX_CAPABILITIES = 128
+
+    /** Nesting of a business payload, a schema or an event. */
     const val MAX_JSON_DEPTH = 32
+
+    /** Envelopes and frames wrap a payload in a few more levels. */
+    const val MAX_ENVELOPE_DEPTH = MAX_JSON_DEPTH + 8
+    const val MAX_CURSOR_LENGTH = 1024
     const val MAX_SCHEMA_NODES = 4096
 }
 

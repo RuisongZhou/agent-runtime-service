@@ -7,7 +7,6 @@ import java.io.InputStream
 import java.io.OutputStream
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -34,6 +33,9 @@ object Frames {
     /** First frame from a trusted host gateway. Names the guest that owns the stream. */
     const val GUEST = "guest"
 
+    /** Type of a frame whose content is not a valid message. Its length was fine, so the stream goes on. */
+    const val MALFORMED = "malformed"
+
     fun encode(type: String, body: JsonElement): ByteArray {
         val json = buildJsonObject {
             put("type", type)
@@ -53,7 +55,7 @@ object Frames {
 
 data class Frame(val type: String, val body: JsonObject)
 
-/** A peer that breaks the framing cannot be resynchronised, so the stream must be closed. */
+/** Broken framing cannot be resynchronised, so the stream must be closed. */
 class FrameException(message: String) : IOException(message)
 
 class FrameReader(input: InputStream) {
@@ -72,13 +74,16 @@ class FrameReader(input: InputStream) {
         } catch (e: EOFException) {
             throw FrameException("stream ended inside a frame")
         }
+        // A stream can carry many callers. One bad message must not end it for the others.
         val json = try {
-            BoundedJson.parseObject(bytes, Frames.MAX_FRAME_BYTES)
+            BoundedJson.parseObject(bytes, Frames.MAX_FRAME_BYTES, ContractLimits.MAX_ENVELOPE_DEPTH + 1)
         } catch (e: MalformedJsonException) {
-            throw FrameException(e.message!!)
+            return MALFORMED
         }
-        val type = (json["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw FrameException("frame has no type")
-        val body = json["body"] as? JsonObject ?: throw FrameException("frame has no body")
-        return Frame(type, body)
+        return Frame(json.string("type") ?: return MALFORMED, json["body"] as? JsonObject ?: return MALFORMED)
+    }
+
+    private companion object {
+        val MALFORMED = Frame(Frames.MALFORMED, JsonObject(emptyMap()))
     }
 }

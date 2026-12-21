@@ -25,6 +25,8 @@ pub struct Config {
     pub connect_wait: Duration,
     /// The Runtime pings well within this time, so silence means the connection is dead.
     pub silence: Duration,
+    /// How long a new local client may take to introduce itself.
+    pub handshake: Duration,
     /// Frames that may wait for a peer that does not read.
     pub queue: usize,
     pub max_clients: usize,
@@ -38,6 +40,7 @@ impl Default for Config {
             max_backoff: Duration::from_secs(1),
             connect_wait: Duration::from_secs(3),
             silence: Duration::from_secs(70),
+            handshake: Duration::from_secs(10),
             queue: 256,
             max_clients: 64,
         }
@@ -238,6 +241,13 @@ impl Bridge {
                     bytes: Frame::new(frame::PONG, json!({})).encode(),
                     request_id: None,
                 });
+                // Local clients follow the host clock as well.
+                if let (Some(upstream), Some(time)) = (&mut state.upstream, frame.body.get("time")) {
+                    upstream.welcome.insert("time".to_owned(), time.clone());
+                    upstream.since = Instant::now();
+                    let notice = frame.encode();
+                    state.clients.values().for_each(|client| deliver(client, notice.clone()));
+                }
             }
             frame::RESPONSE => {
                 let Some(route) = frame.text("requestId").and_then(|id| state.requests.remove(id)) else {
@@ -291,10 +301,18 @@ impl Bridge {
         }
     }
 
-    /// Accepts local clients until the listener fails.
-    pub fn run_local(self: &Arc<Self>, listener: &Listener) -> io::Result<()> {
+    /// Accepts local clients. Never returns.
+    pub fn run_local(self: &Arc<Self>, listener: &Listener) -> ! {
         loop {
-            let (stream, _) = listener.accept()?;
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                // Descriptors can run out for a while. Local clients must not be able to stop the Bridge.
+                Err(error) => {
+                    log(&format!("cannot accept a local client: {error}"));
+                    std::thread::sleep(self.config.max_backoff);
+                    continue;
+                }
+            };
             let bridge = Arc::clone(self);
             std::thread::spawn(move || {
                 // A broken local client only affects itself.
@@ -309,6 +327,7 @@ impl Bridge {
     pub fn serve(&self, mut stream: Stream) -> io::Result<()> {
         // A client that stops reading must not hold its writer thread forever.
         stream.set_write_timeout(Duration::from_secs(10))?;
+        stream.set_read_timeout(self.config.handshake)?;
         let hello = Frame::read(&mut stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
         let speaks = hello
             .body
@@ -319,6 +338,7 @@ impl Bridge {
             let body = json!({"code": "UNSUPPORTED_PROTOCOL", "reason": "expected hello with protocol version 1"});
             return Frame::new(frame::GOODBYE, body).write(&mut stream);
         }
+        stream.set_read_timeout(Duration::ZERO)?;
         let id = self.next_client.fetch_add(1, Ordering::Relaxed);
         let outbox = Arc::new(Outbox::new(self.config.queue));
         if let Err(reason) = self.admit(id, &stream, &outbox)? {
@@ -389,7 +409,11 @@ impl Bridge {
                         response_frame(Response::not_started("", code::INVALID_REQUEST, "requestId is missing")),
                     );
                 };
-                let refusal = if state.requests.contains_key(&request_id) {
+                let refusal = if !is_valid_id(&request_id) {
+                    Some((code::INVALID_REQUEST, "requestId is invalid"))
+                } else if !frame.is_shallow() {
+                    Some((code::INVALID_REQUEST, "the request is nested too deeply"))
+                } else if state.requests.contains_key(&request_id) {
                     Some((code::INVALID_REQUEST, "requestId is already in use"))
                 } else if let Some(upstream) = &state.upstream {
                     let item = Outgoing {
@@ -397,7 +421,7 @@ impl Bridge {
                         request_id: Some(request_id.clone()),
                     };
                     let queued = if frame.kind == frame::CANCEL {
-                        upstream.outbox.push_urgent(item)
+                        upstream.outbox.push_reserved(item)
                     } else {
                         upstream.outbox.push(item)
                     };
@@ -447,6 +471,11 @@ impl Bridge {
             }
         }
     }
+}
+
+/// The rule of the Runtime. It cannot answer a request whose ID it does not accept.
+fn is_valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:@/-".contains(&b))
 }
 
 fn response_frame(response: Response) -> Vec<u8> {

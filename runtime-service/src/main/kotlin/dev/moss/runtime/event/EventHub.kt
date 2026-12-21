@@ -47,7 +47,7 @@ class EventHub(
         /** Events wait until the subscriber has been told the subscription ID. */
         var active = false
 
-        /** Set once the Service ended the subscription. Buffered events are delivered first. */
+        /** Set once the subscription is over. Buffered events are delivered first. */
         var endReason: String? = null
     }
 
@@ -178,6 +178,12 @@ class EventHub(
     }
 
     private fun end(subscription: Subscription, reason: String) {
+        if (!subscription.active) {
+            // The subscriber does not know the ID yet, so the notice has to wait for it.
+            subscription.endReason = reason
+            subscription.buffer.clear()
+            return
+        }
         subscriptions.remove(subscription.owner.key)
         telemetry.event("subscription_closed", "service" to subscription.owner.key.serviceId, "request" to subscription.owner.requestId, "reason" to reason)
         subscription.connection.channel.subscriptionClosed(buildJsonObject {
@@ -192,12 +198,14 @@ class EventHub(
         val limit = System.nanoTime() - config.earlyEventMillis * 1_000_000
         early.removeAll { it.second.nanos < limit }
         // Beyond the buffer the sequence gap tells the subscriber that something is missing.
-        if (early.size >= config.earlyEventBuffer) telemetry.count("early_event_dropped") else early.addLast(key to item)
+        val waiting = early.count { it.first.serviceId == key.serviceId }
+        if (waiting >= config.earlyEventBuffer) telemetry.count("early_event_dropped") else early.addLast(key to item)
     }
 
     private fun encode(key: Key, event: ServiceEvent): JsonObject? {
         val data = event.data ?: return null
         if (event.encoding != ContractNames.ENCODING_JSON) return null
+        if (event.cursor.orEmpty().length > ContractLimits.MAX_CURSOR_LENGTH) return null
         val content = try {
             if (data.isEmpty()) JsonNull else BoundedJson.parse(data, ContractLimits.MAX_EVENT_BYTES)
         } catch (e: MalformedJsonException) {
