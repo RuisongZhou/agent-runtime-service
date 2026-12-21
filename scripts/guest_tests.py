@@ -348,7 +348,7 @@ def prepare(options):
     if "vm" in options.transport:
         host("adb", "push", ROOT / "scripts/guest_vm/init", ROOT / "scripts/guest_vm/make_initramfs.sh", f"{WORK}/")
         if not shell(f"ls {ALPINE}/usr/bin/qemu-system-aarch64", check=False).startswith("/"):
-            sys.exit(f"no QEMU in {ALPINE}, see README.md for the preparation")
+            sys.exit(f"no QEMU in {ALPINE}, run scripts/guest_vm/prepare.sh first")
         # Mounts do not survive a reboot of the device.
         shell(f"mountpoint -q {ALPINE}/dev || mount -o bind /dev {ALPINE}/dev; mountpoint -q {ALPINE}/proc || mount -t proc proc {ALPINE}/proc")
         shell(f"PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp chroot {ALPINE} /bin/sh /ars/make_initramfs.sh /ars/bin /ars/guest.cpio.gz")

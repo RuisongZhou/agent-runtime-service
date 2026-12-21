@@ -394,7 +394,10 @@ class CallRouter(
         val now = System.nanoTime()
         telemetry.time("call_total", now - invocation.startedNanos)
         if (invocation.dispatchedNanos != 0L) telemetry.time("call_service", now - invocation.dispatchedNanos)
-        telemetry.count("result.${response.error?.code ?: response.status.wire}")
+        val outcome = response.error?.code ?: response.status.wire
+        telemetry.count("result.$outcome")
+        // Only for resolved targets, so that callers cannot create counters with invented names.
+        invocation.capability?.let { telemetry.count("call.${invocation.call.serviceId}/${it.id}@${it.version}.$outcome") }
         telemetry.event(
             "call_settled", "request" to invocation.request.requestId, "invocation" to invocation.id,
             "service" to invocation.call.serviceId, "capability" to invocation.call.capabilityId,

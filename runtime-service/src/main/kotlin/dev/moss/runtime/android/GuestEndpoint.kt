@@ -1,6 +1,7 @@
 package dev.moss.runtime.android
 
 import android.net.LocalServerSocket
+import android.net.LocalSocket
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import dev.moss.runtime.RuntimeConfig
@@ -38,28 +39,39 @@ class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeCo
      * the guest in the first frame. Only root and system processes are accepted.
      */
     fun listen(name: String) {
-        val server = LocalServerSocket(name)
+        val server = try {
+            LocalServerSocket(name)
+        } catch (e: IOException) {
+            // Local callers and attach() do not depend on this socket.
+            telemetry.failure("guest_listen", e)
+            return
+        }
         Thread({
             while (true) {
-                val socket = try {
-                    server.accept()
+                try {
+                    accept(server.accept())
                 } catch (e: IOException) {
+                    // Usually a lack of descriptors. Trying again at once would only spin.
                     telemetry.failure("guest_accept", e)
-                    return@Thread
-                }
-                if (socket.peerCredentials.uid !in TRUSTED_GATEWAY_UIDS) {
-                    telemetry.event("guest_refused", "uid" to socket.peerCredentials.uid)
-                    socket.close()
-                    continue
-                }
-                start("guest-gateway", socket) {
-                    val frames = FrameReader(socket.inputStream.buffered())
-                    val guestId = frames.next()?.takeIf { it.type == Frames.GUEST }?.body?.string("guestId")
-                    if (guestId != null && EnvelopeCodec.isValidId(guestId)) serve(guestId, frames, socket.outputStream, socket)
+                    Thread.sleep(ACCEPT_RETRY_MILLIS)
                 }
             }
         }, "guest-listener").apply { isDaemon = true }.start()
         telemetry.event("guest_endpoint_ready", "socket" to name)
+    }
+
+    private fun accept(socket: LocalSocket) {
+        val uid = socket.peerCredentials.uid
+        if (uid !in TRUSTED_GATEWAY_UIDS) {
+            telemetry.event("guest_refused", "uid" to uid)
+            socket.close()
+            return
+        }
+        start("guest-gateway", socket) {
+            val frames = FrameReader(socket.inputStream.buffered())
+            val guestId = frames.next()?.takeIf { it.type == Frames.GUEST }?.body?.string("guestId")
+            if (guestId != null && EnvelopeCodec.isValidId(guestId)) serve(guestId, frames, socket.outputStream, socket)
+        }
     }
 
     private fun serve(guestId: String, frames: FrameReader, output: OutputStream, stream: Closeable) =
@@ -86,6 +98,7 @@ class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeCo
 
     private companion object {
         const val MAX_SESSIONS = 8
+        const val ACCEPT_RETRY_MILLIS = 1_000L
         val TRUSTED_GATEWAY_UIDS = setOf(Process.ROOT_UID, Process.SYSTEM_UID)
     }
 }
