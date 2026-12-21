@@ -34,8 +34,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             min_backoff: Duration::from_millis(100),
-            max_backoff: Duration::from_secs(5),
-            connect_wait: Duration::from_secs(10),
+            // An attempt costs one local socket, so a returning host is found quickly.
+            max_backoff: Duration::from_secs(1),
+            connect_wait: Duration::from_secs(3),
             silence: Duration::from_secs(70),
             queue: 256,
             max_clients: 64,

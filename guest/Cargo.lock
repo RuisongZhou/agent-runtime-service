@@ -11,6 +11,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "guest-testkit"
+version = "0.1.0"
+dependencies = [
+ "runtime-client",
+ "serde_json",
+]
+
+[[package]]
 name = "host-gateway"
 version = "0.1.0"
 dependencies = [
