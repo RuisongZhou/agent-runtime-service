@@ -234,11 +234,11 @@ class CallRouter(
         }
 
         override fun onComplete(result: InvokeResult) {
-            if (accepts(result.invocationId)) threads.control.execute { complete(invocation, bound, result) }
+            if (accepts(result.invocationId) && claimTerminal(invocation)) threads.control.execute { complete(invocation, bound, result) }
         }
 
         override fun onError(error: InvokeError) {
-            if (accepts(error.invocationId)) threads.control.execute { fail(invocation, bound, error) }
+            if (accepts(error.invocationId) && claimTerminal(invocation)) threads.control.execute { fail(invocation, bound, error) }
         }
     }
 
@@ -273,26 +273,24 @@ class CallRouter(
         }
     }
 
-    /** Applies the hold state first. Returns false for a repeated terminal callback. */
-    private fun acceptTerminal(invocation: Invocation, bound: BoundService, holdState: String?): Boolean {
-        synchronized(invocation) {
-            if (invocation.terminalSeen) {
-                telemetry.count("terminal_repeated")
-                return false
-            }
-            invocation.terminalSeen = true
-        }
-        val holdId = invocation.holdId ?: return true
+    /** Decided on the Binder thread, where callbacks still arrive in the order they were sent. */
+    private fun claimTerminal(invocation: Invocation): Boolean = synchronized(invocation) {
+        if (invocation.terminalSeen) telemetry.count("terminal_repeated")
+        !invocation.terminalSeen.also { invocation.terminalSeen = true }
+    }
+
+    /** Runs before the result is forwarded, so the caller never sees an answer with an outdated hold. */
+    private fun updateHold(invocation: Invocation, bound: BoundService, holdState: String?) {
+        val holdId = invocation.holdId ?: return
         val current = bindingOf(bound.entry)?.isCurrent(bound.generation) == true
         if (current && !holds.onTerminal(holdId, bound.generation, wireValueOrNull<HoldState>(holdState))) {
             telemetry.event("hold_state_missing", "invocation" to invocation.id, "hold" to holdId)
             reconciler.checkRoutine(bound.entry.serviceId)
         }
-        return true
     }
 
     private fun complete(invocation: Invocation, bound: BoundService, result: InvokeResult) {
-        if (!acceptTerminal(invocation, bound, result.holdState)) return
+        updateHold(invocation, bound, result.holdState)
         val requestId = invocation.request.requestId
         val subscription = result.subscriptionRef
         val owner = subscription?.subscriptionId?.let { id ->
@@ -342,7 +340,7 @@ class CallRouter(
     }
 
     private fun fail(invocation: Invocation, bound: BoundService, error: InvokeError) {
-        if (!acceptTerminal(invocation, bound, error.holdState)) return
+        updateHold(invocation, bound, error.holdState)
         val requestId = invocation.request.requestId
         val response = try {
             RuntimeResponse(
