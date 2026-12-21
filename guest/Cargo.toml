@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# avf-payload is a shared library for Microdroid. A static Linux target cannot build it.
+default-members = ["crates/guest-bridge", "crates/guest-testkit", "crates/host-gateway", "crates/runtime-cli", "crates/runtime-client", "crates/runtime-mcp"]
 
 [workspace.package]
 version = "0.1.0"
