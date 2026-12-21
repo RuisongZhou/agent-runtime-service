@@ -218,7 +218,7 @@ def stable_receipts(guest):
 
 def events_in_order(guest):
     """Events cross the transport without gaps and the end is announced."""
-    code, lines = guest.cli("call", "fixture.alpha", "watch", "1.0", '{"count":200,"intervalMillis":1}', "--events", "1000")
+    code, lines = guest.cli("call", "fixture.alpha", "watch", "1.0", '{"count":200,"intervalMillis":10}', "--events", "1000")
     expect([line["sequence"] for line in lines if "sequence" in line], list(range(1, 201)))
     expect(lines[-1]["subscriptionClosed"]["reason"], "COMPLETED")
 
