@@ -1,24 +1,16 @@
 flowchart LR
-  subgraph G[AVF Guest]
-    H[Guest Harness]
-    A[Guest Adapter<br/>Hook and MCP<br/>Bridge and callbacks]
-    H -->|local call| A
+  subgraph Guest[AVF 虚拟机]
+    H[Harness] --> F[CLI / SDK / MCP]
+    F --> C[Runtime Client]
+    C --> B[Guest Bridge]
   end
-
-  subgraph HOST[Host Android]
-    R[Host RuntimeService<br/>single instance]
-    M[Platform management<br/>registry discovery identity<br/>permission lease lifecycle audit]
-    X[Call execution<br/>routing service calls tools<br/>results and errors]
-    S[Pluggable Host Services]
-    T[Tools storage external systems]
-    R --> M
-    R --> X
-    M --> X
-    X --> S
-    X --> T
+  subgraph Host[Android 宿主]
+    A[Android 应用 / 系统组件] <-->|调用与事件| R[AgentRuntimeService]
+    D[已安装 Service 的能力声明] -->|安装即注册| R
+    R <-->|IAgentService| M[MemoryService]
+    R <-->|IAgentService| S[FusionSearch]
+    R <-->|IAgentService| U[PhoneUseService]
+    R <-->|IAgentService| N[相机 / 相册 / 日历 / 浏览器等]
+    R <-->|IAgentService| O[后续新增的 Service]
   end
-
-  A -->|Guest to Host RPC over vsock<br/>target design| R
-  M -.->|same Host RuntimeService| R
-  X -.->|same Host RuntimeService| R
-  S --> T
+  B <-->|跨虚拟机调用与事件| R
