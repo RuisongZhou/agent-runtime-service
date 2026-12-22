@@ -1,8 +1,10 @@
 package dev.moss.fixture
 
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.Process
 import dev.moss.runtime.contract.DescriptorParser
 import dev.moss.runtime.contract.toSpi
 import dev.moss.runtime.spi.CancelRequest
@@ -18,6 +20,7 @@ import dev.moss.runtime.spi.InvokeResult
 import dev.moss.runtime.spi.ResourceHold
 import dev.moss.runtime.spi.ResourceSnapshot
 import dev.moss.runtime.spi.ServiceHealth
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 
@@ -27,6 +30,11 @@ import java.util.concurrent.CountDownLatch
  */
 class RawService : Service() {
     class Received(val request: InvokeRequest, val callback: IAgentCallback)
+
+    override fun onCreate() {
+        super.onCreate()
+        if (brokenMarker(this).exists()) Process.killProcess(Process.myPid())
+    }
 
     override fun onBind(intent: Intent): IBinder = object : IAgentService.Stub() {
         override fun describe() = DescriptorParser { path, _ -> assets.open(path).use { it.readBytes() } }.parse("agent/service.json").toSpi()
@@ -51,6 +59,9 @@ class RawService : Service() {
     }
 
     companion object {
+        /** While this file exists, the process ends whenever the Service is started. */
+        fun brokenMarker(context: Context) = File(context.filesDir, "broken")
+
         val RECEIVED = CopyOnWriteArrayList<Received>()
 
         /** One per binding. The last one is current. */

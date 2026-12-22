@@ -62,6 +62,18 @@ Service 必须与 Runtime 同签名，或者签名证书列在 Runtime 的 `trus
 
 声明了 `system.ui` 的能力，每一步界面操作都放在 `call.lease.use { }` 里执行。占用释放后旧任务会在这里抛出 `HoldReleasedException`，不会再碰界面。
 
+同一时间只有一个 Service 能占用 `system.ui`。占用期间调用其他 Service 的界面能力会立即返回 `RESOURCE_BUSY`，平台不排队，由调用方决定是否稍后再试。
+
+持有占用的 Service 断开后，平台按它的进程状态处理：
+
+| 情况 | 占用 |
+|---|---|
+| 已卸载，进程已退出 | 立即解除 |
+| 进程已退出，30 秒内没有恢复 | 解除。Service 仍在目录中时，下次调用会重新启动它 |
+| 进程仍在运行但没有响应 | 保留，冲突请求返回 `RESOURCE_UNCONFIRMED` |
+
+时限由 `RuntimeConfig.holdReleaseMillis` 设置。
+
 ## 调用能力
 
 Android 应用依赖 `client-sdk`：

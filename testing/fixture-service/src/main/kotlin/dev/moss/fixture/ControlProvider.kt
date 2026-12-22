@@ -59,6 +59,7 @@ class ControlProvider : ContentProvider() {
                 RawService.snapshotGate?.countDown()
                 RawService.snapshotGate = if (arg.toBoolean()) CountDownLatch(1) else null
             }
+            "raw.broken" -> RawService.brokenMarker(context!!).run { if (arg.toBoolean()) createNewFile() else delete() }
             "raw.ready" -> RawService.ready = arg.toBoolean()
             "raw.snapshot" -> RawService.snapshot = arg!!.split(',').filter { it.isNotEmpty() }.map { index ->
                 val request = RawService.RECEIVED[index.toInt()].request

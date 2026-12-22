@@ -2,6 +2,7 @@ package dev.moss.runtime
 
 import android.os.DeadObjectException
 import dev.moss.runtime.binding.ServiceBinder
+import dev.moss.runtime.binding.ServiceProcess
 import dev.moss.runtime.catalog.Candidate
 import dev.moss.runtime.catalog.CatalogEntry
 import dev.moss.runtime.catalog.CatalogIssue
@@ -25,7 +26,6 @@ import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.resource.Hold
 import dev.moss.runtime.resource.HoldReconciler
 import dev.moss.runtime.resource.HoldStore
-import dev.moss.runtime.resource.HostHoldVerifier
 import dev.moss.runtime.spi.CancelRequest
 import dev.moss.runtime.spi.CancelResult
 import dev.moss.runtime.spi.IAgentCallback
@@ -46,6 +46,7 @@ import java.time.Instant
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -93,6 +94,9 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     @Volatile var snapshot: () -> ResourceSnapshot = { ResourceSnapshot().also { it.ready = true; it.holds = emptyArray() } }
     @Volatile var dead = false
 
+    /** While set, the process takes its time to start. */
+    @Volatile var connectGate: CountDownLatch? = null
+
     /** While set, oneway calls wait in order, like in the Binder queue of a busy process. Synchronous calls overtake them. */
     @Volatile var queueing = false
     private val queued = ArrayDeque<() -> Unit>()
@@ -116,18 +120,20 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     )
 
     /** What a real process does: a new Binder object for every bind. */
-    fun connect(): IAgentService = object : IAgentService {
+    fun connect(process: Process): IAgentService = object : IAgentService {
+        private fun <T> answer(result: () -> T): T = if (dead || !process.alive) throw DeadObjectException() else result()
+
         override fun asBinder() = null
-        override fun describe(): ServiceDescriptor = this@FakeService.describe.invoke()
-        override fun getHealth(): ServiceHealth = ServiceHealth().also { it.status = this@FakeService.health }
-        override fun getResourceHolds(): ResourceSnapshot = snapshot.invoke()
+        override fun describe(): ServiceDescriptor = answer(this@FakeService.describe)
+        override fun getHealth(): ServiceHealth = answer { ServiceHealth().also { it.status = this@FakeService.health } }
+        override fun getResourceHolds(): ResourceSnapshot = answer(snapshot)
         override fun setRuntimeCallbacks(control: IRuntimeControlCallback, events: IRuntimeEventCallback) {
             this@FakeService.control = control
             this@FakeService.events = events
         }
 
         override fun invoke(request: InvokeRequest, callback: IAgentCallback) {
-            if (dead) throw DeadObjectException()
+            answer { }
             oneway {
                 invokeCount.incrementAndGet()
                 val item = Received(request, callback)
@@ -137,7 +143,7 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
         }
 
         override fun cancel(request: CancelRequest, callback: ICancelCallback) {
-            if (dead) throw DeadObjectException()
+            answer { }
             oneway {
                 val marker = request.requestId.startsWith(HoldReconciler.MARKER_PREFIX)
                 if (!marker) cancels += request
@@ -148,10 +154,30 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
         }
     }
 
+    class Process : ServiceProcess {
+        @Volatile override var alive = true
+        @Volatile var forgotten = false
+        override fun forget() { forgotten = true }
+    }
+
+    @Volatile private var process: Process? = null
+
+    /** Binding again reaches the same process as long as it is alive. */
+    fun runningProcess(): Process = synchronized(this) { process?.takeIf { it.alive } ?: Process().also { process = it } }
+
+    /** The process ends without the binding noticing, for example because it was closed before. */
+    fun endProcess() {
+        val ended = synchronized(this) { process?.takeIf { it.alive }?.also { it.alive = false } }
+        if (ended != null) listener!!.onProcessEnded()
+    }
+
     fun next(): Received = assertPresent(invocations.poll(3, TimeUnit.SECONDS), "invocation of $serviceId")
 
     /** The process ends: the binding is lost and nothing more is delivered. */
-    fun die() = listener!!.onLost("the Service process ended")
+    fun die() {
+        endProcess()
+        listener!!.onLost("the Service process ended")
+    }
 
     fun event(subscriptionId: String, sequence: Long, endReason: String? = null) = events!!.onEvent(ServiceEvent().also {
         it.subscriptionId = subscriptionId
@@ -273,16 +299,21 @@ class Harness(
         bindTimeoutMillis = 400, syncCallTimeoutMillis = 150, bindBackoffMinMillis = 1, bindBackoffMaxMillis = 5,
         holdCheckAttempts = 2, holdCheckRetryMillis = 20, holdCheckAfterTimeoutMillis = 20,
     ),
-    verifier: HostHoldVerifier = HostHoldVerifier { false },
 ) : AutoCloseable {
     val installed = ConcurrentHashMap<String, FakeService>().also { map -> services.forEach { map[it.packageName] = it } }
     val rejected = ConcurrentHashMap<String, CatalogIssue>()
+
+    /** Installed packages whose components the system does not offer. */
+    private val disabled: MutableSet<String> = ConcurrentHashMap.newKeySet()
     val telemetry = Telemetry { _, error -> error?.printStackTrace() }
 
     private val scanner = object : PackageScanner {
         override fun scanAll() = (installed.keys + rejected.keys).flatMap(::scanPackage)
         override fun scanPackage(packageName: String): List<Candidate> =
             listOfNotNull(installed[packageName]?.let { Candidate.Valid(it.entry()) }, rejected[packageName]?.let { Candidate.Rejected(it) })
+
+        override fun isInstalled(packageName: String) = 
+            installed.containsKey(packageName) || rejected.containsKey(packageName) || packageName in disabled
 
         override fun isCurrent(identity: ComponentIdentity) = installed[identity.packageName]?.entry()?.identity == identity
     }
@@ -293,13 +324,13 @@ class Harness(
             service.binds.incrementAndGet()
             if (service.dead) return null
             service.listener = listener
-            Thread { listener.onConnected(service.connect()) }.start()
+            Thread { service.connectGate?.await(); service.runningProcess().let { listener.onConnected(service.connect(it), it) } }.start()
             return AutoCloseable { }
         }
     }
 
     val core = RuntimeCore(
-        RuntimePlatform(scanner, binder, store, "test", callingUid = { SERVICE_UID }, holdVerifier = verifier), telemetry, config,
+        RuntimePlatform(scanner, binder, store, "test", callingUid = { SERVICE_UID }), telemetry, config,
     ).also { it.start() }
 
     fun local(name: String = "app") = TestClient(this, Caller("android:u0:$name", Caller.Kind.LOCAL, diagnostics = true))
@@ -310,9 +341,16 @@ class Harness(
         core.catalog.refreshPackage(service.packageName)
     }
 
-    fun uninstall(service: FakeService) {
+    /** The system ends the process, but possibly after the package change became visible. */
+    fun uninstall(service: FakeService, processEnds: Boolean = true) {
         installed.remove(service.packageName)
+        if (processEnds) service.endProcess()
         core.catalog.refreshPackage(service.packageName)
+    }
+
+    fun disable(service: FakeService) {
+        disabled += service.packageName
+        uninstall(service)
     }
 
     override fun close() = core.close()

@@ -19,10 +19,13 @@ import java.util.concurrent.atomic.AtomicLong
 /** Opens the platform connection to a Service component. */
 interface ServiceBinder {
     interface Listener {
-        fun onConnected(service: IAgentService)
+        fun onConnected(service: IAgentService, process: ServiceProcess)
 
         /** The process died, the package changed or the component returned no binder. */
         fun onLost(reason: String)
+
+        /** The process of the latest connection ended. Also reported after the binding was closed. */
+        fun onProcessEnded()
     }
 
     /** Binds the exact component. Returns null when the system refuses. */
@@ -43,7 +46,9 @@ class BoundService(
 
 sealed interface BindOutcome {
     data class Ready(val bound: BoundService) : BindOutcome
-    data class Failed(val code: String, val message: String) : BindOutcome
+
+    /** [attempted] is false when the Service was not even contacted for this request. */
+    data class Failed(val code: String, val message: String, val attempted: Boolean = false) : BindOutcome
 }
 
 enum class BindingState(val wire: String) { UNBOUND("unbound"), BINDING("binding"), BOUND("bound") }
@@ -59,6 +64,7 @@ class ServiceBinding(
     private val config: RuntimeConfig,
     private val telemetry: Telemetry,
     private val generations: AtomicLong,
+    private val processes: ServiceProcesses,
     private val isInstalled: (CatalogEntry) -> Boolean,
     private val events: Events,
 ) {
@@ -69,6 +75,8 @@ class ServiceBinding(
 
         /** The generation ended. [bound] is false when it never became usable. */
         fun onLost(entry: CatalogEntry, generation: Long, bound: Boolean)
+
+        fun onProcessEnded(serviceId: String)
 
         /** The installed package is not the validated one. */
         fun onOutdated(entry: CatalogEntry)
@@ -95,15 +103,18 @@ class ServiceBinding(
 
     fun boundOrNull(): BoundService? = synchronized(lock) { bound }
 
-    /** Calls back once with a verified binding or the reason there is none. Binds on demand. */
-    fun whenBound(callback: (BindOutcome) -> Unit) {
+    /**
+     * Calls back once with a verified binding or the reason there is none. Binds on demand. With
+     * [evenAfterFailure] it tries although an attempt failed a moment ago.
+     */
+    fun whenBound(evenAfterFailure: Boolean = false, callback: (BindOutcome) -> Unit) {
         val immediate: BindOutcome? = synchronized(lock) {
             val current = bound
             when {
                 closed -> unavailable("the Service was removed or replaced")
                 lane.stuck -> unavailable("the Service does not answer")
                 current != null -> BindOutcome.Ready(current)
-                state == BindingState.UNBOUND && System.nanoTime() < retryAtNanos -> unavailable("the Service failed to bind recently")
+                !evenAfterFailure && state == BindingState.UNBOUND && System.nanoTime() < retryAtNanos -> unavailable("the Service failed to bind recently")
                 waiters.size >= config.maxBindWaiters ->
                     BindOutcome.Failed(ErrorCodes.RESOURCE_EXHAUSTED, "too many calls are waiting for the Service to bind")
                 else -> {
@@ -127,8 +138,13 @@ class ServiceBinding(
         telemetry.event("binding_started", "service" to entry.serviceId, "generation" to current)
         val started = System.nanoTime()
         val opened = binder.bind(entry, object : ServiceBinder.Listener {
-            override fun onConnected(service: IAgentService) = verify(current, service, started)
+            override fun onConnected(service: IAgentService, process: ServiceProcess) {
+                processes.onConnected(entry.serviceId, process)
+                verify(current, service, started)
+            }
+
             override fun onLost(reason: String) = fail(current, reason)
+            override fun onProcessEnded() = events.onProcessEnded(entry.serviceId)
         })
         if (opened == null) {
             fail(current, "the system refused to bind the component")
@@ -194,9 +210,11 @@ class ServiceBinding(
         val wasBound: Boolean
         val dropped: List<(BindOutcome) -> Unit>
         val toClose: AutoCloseable?
+        val replaced: Boolean
         synchronized(lock) {
             if (generation != current || state == BindingState.UNBOUND) return
             wasBound = state == BindingState.BOUND
+            replaced = closed
             state = BindingState.UNBOUND
             bound = null
             bindTimer?.cancel(false)
@@ -214,7 +232,8 @@ class ServiceBinding(
         toClose?.close()
         telemetry.event("binding_lost", "service" to entry.serviceId, "generation" to current, "bound" to wasBound, "reason" to reason)
         events.onLost(entry, current, wasBound)
-        dropped.forEach { it(unavailable(reason)) }
+        // Whoever waited for a replaced component has not tried the new one.
+        dropped.forEach { it(BindOutcome.Failed(ErrorCodes.SERVICE_UNAVAILABLE, reason, attempted = !replaced)) }
     }
 
     /** Ends the binding for good because the entry left the catalog. */

@@ -45,6 +45,13 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
         false
     }
 
+    override fun isInstalled(packageName: String): Boolean = try {
+        packages.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        true
+    } catch (e: PackageManager.NameNotFoundException) {
+        false
+    }
+
     private fun query(packageName: String?): List<ServiceInfo> =
         packages.queryIntentServices(
             Intent(ContractNames.ACTION_AGENT_SERVICE).setPackage(packageName),

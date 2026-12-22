@@ -30,6 +30,12 @@ interface IAgentService {
     /** Called after every bind. Replaces callbacks from an earlier binding. */
     void setRuntimeCallbacks(IRuntimeControlCallback control, IRuntimeEventCallback events);
 
-    /** In-memory snapshot of holds. ready=false until recovery has finished. */
+    /**
+     * In-memory snapshot of holds. ready=false until recovery has finished.
+     *
+     * The Runtime gives up the holds of a Service whose process ended and does not come back in time.
+     * A restarted process must therefore not act with a hold of an earlier one. It may only report
+     * such a hold, for example because the screen it belongs to is still open.
+     */
     ResourceSnapshot getResourceHolds();
 }

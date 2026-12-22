@@ -1,14 +1,16 @@
 package dev.moss.runtime
 
+import android.os.DeadObjectException
+import dev.moss.runtime.binding.ServiceProcesses
 import dev.moss.runtime.contract.HoldState
 import dev.moss.runtime.resource.FileHoldStore
 import dev.moss.runtime.resource.Hold
 import dev.moss.runtime.resource.Holder
-import dev.moss.runtime.resource.HostHoldVerifier
 import dev.moss.runtime.spi.ResourceSnapshot
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -52,11 +54,13 @@ class HoldTest {
         h2.complete(hold = "released")
         assertEquals("ok", client.answer(act).status())
 
-        // A may go on right away, also with another Service. B still has to wait for h1.
-        val elsewhere = client.call("second", "act", session = "a")
-        second.next().complete(hold = "released")
-        assertEquals("ok", client.answer(elsewhere).status())
+        // A may go on right away with the same Service. The other Service has to wait for h1, whoever asks.
+        val again = client.call("first", "act", session = "a")
+        first.next().complete(hold = "released")
+        assertEquals("ok", client.answer(again).status())
+        assertEquals("RESOURCE_BUSY", client.outcome("second", "a").code())
         assertEquals("RESOURCE_BUSY", client.outcome("second", "b").code())
+        assertEquals("still not bound", 0, second.binds.get())
 
         // Closing: the answer alone does not prove the release, the notification does.
         val close = client.call("first", "stop", session = "a")
@@ -290,23 +294,257 @@ class HoldTest {
         }
     }
 
+    private fun Harness.occupy(client: TestClient, service: FakeService) {
+        val request = client.call(service.serviceId, "act", session = "a")
+        service.next().complete(hold = "active")
+        client.answer(request)
+        assertEquals(1, store.saved.size)
+    }
+
+    private fun obtains(client: TestClient, service: FakeService): Boolean {
+        val request = client.call(service.serviceId, "act", session = "b")
+        val received = service.invocations.poll(100, TimeUnit.MILLISECONDS) ?: return false
+        received.complete(hold = "reserved")
+        return client.answer(request).status() == "ok"
+    }
+
+    /** Long enough that a release within a test can only be an immediate one. */
+    private val patient = RuntimeConfig(
+        bindTimeoutMillis = 400, syncCallTimeoutMillis = 150, bindBackoffMinMillis = 1, bindBackoffMaxMillis = 5,
+        holdCheckAttempts = 2, holdCheckRetryMillis = 20, holdCheckAfterTimeoutMillis = 20, holdReleaseMillis = 60_000,
+    )
+    private val impatient = patient.copy(holdReleaseMillis = 400)
+
     @Test
-    fun removingAServiceKeepsItsHoldUntilTheHostCanVerifyIt() {
-        val gone = AtomicBoolean()
-        Harness(first, second, verifier = HostHoldVerifier { gone.get() }).use { harness ->
-            val client = harness.guest()
-            val request = client.call("first", "act", session = "a")
-            first.next().complete(hold = "active")
-            client.answer(request)
-            harness.uninstall(first)
-            eventually("unconfirmed") { client.outcome("second", "b").code() == "RESOURCE_UNCONFIRMED" }
-            assertEquals("CAPABILITY_UNAVAILABLE", client.outcome("first", "a").code())
-            assertEquals(1, harness.store.saved.size)
-            gone.set(true)
-            eventually("verified") {
-                client.call("second", "act", session = "b")
-                second.invocations.poll(100, TimeUnit.MILLISECONDS) != null
+    fun anUninstalledServiceLosesItsHoldAsSoonAsItsProcessEnded(): Unit = Harness(first, second, config = patient).use { harness ->
+        val client = harness.guest()
+        harness.occupy(client, first)
+        harness.uninstall(first, processEnds = false)
+        eventually("unconfirmed") { client.outcome("second", "b").code() == "RESOURCE_UNCONFIRMED" }
+        eventually("the check gave up") { harness.core.dump().contains("suspended first") }
+        assertEquals("the process may still act", "RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+        assertEquals("CAPABILITY_UNAVAILABLE", client.outcome("first", "a").code())
+        assertEquals(1, harness.store.saved.size)
+        first.endProcess()
+        eventually("released") { obtains(client, second) }
+        assertEquals("b", harness.store.saved.single().holder.sessionId)
+    }
+
+    @Test
+    fun aRestartReleasesHoldsOfAPackageThatIsNoLongerInstalled(): Unit =
+        Harness(second, config = patient, store = MemoryHoldStore(listOf(stored(first)))).use { harness ->
+            eventually("released") { harness.store.saved.isEmpty() }
+            assertTrue(obtains(harness.guest(), second))
+        }
+
+    @Test
+    fun aCrashedServiceThatDoesNotComeBackLosesItsHoldAfterTheLimit(): Unit = Harness(first, second, config = impatient).use { harness ->
+        val client = harness.guest()
+        val job = client.call("first", "act", session = "a")
+        val old = first.next()
+        val oldControl = first.control!!
+        first.dead = true
+        val died = System.nanoTime()
+        first.die()
+        assertEquals("unknown", client.answer(job).status())
+        assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+        eventually("released") { obtains(client, second) }
+        assertTrue("not before the limit", System.nanoTime() - died >= 400_000_000)
+        val holder = harness.store.saved.single()
+        assertEquals("b", holder.holder.sessionId)
+        assertTrue("it stays in the catalog", client.discover().toString().contains("\"first\""))
+
+        // It comes back and still believes in its old hold.
+        first.dead = false
+        first.snapshot = { readySnapshot(holdOf(old.request, "active")) }
+        old.complete(hold = "active")
+        oldControl.onResourceReleased(holder.holdId)
+        val read = client.call("first", "read")
+        first.next().complete()
+        assertEquals("ok", client.answer(read).status())
+        Thread.sleep(50)
+        assertEquals(listOf(holder), harness.store.saved)
+        assertEquals("RESOURCE_BUSY", client.outcome("first", "a").code())
+        second.control!!.onResourceReleased(holder.holdId)
+        eventually("it can be used again") { obtains(client, first) }
+    }
+
+    @Test
+    fun aServiceThatComesBackInTimeDecidesAboutItsHold(): Unit = Harness(first, second, config = impatient).use { harness ->
+        val client = harness.guest()
+        val job = client.call("first", "act", session = "a")
+        val old = first.next()
+        first.snapshot = { readySnapshot(holdOf(old.request, "reserved")) }
+        first.dead = true
+        first.die()
+        client.answer(job)
+        Thread.sleep(150)
+        assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+        first.dead = false
+        eventually("confirmed") { client.outcome("second", "b").code() == "RESOURCE_BUSY" }
+        Thread.sleep(600)
+        assertEquals("kept beyond the limit", "RESOURCE_BUSY", client.outcome("second", "b").code())
+    }
+
+    @Test
+    fun aLivingProcessKeepsItsHoldHoweverLongItIsSilent(): Unit = Harness(first, second, config = impatient).use { harness ->
+        val client = harness.guest()
+        harness.occupy(client, first)
+        first.snapshot = ::unready
+        first.listener!!.onLost("the binding broke, the process did not")
+        val end = System.nanoTime() + 1_200_000_000
+        while (System.nanoTime() < end) {
+            assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+            Thread.sleep(20)
+        }
+        assertEquals(1, harness.store.saved.size)
+    }
+
+    @Test
+    fun aDisabledServiceHasTheSameTimeToComeBackAsACrashedOne(): Unit = Harness(first, second, config = impatient).use { harness ->
+        val client = harness.guest()
+        harness.occupy(client, first)
+        val disabled = System.nanoTime()
+        harness.disable(first)
+        eventually("unconfirmed") { client.outcome("second", "b").code() == "RESOURCE_UNCONFIRMED" }
+        eventually("released") { obtains(client, second) }
+        assertTrue("not before the limit", System.nanoTime() - disabled >= 400_000_000)
+    }
+
+    @Test
+    fun aServiceThatCrashesAfterEveryStartIsNotGivenNewTimeEachTime(): Unit = Harness(first, second, config = impatient).use { harness ->
+        val client = harness.guest()
+        harness.occupy(client, first)
+        // Lives long enough for a check to give up, but always ends before it can vouch for anything.
+        val asked = AtomicInteger()
+        first.snapshot = {
+            if (asked.incrementAndGet() % (impatient.holdCheckAttempts + 1) == 0) {
+                first.die()
+                throw DeadObjectException()
             }
+            unready()
+        }
+        first.die()
+        eventually("released") { obtains(client, second) }
+        assertTrue("it was started again and again", first.binds.get() > 2)
+    }
+
+    @Test
+    fun aServiceThatComesBackGetsAllAttemptsToRecover(): Unit = Harness(first, second, config = patient).use { harness ->
+        val client = harness.guest()
+        val job = client.call("first", "act", session = "a")
+        val old = first.next()
+        val asked = AtomicInteger()
+        first.snapshot = { if (asked.incrementAndGet() == 1) unready() else readySnapshot(holdOf(old.request, "reserved")) }
+        first.dead = true
+        first.die()
+        client.answer(job)
+        Thread.sleep(200)
+        first.dead = false
+        // Nobody asks for the resource, so only the running check can find out.
+        eventually("confirmed") { harness.core.dump().contains("reserved confirmed=true") }
+        assertEquals(2, asked.get())
+    }
+
+    @Test
+    fun theLastChanceIsNotLostToTheBackoffOfAnEarlierFailure(): Unit =
+        Harness(first, second, config = impatient.copy(bindBackoffMinMillis = 60_000, bindBackoffMaxMillis = 60_000)).use { harness ->
+            val client = harness.guest()
+            val job = client.call("first", "act", session = "a")
+            val old = first.next()
+            first.snapshot = { readySnapshot(holdOf(old.request, "reserved")) }
+            first.dead = true
+            first.die()
+            client.answer(job)
+            Thread.sleep(200)
+            first.dead = false
+            eventually("it was asked") { client.outcome("second", "b").code() == "RESOURCE_BUSY" }
+            assertEquals(old.request.holdId, harness.store.saved.single().holdId)
+        }
+
+    @Test
+    fun theTimeToComeBackStartsWhenTheProcessEndsEvenIfNobodyAsks(): Unit = Harness(first, second, config = impatient).use { harness ->
+        val client = harness.guest()
+        harness.occupy(client, first)
+        first.snapshot = ::unready
+        first.listener!!.onLost("the binding broke, the process did not")
+        eventually("the check gave up") { harness.core.dump().contains("suspended first") }
+        first.dead = true
+        first.endProcess()
+        eventually("released without any request") { harness.store.saved.isEmpty() }
+    }
+
+    @Test
+    fun aFullQueueOfWaitingCallsIsNotAFailedLastChance() {
+        val config = impatient.copy(bindTimeoutMillis = 3_000, maxBindWaiters = 1)
+        Harness(first, second, config = config).use { harness ->
+            val client = harness.guest()
+            val job = client.call("first", "act", session = "a")
+            val old = first.next()
+            first.snapshot = { readySnapshot(holdOf(old.request, "reserved")) }
+            first.dead = true
+            first.die()
+            client.answer(job)
+            // It starts again, but slowly, and an ordinary call takes the only place to wait.
+            Thread.sleep(50)
+            first.connectGate = CountDownLatch(1)
+            first.dead = false
+            eventually("starting") {
+                client.call("first", "read")
+                first.binds.get() > 1 && harness.core.dump().contains("binding")
+            }
+            Thread.sleep(800)
+            first.connectGate!!.countDown()
+            eventually("it was asked") { client.outcome("second", "b").code() == "RESOURCE_BUSY" }
+            assertEquals(old.request.holdId, harness.store.saved.single().holdId)
+        }
+    }
+
+    @Test
+    fun aRestartDoesNotBringBackAHoldThatWasGivenUp() {
+        first.snapshot = {
+            readySnapshot(
+                dev.moss.runtime.spi.ResourceHold().also {
+                    it.resourceId = UI; it.holdId = "hold-given-up"; it.callerId = "guest:vm"; it.sessionId = "x"; it.holdState = "active"
+                },
+                dev.moss.runtime.spi.ResourceHold().also {
+                    it.resourceId = UI; it.holdId = "hold-old"; it.callerId = "guest:vm"; it.sessionId = "a"; it.holdState = "reserved"
+                },
+            )
+        }
+        Harness(first, store = MemoryHoldStore(listOf(stored(first)))).use { harness ->
+            val client = harness.guest("vm")
+            eventually("the session goes on") {
+                val request = client.call("first", "act", session = "a")
+                first.invocations.poll(100, TimeUnit.MILLISECONDS)?.also { it.complete(hold = "released"); client.answer(request) } != null
+            }
+            assertEquals(listOf("hold-old"), harness.store.saved.map { it.holdId })
+        }
+    }
+
+    @Test
+    fun onlyTheLatestConnectionToAServiceIsWatched() {
+        val processes = ServiceProcesses()
+        assertEquals(ServiceProcesses.State.UNKNOWN, processes.stateOf("first"))
+        val connections = List(3) { FakeService.Process().also { processes.onConnected("first", it) } }
+        assertEquals(listOf(true, true, false), connections.map { it.forgotten })
+        connections.last().alive = false
+        assertEquals(ServiceProcesses.State.ENDED, processes.stateOf("first"))
+    }
+
+    @Test
+    fun onlyOneOfManySimultaneousCallsToDifferentServicesGetsTheResource(): Unit = Harness(first, second).use { harness ->
+        repeat(20) { round ->
+            val requests = (1..8).map { harness.guest("vm$round-$it") to if (it % 2 == 0) "first" else "second" }
+                .map { (client, service) -> client to client.call(service, "act", session = "s") }
+            eventually("one was dispatched") { first.invocations.size + second.invocations.size > 0 }
+            Thread.sleep(20)
+            assertEquals(1, first.invocations.size + second.invocations.size)
+            (first.invocations.poll() ?: second.invocations.poll())!!.complete(hold = "released")
+            val answers = requests.map { (client, request) -> client.answer(request) }
+            assertEquals(1, answers.count { it.status() == "ok" })
+            assertEquals(7, answers.count { it.code() == "RESOURCE_BUSY" })
+            requests.forEach { (client, _) -> client.close() }
         }
     }
 
