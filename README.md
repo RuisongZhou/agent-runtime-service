@@ -1,52 +1,254 @@
 # AgentRuntimeService
 
-麒麟100 宿主上的能力管理与调用平台。Service 装上即注册，Android 应用和虚拟机里的 Harness 用同一套接口发现和调用能力。平台不认识任何具体 Service，也不保存业务状态。
+[![CI](https://github.com/RuisongZhou/agent-runtime-service/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RuisongZhou/agent-runtime-service/actions/workflows/ci.yml)
 
-- 设计：[docs/AgentRuntimeService设计.md](docs/AgentRuntimeService设计.md)
-- 验证结果与待确认事项：[docs/验证报告.md](docs/验证报告.md)
-- 对上协议：[contract/wire/README.md](contract/wire/README.md)
+AgentRuntimeService 是 Android 上的能力调用平台，为麒麟100 开发。它让 AI Agent 用同一套接口发现和调用手机上的各种能力，例如搜索记忆、操作界面、拍照。
 
-## 模块
+- **能力提供方**写一个 Android Service，附上一份 JSON 说明。APK 装上就能被发现，不需要修改或重装平台。
+- **能力调用方**可以是 Android 应用，也可以是虚拟机里的 Agent。平台负责查找、转发、超时、取消和事件推送。
 
-| 目录 | 内容 | 依赖 |
-|---|---|---|
-| `contract/` | `IAgentService` 等 AIDL、对上接口、封套、版本规则、描述符解析 | 无 |
-| `service-sdk/` | Service 基类、占用与事件封装、描述符生成和校验 | `contract` |
-| `client-sdk/` | Android 应用使用的 Runtime Client SDK | `contract` |
-| `runtime-service/` | AgentRuntimeService APK，宿主上唯一的实例 | 仅 `contract` |
-| `guest/crates/runtime-client` | 虚拟机内使用的 Runtime Client SDK（Rust） | `contract/wire` 的协议与样例 |
-| `guest/crates/guest-bridge` | Guest Bridge | `runtime-client` |
-| `guest/crates/runtime-cli`、`runtime-mcp` | 命令行客户端、MCP 适配 | `runtime-client` |
-| `guest/crates/host-gateway` | 把宿主 vsock 转接到 Runtime，供开发环境使用 | `runtime-client` |
-| `testing/` | 无业务含义的测试 Service、设备测试 | 各 SDK |
+平台不认识任何具体 Service，也不保存业务数据。
 
-`./gradlew :runtime-service:checkRuntimeDependencies` 会在 Runtime 链接了契约和通用库以外的内容时失败。
+**目录**：[工作原理](#工作原理) · [快速上手](#快速上手) · [开发一个 Service](#开发一个-service) · [调用能力](#调用能力) · [返回结果与重试](#返回结果与重试) · [界面占用](#界面占用) · [部署](#部署) · [排查问题](#排查问题) · [构建与测试](#构建与测试) · [项目结构](#项目结构)
 
-虚拟机侧用 Rust 编写，每个程序是约 0.5 MB 的静态二进制，虚拟机镜像不需要 JVM。
+## 工作原理
 
-## 构建
+```mermaid
+flowchart LR
+  subgraph VM[虚拟机]
+    Agent[Agent] --> Tools["runtime-cli / runtime-mcp"]
+    Tools --> Bridge[guest-bridge]
+  end
+  subgraph Host[Android 宿主]
+    App[Android 应用] -->|client-sdk| Runtime[AgentRuntimeService]
+    Runtime -->|绑定并调用| A[Service A]
+    Runtime -->|绑定并调用| B[Service B]
+  end
+  Bridge -->|vsock| Runtime
+```
 
-需要 JDK 17、Android SDK（platform 36、build-tools 36）和 stable Rust。
+| 名词 | 含义 |
+|---|---|
+| Runtime | 本仓库的 AgentRuntimeService，每台设备只有一个 |
+| Service | 提供能力的 Android Service 组件，写在各自的 APK 里 |
+| 能力（capability） | Service 提供的一项功能，用 `serviceId` + `capabilityId` + 版本定位，例如 `demo.greeter` 的 `text.greet` 1.0 |
+| 描述符 | APK 里的 `service.json`，说明有哪些能力、参数格式和能否重试 |
+| Guest Bridge | 虚拟机里的小程序，把虚拟机内的请求转发给宿主 |
+| `sessionId` | 标识是哪个 Agent 在调用，由调用方填写，不同 Agent 不能相同 |
+
+Service 平时不运行。第一次被调用时，Runtime 才启动并绑定它。
+
+## 快速上手
+
+下面在模拟器上装好 Runtime 和一个测试 Service，再从电脑上调用它。
+
+### 1. 准备环境
+
+| 需要 | 版本 |
+|---|---|
+| JDK | 17 |
+| Android SDK | platform 36、build-tools 36 |
+| Rust | stable |
+| 设备 | Android 14（API 34）以上的 arm64 模拟器，支持 `adb root`。带 Google Play 的镜像不支持 |
 
 ```sh
 export ANDROID_HOME=/path/to/android-sdk
-./gradlew assembleDebug testDebugUnitTest
-
 rustup target add aarch64-unknown-linux-musl
-cd guest && cargo test && cargo build --release --target aarch64-unknown-linux-musl
 ```
 
-构建产物可以放到其他磁盘：Gradle 用 `-PbuildRoot=<目录>`，Rust 用 `CARGO_TARGET_DIR`。
+以下命令都在仓库根目录执行。
 
-## 接入一个 Service
+### 2. 安装 Runtime 和测试 Service
 
-1. 依赖 `service-sdk`，继承 `AgentService` 并实现 `onInvoke`。也可以不用 SDK，直接实现 `IAgentService`，参考 `testing/fixture-service` 的 `RawService`。
-2. 在 `assets` 中放描述符和 JSON Schema。`DescriptorBuilder` 可以生成描述符，并在单元测试里按 Runtime 的规则校验。
-3. 在 Manifest 中导出组件：
+```sh
+./gradlew :runtime-service:assembleDebug :testing:fixture-service:assembleAlphaDebug
+
+adb install -r runtime-service/build/outputs/apk/debug/runtime-service-debug.apk
+adb install -r testing/fixture-service/build/outputs/apk/alpha/debug/fixture-service-alpha-debug.apk
+```
+
+### 3. 启动 Runtime 并从电脑连接
+
+`host-gateway` 是开发用的转接程序，在模拟器里运行，把 TCP 端口接到 Runtime。它只能配合调试版 Runtime 使用，并且需要 root。
+
+```sh
+(cd guest && cargo build --release --target aarch64-unknown-linux-musl -p host-gateway)
+
+adb root && adb wait-for-device
+adb shell am start-foreground-service -n dev.moss.runtime/.android.AgentRuntimeService
+adb push guest/target/aarch64-unknown-linux-musl/release/host-gateway /data/local/tmp/
+adb shell "nohup /data/local/tmp/host-gateway --listen tcp:127.0.0.1:7100 --guest dev >/dev/null 2>&1 &"
+adb forward tcp:7100 tcp:7100
+```
+
+### 4. 发现并调用能力
+
+```sh
+(cd guest && cargo build -p runtime-cli)
+export AGENT_RUNTIME_ENDPOINT=tcp:127.0.0.1:7100
+alias runtime-cli="'$PWD/guest/target/debug/runtime-cli'"
+
+runtime-cli discover
+runtime-cli call fixture.alpha echo 1.0 '{"hello":"world"}'
+```
+
+第二条命令返回类似下面的结果，`status` 为 `ok` 就说明整条链路已经通了：
+
+```json
+{"requestId":"9d55…","status":"ok","result":{"encoding":"application/json","data":{"callerId":"guest:dev","input":{"hello":"world"}}}}
+```
+
+用完后停止转接：
+
+```sh
+adb shell pkill host-gateway
+adb forward --remove tcp:7100
+```
+
+## 开发一个 Service
+
+以一个返回问候语的 Service 为例，`serviceId` 为 `demo.greeter`。
+
+### 1. 添加依赖
+
+SDK 还没有发布到 Maven 仓库。先把本仓库克隆到本地，再在你的工程里引用源码：
+
+```kotlin
+// settings.gradle.kts
+includeBuild("../agent-runtime-service")
+
+// 应用模块的 build.gradle.kts，minSdk 不低于 34
+dependencies {
+    implementation("agent-runtime-service:service-sdk")
+    testImplementation("junit:junit:4.13.2")
+}
+```
+
+请使用与本仓库相同的 Android Gradle Plugin 9.5.3。
+
+### 2. 编写描述符
+
+`src/main/assets/agent/service.json`：
+
+```json
+{
+  "descriptorVersion": "1.0",
+  "serviceId": "demo.greeter",
+  "serviceVersion": "1.0.0",
+  "spiVersion": "1.0",
+  "name": "问候",
+  "capabilities": [
+    {
+      "id": "text.greet",
+      "version": "1.0",
+      "name": "生成问候语",
+      "description": "根据名字返回一句问候",
+      "encoding": "application/json",
+      "inputSchema": "schemas/greet.json",
+      "mode": "unary",
+      "retryPolicy": "read_only"
+    },
+    {
+      "id": "page.fill",
+      "version": "1.0",
+      "name": "填写页面",
+      "description": "依次填写页面上的字段",
+      "encoding": "application/json",
+      "inputSchema": "schemas/fill.json",
+      "mode": "unary",
+      "retryPolicy": "unsafe",
+      "cancellable": true,
+      "exclusiveResource": "system.ui"
+    }
+  ]
+}
+```
+
+`src/main/assets/agent/schemas/greet.json` 用 JSON Schema 描述参数，SDK 会在调用你的代码之前先校验：
+
+```json
+{
+  "type": "object",
+  "required": ["name"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string", "minLength": 1, "maxLength": 50 }
+  }
+}
+```
+
+`fill.json` 的写法相同，声明一个字符串数组 `fields`。
+
+能力的字段：
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `id`、`version` | 如 `text.greet`、`1.0` | 必填。版本为 `主版本.次版本`，不兼容的修改要升主版本 |
+| `name`、`description` | 文本 | `name` 必填。Agent 靠它们判断该用哪个能力，请写清楚用途 |
+| `encoding` | `application/json` | 必填，目前只支持这一种 |
+| `inputSchema`、`outputSchema` | 相对描述符的路径 | `inputSchema` 必填 |
+| `mode` | `unary`、`job`、`session`、`subscription`、`batch` | 必填，见[其他调用方式](#5-其他调用方式) |
+| `retryPolicy` | `read_only`、`safe`、`unsafe` | 默认 `unsafe`，见[返回结果与重试](#返回结果与重试) |
+| `cancellable` | `true`、`false` | 默认 `false` |
+| `session` | `none`、`optional`、`required` | 是否需要先打开业务会话，默认 `none` |
+| `interaction` | `none`、`user` | 是否需要用户在屏幕上操作，默认 `none` |
+| `exclusiveResource` | `system.ui` | 会弹出界面或自动点击时必须声明，见[界面占用](#界面占用) |
+| `details` | JSON 对象 | 可选，补充说明，例如数量上限、保留时间 |
+
+### 3. 实现 Service
+
+```kotlin
+package com.example.greeter
+
+import dev.moss.runtime.contract.Execution
+import dev.moss.runtime.service.AgentCall
+import dev.moss.runtime.service.AgentService
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+
+class GreeterService : AgentService() {
+    override fun onInvoke(call: AgentCall) {
+        when (call.capability.id) {
+            "text.greet" -> greet(call)
+            "page.fill" -> fill(call)
+        }
+    }
+
+    private fun greet(call: AgentCall) {
+        // 参数已按 greet.json 校验过
+        val name = call.payload.jsonObject.getValue("name").jsonPrimitive.content
+        call.complete(buildJsonObject { put("text", "你好，$name") })
+    }
+
+    private fun fill(call: AgentCall) {
+        val fields = call.payload.jsonObject.getValue("fields").jsonArray
+        fields.forEachIndexed { index, field ->
+            if (call.isCancelled) {
+                call.fail("CANCELLED", "已取消", if (index == 0) Execution.NOT_STARTED else Execution.PARTIAL)
+                return
+            }
+            // 每一步界面操作都放在 use 里。占用失效后这里会抛出异常，不会再碰界面
+            call.lease!!.use { typeInto(field.jsonPrimitive.content) }
+            call.progress(buildJsonObject { put("done", index + 1) })
+        }
+        // 默认同时释放 system.ui
+        call.complete(buildJsonObject { put("filled", fields.size) })
+    }
+
+    private fun typeInto(field: String) = Thread.sleep(field.length * 100L)
+}
+```
+
+每次调用必须用 `complete`、`accept` 或 `fail` 回应一次。`onInvoke` 在工作线程上执行，可以直接做耗时操作。`typeInto` 代表你自己的界面操作代码。
+
+在 `AndroidManifest.xml` 中声明组件：
 
 ```xml
 <service
-    android:name=".MyAgentService"
+    android:name=".GreeterService"
     android:exported="true"
     android:permission="dev.moss.runtime.permission.BIND_AGENT_SERVICE">
     <intent-filter>
@@ -58,72 +260,374 @@ cd guest && cargo test && cargo build --release --target aarch64-unknown-linux-m
 </service>
 ```
 
-Service 必须与 Runtime 同签名，或者签名证书列在 Runtime 的 `trusted_service_signers` 中。没有进入目录时，用 `adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService` 查看原因。
+`action`、`permission` 和 `meta-data` 的 `name` 必须与上面完全一致。
 
-声明了 `system.ui` 的能力，每一步界面操作都放在 `call.lease.use { }` 里执行。占用释放后旧任务会在这里抛出 `HoldReleasedException`，不会再碰界面。
+### 4. 校验并安装
 
-同一时间只有一个 Service 能占用 `system.ui`。占用期间调用其他 Service 的界面能力会立即返回 `RESOURCE_BUSY`，平台不排队，由调用方决定是否稍后再试。
+描述符写错时，Service 不会出现在能力列表里。加一个单元测试，可以在安装前发现问题：
 
-持有占用的 Service 断开后，平台按它的进程状态处理：
+```kotlin
+package com.example.greeter
+
+import dev.moss.runtime.service.DescriptorBuilder
+import java.io.File
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DescriptorTest {
+    @Test
+    fun descriptorIsValid() {
+        val declaration = DescriptorBuilder.validate(File("src/main/assets"), "agent/service.json")
+        assertTrue(declaration.isolated.isEmpty())
+    }
+}
+```
+
+安装后直接调用：
+
+```sh
+runtime-cli call demo.greeter text.greet 1.0 '{"name":"小明"}'
+# {"requestId":"…","status":"ok","result":{"encoding":"application/json","data":{"text":"你好，小明"}}}
+```
+
+Runtime 只接受可信签名的 Service。在同一台电脑上构建的调试包使用相同的调试证书，可以直接使用。正式签名见[部署](#部署)。
+
+### 5. 其他调用方式
+
+| `mode` | 适用场景 | 怎么回应 |
+|---|---|---|
+| `unary` | 很快有结果 | `call.complete(result)` |
+| `batch` | 一次处理多项，逐项返回结果 | `call.complete(result)`，部分失败时用 `call.fail(..., execution = PARTIAL, result = ...)` |
+| `job` | 耗时长，先受理再查询结果 | `call.accept(jobId, queryCapability)` |
+| `subscription` | 持续推送事件 | `openStream` 后 `call.complete(subscription = ...)` |
+| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)` |
+
+```kotlin
+// 长任务：先把任务和幂等键存好，再受理
+private fun startExport(call: AgentCall) {
+    val jobId = jobs.createOnce(call.callerId, call.idempotencyKey!!)
+    call.accept(jobId, queryCapability = "export.get")
+}
+
+// 订阅：先返回订阅引用，再推送事件
+private fun watchClock(call: AgentCall) {
+    val stream = openStream(call, "clock-${call.invocationId}")
+    call.complete(subscription = reference(stream, closeCapability = "clock.unwatch"))
+    thread {
+        while (stream.publish(buildJsonObject { put("now", System.currentTimeMillis()) })) Thread.sleep(1_000)
+    }
+}
+```
+
+`job` 需要另外提供查询能力（示例中的 `export.get`），取消任务时重写 `onCancelJob`。`subscription` 需要提供退订能力（示例中的 `clock.unwatch`），在里面调用 `closeStream`。
+
+完整例子见 [`FixtureService`](testing/fixture-service/src/main/kotlin/dev/moss/fixture/FixtureService.kt)，它覆盖了所有调用方式。不使用 SDK 时可以直接实现 `IAgentService`，参考 [`RawService`](testing/fixture-service/src/main/kotlin/dev/moss/fixture/RawService.kt)。
+
+## 调用能力
+
+### Android 应用
+
+按[添加依赖](#1-添加依赖)的方式引用源码，依赖改为 `agent-runtime-service:client-sdk`。应用须与 Runtime 使用相同签名，或者是获得授权的系统特权应用。
+
+```kotlin
+val client = AgentRuntimeClient(context, "my-app")
+// get() 会阻塞，不要在主线程调用
+thread {
+    client.whenConnected().get()
+    val pending = client.call(
+        serviceId = "demo.greeter",
+        capabilityId = "text.greet",
+        version = "1.0",
+        payload = buildJsonObject { put("name", "小明") },
+        context = CallContext(sessionId = "agent-1"),
+        timeout = Duration.ofSeconds(5),
+    )
+    val response = pending.result.get()
+    when (response.status) {
+        CallStatus.OK -> Log.i("App", "结果：${response.result}")
+        CallStatus.ACCEPTED -> Log.i("App", "长任务已受理：${response.jobRef}")
+        CallStatus.ERROR -> Log.w("App", "失败：${response.error}")
+        CallStatus.UNKNOWN -> Log.w("App", "不确定是否已执行：${response.error}")
+    }
+}
+```
+
+- **连接**：断开后会自动重连，但不会重发请求。用完调用 `client.close()`。
+- **超时**：默认 10 秒，最长 10 分钟。更久的工作应由 Service 做成 `job`。
+- **取消**：`client.cancel(pending.requestId, callContext)`，`CallContext` 要与原调用相同。是否真的停下，以原调用的最终结果为准。
+- **订阅**：用 `client.listen(response.subscriptionRef!!, listener)` 接收事件。Runtime 重启后需要重新订阅。
+
+### 虚拟机
+
+先启动 Bridge，虚拟机内的程序都通过它访问宿主：
+
+```sh
+guest-bridge --connect vsock:2:7100     # 虚拟机主动连接宿主
+guest-bridge --accept vsock:any:7100    # 等待宿主连接，AVF 使用这种方式
+```
+
+### 命令行
+
+`runtime-cli` 每行输出一个 JSON，便于脚本处理。
+
+| 命令 | 作用 |
+|---|---|
+| `runtime-cli discover [--service ID] [--full]` | 列出能力，`--full` 包含参数格式 |
+| `runtime-cli call SERVICE CAPABILITY VERSION [JSON]` | 调用能力 |
+| `runtime-cli health SERVICE` | 查看 Service 状态 |
+| `runtime-cli cancel-job SERVICE JOB` | 取消长任务 |
+| `runtime-cli watch` | 持续显示能力列表的变化 |
+| `runtime-cli info` | 显示 Runtime 的版本和连接信息 |
+
+`call` 的常用选项：`--session` 指定 Agent，`--key` 指定幂等键，`--timeout` 指定毫秒数，`--events N` 在订阅后接收 N 条事件。
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功或已受理 |
+| 1 | 失败 |
+| 2 | 参数错误或无法连接 |
+| 3 | 结果未知，不确定是否已执行 |
+
+连接地址依次取 `--endpoint`、环境变量 `AGENT_RUNTIME_ENDPOINT`、`unix:/run/agent-runtime/bridge.sock`。支持 `unix:路径`、`unix-abstract:名称`、`tcp:主机:端口` 和 `vsock:CID:端口`。
+
+### MCP
+
+`runtime-mcp` 把所有能力变成 MCP 工具，供支持 MCP 的 Agent 使用。安装新的 Service 后，工具列表会自动更新。
+
+```json
+{
+  "mcpServers": {
+    "agent-runtime": {
+      "command": "/path/to/runtime-mcp",
+      "args": ["--session", "agent-1"],
+      "env": { "AGENT_RUNTIME_ENDPOINT": "tcp:127.0.0.1:7100" }
+    }
+  }
+}
+```
+
+工具名由 `serviceId` 和 `capabilityId` 组成，例如 `demo_greeter__text_greet`。每个 Agent 的 `--session` 必须不同。
+
+需要用其他语言接入时，按[协议文档](contract/wire/README.md)实现即可。
+
+## 返回结果与重试
+
+| `status` | 含义 | 调用方该怎么做 |
+|---|---|---|
+| `ok` | 已完成 | 使用 `result` |
+| `accepted` | 长任务已受理 | 用 `jobRef` 里的查询能力获取结果 |
+| `error` | 失败 | 看 `error.execution` 判断是否产生了影响 |
+| `unknown` | 没收到结果，**可能已经执行** | 按下面的重试规则处理，不要直接当作失败重做 |
+
+`error.execution` 的取值为 `not_started`（没有执行）、`partial`（执行了一部分）和 `executed`（已执行）。没有这个字段表示影响不明。
+
+SDK、Bridge 和 Runtime 都不会自动重试。遇到 `unknown` 时按能力的 `retryPolicy` 处理：
+
+| `retryPolicy` | 处理 |
+|---|---|
+| `read_only` | 可以直接再调用一次 |
+| `safe` | 用相同的幂等键和相同参数再调用，不会重复执行。这类能力每次调用都必须带幂等键 |
+| `unsafe` | 先查询当前状态，再决定是否重做 |
+
+常见错误码：
+
+| 错误码 | 原因 |
+|---|---|
+| `INVALID_REQUEST` | 参数不符合格式，或缺少 `sessionId`、幂等键 |
+| `CAPABILITY_UNAVAILABLE` | 没有这个能力，或 Service 未安装、已禁用 |
+| `UNSUPPORTED_CAPABILITY_VERSION` | 没有兼容的版本 |
+| `SERVICE_UNAVAILABLE` | Service 启动失败或没有响应 |
+| `SERVICE_BUSY` | Service 正忙，本次没有执行 |
+| `RESOURCE_BUSY` | 界面正被其他操作占用 |
+| `RESOURCE_UNCONFIRMED` | 正在确认界面是否已空闲，稍后再试 |
+| `RESOURCE_EXHAUSTED` | 同时进行的请求太多 |
+| `DEADLINE_EXCEEDED` | 超时。`status` 为 `unknown` 时可能已经执行 |
+| `SERVICE_DISCONNECTED`、`CONNECTION_LOST` | 执行期间 Service 退出，或与 Runtime 的连接断开 |
+
+Service 也可以返回自己的错误码，平台会原样转发。
+
+## 界面占用
+
+会弹出界面或自动点击的能力必须声明 `"exclusiveResource": "system.ui"`。**同一时间只有一个 Service 能占用界面**，其他界面操作会立即收到 `RESOURCE_BUSY`。平台不排队，由调用方决定是否稍后再试。
+
+- **调用方**：虚拟机内的调用必须带 `sessionId`。
+- **Service**：每一步界面操作都放在 `call.lease!!.use { }` 里。占用失效后，这里会抛出 `HoldReleasedException`，旧任务就不会再碰界面。
+- **释放**：`complete` 和 `fail` 默认同时释放占用。
+
+需要连续操作多步时，可以保留占用，直到会话关闭：
+
+```kotlin
+// 会话：保留 system.ui，直到会话关闭
+private fun openPage(call: AgentCall) {
+    val lease = call.lease!!
+    val session = SessionRef().also {
+        it.id = lease.holdId
+        it.closeCapability = "page.close"
+    }
+    call.complete(session = session, hold = HoldState.RESERVED)
+}
+
+private fun closePage(call: AgentCall, id: String) {
+    holds.find(id)?.takeIf { it.callerId == call.callerId }?.release()
+    call.complete()
+}
+```
+
+用户的操作优先。自动点击的 Service 应在每一步之前确认页面符合预期，发现用户介入就停止，并返回 `USER_INTERRUPTED`。
+
+占用界面的 Service 断开后，平台这样处理：
 
 | 情况 | 占用 |
 |---|---|
 | 已卸载，进程已退出 | 立即解除 |
-| 进程已退出，30 秒内没有恢复 | 解除。Service 仍在目录中时，下次调用会重新启动它 |
-| 进程仍在运行但没有响应 | 保留，冲突请求返回 `RESOURCE_UNCONFIRMED` |
-
-时限由 `RuntimeConfig.holdReleaseMillis` 设置。
-
-## 调用能力
-
-Android 应用依赖 `client-sdk`：
-
-```kotlin
-val client = AgentRuntimeClient(context, "my-app")
-client.whenConnected().get()
-val answer = client.call("ocr", "text.recognize", "1.0", payload).result.get()
-```
-
-虚拟机内：
-
-```sh
-guest-bridge --connect vsock:2:7100      # 虚拟机主动连接宿主
-guest-bridge --accept vsock:any:7100     # 宿主主动连接虚拟机，AVF 使用这种方式
-runtime-cli discover
-runtime-cli call ocr text.recognize 1.0 '{"imageRef":"ref-31"}' --session agent-1
-runtime-mcp --session agent-1            # MCP stdio 服务
-```
-
-结果为 `unknown` 时，SDK、Bridge 和 Runtime 都不会自动重试，由调用方按能力声明的 `retryPolicy` 处理。
+| 进程已退出，30 秒内没有恢复 | 解除 |
+| 进程仍在运行但没有响应 | 保留，其他界面操作收到 `RESOURCE_UNCONFIRMED` |
 
 ## 部署
 
-- Runtime 按系统应用设计，作为系统镜像的一部分时 `android:persistent` 生效。普通安装时由开机广播启动前台服务。
-- 管理虚拟机的系统组件持有 `MANAGE_GUESTS` 权限，把已连接的 vsock 和虚拟机标识交给 `IGuestChannels.attach`。Runtime 不创建 vsock，也不管理虚拟机。
-- 调试包额外监听一个本地抽象套接字，只接受 root 和 system 进程，供 `host-gateway` 使用。正式包关闭，由 `guest_gateway_socket` 控制。
+### 安装方式
 
-## 设备测试
+Runtime 按系统应用设计，应预装到系统镜像，这样 `android:persistent` 才会生效。普通安装也能使用，开机后会自动启动前台服务。
 
-脚本使用 `PATH` 中的 `adb` 和 `ANDROID_SERIAL`，会清除设备上测试 Service 和 Runtime 的数据，请使用专用模拟器。
+正式构建的 APK 没有签名，需要用你自己的证书签名：
 
 ```sh
-python3 scripts/device_tests.py --reboot      # 设计 §20.1、§20.2，含一次重启
-python3 scripts/device_tests.py --measure     # 设计 §20.3
+./gradlew :runtime-service:assembleRelease
 ```
 
-Guest 端到端场景需要可以 `adb root` 的设备。`vm` 传输在 Android 内用 QEMU 软件模拟启动一台独立内核的 Linux 虚拟机，经 virtio-vsock 连接宿主，不使用 AVF。
+### 权限与签名
+
+| 角色 | 要求 |
+|---|---|
+| Service | 与 Runtime 签名相同，或证书已加入信任列表 |
+| 调用能力的 Android 应用 | 权限 `dev.moss.runtime.permission.ACCESS_RUNTIME`，需要签名相同或为系统特权应用 |
+| 管理虚拟机的系统组件 | 权限 `dev.moss.runtime.permission.MANAGE_GUESTS`，要求同上 |
+
+要信任其他证书签名的 Service，把证书的 SHA-256 加到 [`config.xml`](runtime-service/src/main/res/values/config.xml)，然后重新构建 Runtime：
+
+```xml
+<string-array name="trusted_service_signers">
+    <item>证书的 SHA-256</item>
+</string-array>
+```
 
 ```sh
-scripts/guest_vm/prepare.sh                   # 首次使用 vm 传输前执行
-python3 scripts/guest_tests.py                # unix、loopback、vm 各跑一遍
-python3 scripts/guest_tests.py --measure
+apksigner verify --print-certs my-service.apk    # 查看证书的 SHA-256
 ```
 
-AVF 用例在支持 AVF 的设备上启动 Microdroid，需要先用 NDK 构建载荷，再把目录传给 Gradle：
+### 接入虚拟机
+
+管理虚拟机的系统组件负责建立 vsock 连接，再通过 [`IGuestChannels.attach(guestId, channel)`](contract/src/main/aidl/dev/moss/runtime/api/IGuestChannels.aidl) 交给 Runtime。虚拟机运行期间要保持绑定。Runtime 不创建虚拟机，也不自己打开 vsock。
+
+`host-gateway` 只用于开发。它依赖的本地套接字在正式版中是关闭的，由 `guest_gateway_socket` 控制。
+
+### 主要限制
+
+| 项目 | 上限 |
+|---|---|
+| 单条请求或响应 | 256 KB，其中业务数据 240 KB |
+| 单个事件 | 32 KB |
+| 每个连接同时进行的调用 | 32 |
+| 每个 Service 同时进行的调用 | 32 |
+| 单次调用时长 | 10 分钟 |
+
+更大的数据请传引用，不要放进请求里。完整配置见 [`RuntimeConfig`](runtime-service/src/main/kotlin/dev/moss/runtime/RuntimeConfig.kt) 和 [`ContractLimits`](contract/src/main/kotlin/dev/moss/runtime/contract/ContractNames.kt)。
+
+## 排查问题
+
+先看 Runtime 的诊断信息，其中列出了已发现的 Service、被拒绝的 Service 及原因，以及最近的事件：
+
+```sh
+adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
+```
+
+| 现象 | 检查 |
+|---|---|
+| Service 没有出现在 `discover` 里 | 诊断信息中的 `isolated` 一行会写明原因，常见的有描述符错误、签名不受信任、`serviceId` 重复、没有声明 `BIND_AGENT_SERVICE` 权限 |
+| 刚装好就调用，返回 `CAPABILITY_UNAVAILABLE` | 能力列表还没更新。等收到目录变更通知，或执行 `runtime-cli discover --refresh` 后再试 |
+| 应用连接时报 `SecurityException` | 应用没有获得 `ACCESS_RUNTIME` 权限，检查签名是否与 Runtime 一致 |
+| `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `AGENT_RUNTIME_ENDPOINT` 是否正确 |
+| 一直返回 `RESOURCE_UNCONFIRMED` | 诊断信息中会列出占用界面的 Service。它的进程仍在运行但没有响应时，结束该进程或重启设备 |
+
+## 构建与测试
+
+```sh
+./gradlew assembleDebug testDebugUnitTest     # Android 部分
+(cd guest && cargo test)                      # 虚拟机部分
+```
+
+构建产物可以放到其他磁盘：Gradle 加 `-PbuildRoot=<目录>`，Rust 设置 `CARGO_TARGET_DIR`。此时前文命令中的产物路径也要相应修改。
+
+### 设备测试
+
+> [!WARNING]
+> 设备测试会清除 Runtime 和测试 Service 的数据，请使用专用模拟器。
+
+```sh
+python3 scripts/device_tests.py --reboot      # 功能测试，包含一次重启
+python3 scripts/device_tests.py --measure     # 性能测量
+```
+
+脚本使用 `PATH` 中的 `adb`，有多台设备时用 `ANDROID_SERIAL` 指定。
+
+### 虚拟机端到端测试
+
+需要支持 `adb root` 的设备。`vm` 方式在 Android 内用 QEMU 软件模拟一台 Linux 虚拟机，不使用 AVF。
+
+```sh
+scripts/guest_vm/prepare.sh                   # 只在首次使用 vm 方式前执行
+python3 scripts/guest_tests.py                # unix、loopback、vm 三种传输方式
+```
+
+### AVF 测试
+
+需要支持 AVF 的设备，其他设备会自动跳过。先用 NDK 构建载荷：
 
 ```sh
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android34-clang
+rustup target add aarch64-linux-android
 (cd guest && cargo build --release --target aarch64-linux-android -p avf-payload)
 mkdir -p out/avf/arm64-v8a && cp guest/target/aarch64-linux-android/release/libavf_payload.so out/avf/arm64-v8a/
 ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --filter AvfTest
 ```
+
+### 验证情况
+
+功能测试已在 Android 16 模拟器上通过。AVF 虚拟机和真机还没有验证，详见[验证报告](docs/验证报告.md)。
+
+## 项目结构
+
+| 目录 | 内容 |
+|---|---|
+| `contract/` | 各方共用的接口、数据格式和协议 |
+| `service-sdk/` | 开发 Service 用的 SDK |
+| `client-sdk/` | Android 应用调用能力用的 SDK |
+| `runtime-service/` | Runtime 本体 |
+| `guest/crates/` | 虚拟机侧的 Rust 程序：`guest-bridge`、`runtime-cli`、`runtime-mcp`、`runtime-client`，以及开发用的 `host-gateway` |
+| `testing/` | 测试 Service 和设备测试 |
+| `scripts/` | 设备测试和虚拟机测试脚本 |
+| `docs/` | 设计文档、架构图和验证报告 |
+
+`runtime-service` 只能依赖 `contract`，不能依赖任何 Service 或 SDK。`./gradlew :runtime-service:checkRuntimeDependencies` 会检查这一点。
+
+更多资料：
+
+- [设计文档](docs/AgentRuntimeService设计.md)
+- [协议文档](contract/wire/README.md)
+- [验证报告](docs/验证报告.md)
+
+## 参与开发
+
+从 `main` 新建分支，通过 PR 合并。提交前请运行：
+
+```sh
+./gradlew assembleDebug testDebugUnitTest :runtime-service:checkRuntimeDependencies
+(cd guest && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test)
+```
+
+- 修改接口或协议时，同步更新 `contract/wire/` 下的文档和样例，Kotlin 和 Rust 的测试都会读取这些样例。
+- 修改测试 Service 的能力时，用 `UPDATE_DESCRIPTORS=1 ./gradlew :testing:fixture-service:testAlphaDebugUnitTest` 重新生成描述符。
+
+## 许可证
+
+尚未指定许可证。
