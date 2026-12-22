@@ -14,6 +14,11 @@ import org.junit.Test
 
 /** Design §20.1: exclusivity, fencing, callbacks and restarts, with independent APKs. */
 class HoldsTest {
+    private companion object {
+        /** RuntimeConfig.holdReleaseMillis */
+        const val RELEASE_MILLIS = 30_000L
+    }
+
     @get:Rule
     val device = CleanDevice("alpha", "beta", "raw")
 
@@ -46,7 +51,7 @@ class HoldsTest {
         assertNotEquals("each hold has its own ID", h1, act.field("holdId"))
 
         assertOk(guest.call("alpha", "session.act", session = "A"))
-        assertOk(guest.call("beta", "session.act", session = "A"))
+        assertAnswer("only one Service at a time, also for the holder", busy, guest.call("beta", "session.act", session = "A"))
         assertAnswer("h1 is still reserved", busy, guest.call("beta", "session.act", session = "B"))
 
         assertOk(guest.call("alpha", "session.close", """{"id":"$session","releaseAfterMillis":700}""", session = "A"))
@@ -56,7 +61,7 @@ class HoldsTest {
         Device.control("beta", "busy", "true")
         assertAnswer("error SERVICE_BUSY not_started", guest.call("beta", "session.act", session = "B"))
         assertOk(guest.call("alpha", "session.act", session = "A"))
-        assertEquals(listOf("A", "B"), actions("beta"))
+        assertEquals(listOf("B"), actions("beta"))
     }
 
     private fun assertAnswer(why: String, expected: String, response: RuntimeResponse) = assertEquals(why, expected, response.summary())
@@ -66,8 +71,8 @@ class HoldsTest {
         TestGuest().use { guest ->
             assertOk(app.call("alpha", "session.open"))
             assertAnswer(busy, guest.call("beta", "session.act", session = "A"))
-            assertOk(app.call("beta", "session.act"))
-            TestApp("other").use { assertAnswer("another connection is another holder", busy, it.call("beta", "session.act")) }
+            assertOk(app.call("alpha", "session.act"))
+            TestApp("other").use { assertAnswer("another connection is another holder", busy, it.call("alpha", "session.act")) }
             assertAnswer("error INVALID_REQUEST not_started", guest.call("beta", "session.act"))
         }
     }
@@ -100,6 +105,9 @@ class HoldsTest {
         eventually("the check times out") { guest.call("beta", "session.act", session = "B").summary() == unconfirmed }
         assertOk(guest.call("beta", "echo"))
         assertAnswer("the timeout itself released nothing", unconfirmed, guest.call("alpha", "session.act", session = "A"))
+        // The process is alive and could touch the screen again, so no amount of time frees the resource.
+        Thread.sleep(RELEASE_MILLIS + 6_000)
+        assertAnswer("still blocked", unconfirmed, guest.call("beta", "session.act", session = "B"))
 
         Device.control("raw", "raw.release", rawHolds()[0])
         eventually("B gets the resource") { guest.call("beta", "session.open", session = "B").summary() == "ok" }
@@ -204,21 +212,65 @@ class HoldsTest {
         eventually("and then the resource is free") { app.call("beta", "session.act").summary() == "ok" }
     }
 
+    /** Returns the seconds until another Agent gets the resource. */
+    private fun TestGuest.secondsUntilFree(): Double {
+        val start = System.nanoTime()
+        eventually("the resource is free", 60_000) {
+            val answer = call("beta", "session.act", session = "B").summary()
+            assertTrue("was $answer", answer in listOf("ok", busy, unconfirmed))
+            answer == "ok"
+        }
+        return (System.nanoTime() - start) / 1e9
+    }
+
     @Test
-    fun s20_1_uninstallingTheHolderKeepsTheResourceBlocked() = TestGuest().use { guest ->
+    fun s20_1_uninstallingTheHolderFreesTheResourceAtOnce() = TestGuest().use { guest ->
         assertOk(guest.call("alpha", "session.open", session = "A"))
+        assertAnswer(busy, guest.call("beta", "session.act", session = "B"))
         Device.uninstall("alpha")
-        eventually("unconfirmed") { guest.call("beta", "session.act", session = "B").summary() == unconfirmed }
+        val seconds = guest.secondsUntilFree()
+        assertTrue("took $seconds s", seconds < 10)
         // The binding dies slightly before the package change is announced.
         eventually("the route is gone") { guest.call("alpha", "session.act", session = "A").error?.code == "CAPABILITY_UNAVAILABLE" }
-        assertOk(guest.call("beta", "echo"))
+        assertFalse(Device.holdRecord().contains("fixture.alpha"))
+    }
+
+    @Test
+    fun s20_1_aHolderUninstalledWhileTheRuntimeWasDownIsForgotten() {
+        TestGuest().use { assertOk(it.call("alpha", "session.open", session = "A")) }
         Device.shell("am force-stop $RUNTIME")
-        TestGuest().use { later ->
-            assertAnswer("a restart does not forget it", unconfirmed, later.call("beta", "session.act", session = "B"))
-            // Installed again, the Service can vouch that nothing is left.
-            Device.install("alpha")
-            eventually("released") { later.call("beta", "session.act", session = "B").summary() == "ok" }
+        assertTrue(Device.holdRecord().contains("fixture.alpha"))
+        Device.uninstall("alpha")
+        TestGuest().use { later -> later.secondsUntilFree().let { assertTrue("took $it s", it < 10) } }
+    }
+
+    @Test
+    fun s20_1_aHolderThatCannotStartAgainIsReleasedAfterTheLimit() = TestGuest().use { guest ->
+        guest.start("raw", "act", session = "A", timeout = 60_000)
+        eventually("dispatched") { rawHolds().size == 1 }
+        val old = rawHolds()[0]
+        Device.control("raw", "raw.broken", "true")
+        Device.crash("raw")
+        val seconds = guest.secondsUntilFree()
+        assertTrue("took $seconds s", seconds in 25.0..45.0)
+        assertFalse(Device.holdRecord().contains(old))
+
+        // Repaired, it is an ordinary Service again and gets a hold of its own.
+        Device.control("raw", "raw.broken", "false")
+        eventually("it is called again", 30_000) {
+            guest.start("raw", "act", session = "A", timeout = 2_000).second.get(5, TimeUnit.SECONDS)
+            rawHolds().isNotEmpty()
         }
+        assertFalse(old in rawHolds())
+        assertNotEquals("ok", guest.call("beta", "session.act", session = "B").summary())
+    }
+
+    @Test
+    fun s20_1_aDisabledHolderIsReleasedAfterTheLimit() = TestGuest().use { guest ->
+        assertOk(guest.call("alpha", "session.open", session = "A"))
+        Device.shell("pm disable-user --user 0 dev.moss.fixture.alpha")
+        val seconds = guest.secondsUntilFree()
+        assertTrue("took $seconds s", seconds in 25.0..45.0)
     }
 
     @Test

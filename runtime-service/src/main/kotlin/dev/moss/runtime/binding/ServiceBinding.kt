@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicLong
 /** Opens the platform connection to a Service component. */
 interface ServiceBinder {
     interface Listener {
-        fun onConnected(service: IAgentService)
+        fun onConnected(service: IAgentService, process: ServiceProcess)
 
         /** The process died, the package changed or the component returned no binder. */
         fun onLost(reason: String)
@@ -59,6 +59,7 @@ class ServiceBinding(
     private val config: RuntimeConfig,
     private val telemetry: Telemetry,
     private val generations: AtomicLong,
+    private val processes: ServiceProcesses,
     private val isInstalled: (CatalogEntry) -> Boolean,
     private val events: Events,
 ) {
@@ -127,7 +128,11 @@ class ServiceBinding(
         telemetry.event("binding_started", "service" to entry.serviceId, "generation" to current)
         val started = System.nanoTime()
         val opened = binder.bind(entry, object : ServiceBinder.Listener {
-            override fun onConnected(service: IAgentService) = verify(current, service, started)
+            override fun onConnected(service: IAgentService, process: ServiceProcess) {
+                processes.onConnected(entry.serviceId, process)
+                verify(current, service, started)
+            }
+
             override fun onLost(reason: String) = fail(current, reason)
         })
         if (opened == null) {

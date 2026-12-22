@@ -25,8 +25,9 @@ sealed interface AcquireResult {
 }
 
 /**
- * Coordinates exclusive resources. At any time a resource has one holder and at most one active
- * operation. Every change is written to [store] inside the same critical section.
+ * Coordinates exclusive resources. At any time a resource is used by one Service for one holder, with
+ * at most one active operation. Everybody else is refused at once. Every change is written to [store]
+ * inside the same critical section.
  */
 class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetry) {
     private class Record(
@@ -74,7 +75,7 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
      */
     fun acquire(resourceId: String, holder: Holder, serviceId: String, packageName: String, generation: Long): AcquireResult =
         synchronized(lock) {
-            refusal(resourceId, holder)?.let { return it }
+            refusal(resourceId, holder, serviceId)?.let { return it }
             val hold = Hold("hold-${UUID.randomUUID()}", resourceId, holder, serviceId, packageName, HoldState.ACTIVE)
             put(hold, generation, confirmed = true, dispatched = false)
             try {
@@ -88,13 +89,14 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
         }
 
     /** Whether a request would be refused right now. Avoids binding a Service only to refuse the call. */
-    fun wouldRefuse(resourceId: String, holder: Holder): AcquireResult.Refused? = synchronized(lock) { refusal(resourceId, holder) }
+    fun wouldRefuse(resourceId: String, holder: Holder, serviceId: String): AcquireResult.Refused? =
+        synchronized(lock) { refusal(resourceId, holder, serviceId) }
 
-    private fun refusal(resourceId: String, holder: Holder): AcquireResult.Refused? {
+    private fun refusal(resourceId: String, holder: Holder, serviceId: String): AcquireResult.Refused? {
         if (unreported.isNotEmpty()) return AcquireResult.Refused(unconfirmed = true)
         val current = records.values.filter { it.hold.resourceId == resourceId }
         if (current.any { !it.confirmed }) return AcquireResult.Refused(unconfirmed = true)
-        val conflict = current.any { it.hold.holder != holder || it.hold.state == HoldState.ACTIVE }
+        val conflict = current.any { it.hold.serviceId != serviceId || it.hold.holder != holder || it.hold.state == HoldState.ACTIVE }
         return if (conflict) AcquireResult.Refused(unconfirmed = false) else null
     }
 
@@ -178,9 +180,10 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
         }
     }
 
-    /** The host itself verified that the old operation is gone and cannot resume. */
-    fun clearVerified(serviceId: String) = synchronized(lock) {
-        records.values.filter { it.hold.serviceId == serviceId }.forEach { remove(it.hold.holdId, "host_verified", persist = false) }
+    /** The process of the Service is gone for good. Its unconfirmed holds end, and it cannot bring them back. */
+    fun releaseLost(serviceId: String) = synchronized(lock) {
+        records.values.filter { it.hold.serviceId == serviceId && !it.confirmed }
+            .forEach { remove(it.hold.holdId, "service_lost", persist = false) }
         reported(serviceId)
     }
 

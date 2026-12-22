@@ -55,6 +55,9 @@ interface PackageScanner {
 
     /** Whether the installed component is still exactly the validated one. */
     fun isCurrent(identity: ComponentIdentity): Boolean
+
+    /** False only when the package is not installed, not when it is disabled or rejected. */
+    fun isInstalled(packageName: String): Boolean
 }
 
 /** Immutable view of everything that can be routed. */

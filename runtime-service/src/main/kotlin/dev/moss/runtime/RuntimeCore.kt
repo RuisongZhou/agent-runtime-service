@@ -5,6 +5,7 @@ import dev.moss.runtime.binding.BindingState
 import dev.moss.runtime.binding.BoundService
 import dev.moss.runtime.binding.ServiceBinder
 import dev.moss.runtime.binding.ServiceBinding
+import dev.moss.runtime.binding.ServiceProcesses
 import dev.moss.runtime.binding.SyncLane
 import dev.moss.runtime.call.CallRouter
 import dev.moss.runtime.catalog.Catalog
@@ -39,7 +40,6 @@ import dev.moss.runtime.policy.CallerPolicy
 import dev.moss.runtime.resource.HoldReconciler
 import dev.moss.runtime.resource.HoldRegistry
 import dev.moss.runtime.resource.HoldStore
-import dev.moss.runtime.resource.HostHoldVerifier
 import dev.moss.runtime.spi.IEventCredit
 import dev.moss.runtime.spi.IRuntimeControlCallback
 import dev.moss.runtime.spi.IRuntimeEventCallback
@@ -66,7 +66,6 @@ class RuntimePlatform(
     /** UID of the process whose Binder call is being handled. */
     val callingUid: () -> Int,
     val policy: CallerPolicy = CallerPolicy.ADMITTED,
-    val holdVerifier: HostHoldVerifier = HostHoldVerifier { false },
 )
 
 /** The single RuntimeService instance of the host, independent of transports and Android components. */
@@ -87,8 +86,9 @@ class RuntimeCore(
     private var recovered = false
 
     val catalog = Catalog(platform.scanner, threads.catalog, telemetry, instanceId)
+    private val processes = ServiceProcesses()
     private val holds = HoldRegistry(platform.holdStore, telemetry)
-    private val reconciler = HoldReconciler(holds, threads, config, telemetry, platform.holdVerifier) { serviceId ->
+    private val reconciler = HoldReconciler(holds, threads, config, telemetry, processes, platform.scanner::isInstalled) { serviceId ->
         catalog.snapshot.entries[serviceId]?.let(::bindingOf)
     }
     private val events = EventHub(config, telemetry) { router.cancelSubscription(it) }
@@ -380,7 +380,7 @@ class RuntimeCore(
     private fun bindingOf(entry: CatalogEntry): ServiceBinding? = synchronized(bindings) {
         bindings[entry.serviceId]?.takeIf { it.entry == entry }?.let { return it }
         if (catalog.snapshot.entries[entry.serviceId] != entry) return null
-        ServiceBinding(entry, platform.binder, threads, config, telemetry, generations, { platform.scanner.isCurrent(it.identity) }, bindingEvents)
+        ServiceBinding(entry, platform.binder, threads, config, telemetry, generations, processes, { platform.scanner.isCurrent(it.identity) }, bindingEvents)
             .also { bindings[entry.serviceId] = it }
     }
 

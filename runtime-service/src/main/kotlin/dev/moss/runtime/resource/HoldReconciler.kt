@@ -6,6 +6,7 @@ import android.os.RemoteException
 import dev.moss.runtime.binding.BindOutcome
 import dev.moss.runtime.binding.BoundService
 import dev.moss.runtime.binding.ServiceBinding
+import dev.moss.runtime.binding.ServiceProcesses
 import dev.moss.runtime.binding.SyncLane
 import dev.moss.runtime.observe.Telemetry
 import dev.moss.runtime.spi.CancelRequest
@@ -14,26 +15,29 @@ import dev.moss.runtime.spi.ICancelCallback
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/** Confirms on the host, without the Service, that an old operation is gone and cannot resume. */
-fun interface HostHoldVerifier {
-    fun isReleased(holds: List<Hold>): Boolean
-}
-
 /**
  * Checks holds with the Service that owns them, and only with that Service.
  *
- * A check that keeps failing suspends the exclusive capabilities of the Service. Its holds stay in
- * place, so conflicting requests are still refused, and the next binding or release starts over.
+ * A check that keeps failing suspends the exclusive capabilities of the Service. While its process
+ * may still run, its holds stay in place: it could be blocked and touch the screen again later. The
+ * next binding or release starts over.
+ *
+ * Once the process has ended, its operations have ended as well. The holds are then released at once
+ * if the package was uninstalled, or after [RuntimeConfig.holdReleaseMillis] if it does not come back.
  */
 class HoldReconciler(
     private val registry: HoldRegistry,
     private val threads: RuntimeThreads,
     private val config: RuntimeConfig,
     private val telemetry: Telemetry,
-    private val verifier: HostHoldVerifier,
+    private val processes: ServiceProcesses,
+    private val isInstalled: (packageName: String) -> Boolean,
     private val bindingOf: (serviceId: String) -> ServiceBinding?,
 ) {
-    private class Check(var attempts: Int = 0, val startedNanos: Long = System.nanoTime())
+    private class Check(var attempts: Int = 0, val startedNanos: Long = System.nanoTime()) {
+        /** When the check first found that the process had ended. */
+        var endedNanos: Long? = null
+    }
 
     private val lock = Any()
     private val running = HashMap<String, Check>()
@@ -72,13 +76,9 @@ class HoldReconciler(
     private fun attempt(serviceId: String) {
         val binding = bindingOf(serviceId)
         if (binding == null) {
-            // Uninstalled or disabled: the route is gone, but an external activity may still be running.
-            if (registry.holdsOf(serviceId).isEmpty() || verifier.isReleased(registry.holdsOf(serviceId))) {
-                registry.clearVerified(serviceId)
-                finish(serviceId, null)
-            } else {
-                finish(serviceId, "the Service is not available and its holds cannot be verified")
-            }
+            // Uninstalled, disabled or isolated. Nobody can be asked, but the process may still run.
+            if (registry.holdsOf(serviceId).isEmpty()) release(serviceId)
+            else retry(serviceId, "the Service is not available")
             return
         }
         binding.whenBound { outcome ->
@@ -141,14 +141,35 @@ class HoldReconciler(
     }
 
     private fun retry(serviceId: String, reason: String) {
-        val giveUp = synchronized(lock) {
-            val check = running[serviceId] ?: return
-            ++check.attempts >= config.holdCheckAttempts
-        }
         // From the first failed attempt on, the holds are no longer known to be accurate.
         registry.markUnconfirmed(serviceId)
-        if (giveUp) finish(serviceId, reason)
-        else threads.after(config.holdCheckRetryMillis) { attempt(serviceId) }
+        val uninstalled = registry.holdsOf(serviceId).let { holds -> holds.isNotEmpty() && holds.none { isInstalled(it.packageName) } }
+        val ended = when (processes.stateOf(serviceId)) {
+            ServiceProcesses.State.RUNNING -> false
+            ServiceProcesses.State.ENDED -> true
+            // The system ends the processes of a package that it removes.
+            ServiceProcesses.State.UNKNOWN -> uninstalled
+        }
+        val now = System.nanoTime()
+        val released: Boolean
+        val giveUp: Boolean
+        synchronized(lock) {
+            val check = running[serviceId] ?: return
+            check.attempts++
+            if (ended && check.endedNanos == null) check.endedNanos = now
+            released = ended && (uninstalled || now - check.endedNanos!! >= config.holdReleaseMillis * 1_000_000)
+            giveUp = !ended && check.attempts >= config.holdCheckAttempts
+        }
+        when {
+            released -> release(serviceId)
+            giveUp -> finish(serviceId, reason)
+            else -> threads.after(config.holdCheckRetryMillis) { attempt(serviceId) }
+        }
+    }
+
+    private fun release(serviceId: String) {
+        registry.releaseLost(serviceId)
+        finish(serviceId, null)
     }
 
     private fun finish(serviceId: String, failure: String?) {

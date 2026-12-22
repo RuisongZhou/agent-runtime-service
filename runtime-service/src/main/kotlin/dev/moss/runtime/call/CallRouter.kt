@@ -122,7 +122,7 @@ class CallRouter(
         if (resource != null) {
             val holder = holderOf(invocation)
                 ?: return refuse(invocation, ErrorCodes.INVALID_REQUEST, "an exclusive capability requires a sessionId")
-            holds.wouldRefuse(resource, holder)?.let { return refuseResource(invocation, resource, it) }
+            holds.wouldRefuse(resource, holder, entry.serviceId)?.let { return refuseResource(invocation, resource, it) }
             if (reconciler.suspension(entry.serviceId) != null) {
                 reconciler.checkUncertain(entry.serviceId)
                 return refuse(invocation, ErrorCodes.RESOURCE_UNCONFIRMED, "the holds of the Service are being checked")

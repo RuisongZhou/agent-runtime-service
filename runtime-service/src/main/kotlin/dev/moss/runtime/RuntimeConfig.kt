@@ -32,6 +32,8 @@ data class RuntimeConfig(
 
     val holdCheckAttempts: Int = 5,
     val holdCheckRetryMillis: Long = 500,
+    /** How long the process of a Service has to be gone before its holds are released without its answer. */
+    val holdReleaseMillis: Long = 30_000,
     /** Delay before checking a hold whose call timed out. */
     val holdCheckAfterTimeoutMillis: Long = 1_000,
     /** Holds without any update for this long are checked again. */
