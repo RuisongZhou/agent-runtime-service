@@ -57,6 +57,7 @@ class ServiceSdkTest {
     fun aRestoredHoldIsReportedAndAnnounced() {
         val lease = table.restore("h9", "system.ui", "caller", "session")
         assertEquals("active", table.snapshot().single().holdState)
+        assertThrows("the Runtime may have given it to someone else", HoldReleasedException::class.java) { lease.use { } }
         lease.release()
         assertEquals(listOf("h9"), notified)
     }

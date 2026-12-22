@@ -154,7 +154,8 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
 
     /**
      * Replaces the holds of a Service with its ready snapshot. Holds changed after [since] keep their
-     * newer state, and released holds are not restored. The caller has made sure that the Service had
+     * newer state, and released holds are not restored. Holds are recorded before they are used, so an
+     * unknown one is only believed while the record is incomplete. The caller has made sure that the Service had
      * received every request dispatched before [since] when it took the snapshot.
      */
     fun applySnapshot(serviceId: String, packageName: String, generation: Long, snapshot: ResourceSnapshot, since: Long) {
@@ -168,7 +169,8 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
             for ((holdId, item) in reported) {
                 val known = records[holdId]
                 if (holdId in released || (known != null && known.change > since)) continue
-                if (known != null && known.hold.serviceId != serviceId) continue
+                val credible = if (known != null) known.hold.serviceId == serviceId else serviceId in unreported
+                if (!credible) continue
                 val state = wireValueOrNull<HoldState>(item.holdState)?.takeIf { it != HoldState.RELEASED } ?: HoldState.ACTIVE
                 val hold = known?.hold?.copy(state = state) ?: Hold(
                     holdId, item.resourceId ?: continue, Holder(item.callerId ?: continue, item.sessionId ?: continue),

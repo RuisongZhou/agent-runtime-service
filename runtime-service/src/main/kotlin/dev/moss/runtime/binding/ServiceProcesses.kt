@@ -1,21 +1,22 @@
 package dev.moss.runtime.binding
 
-/** One process that hosts a Service. Equal for every binding to the same process. */
+/** The process a connection to a Service led to. */
 interface ServiceProcess {
     /** Stays accurate after the binding was closed. */
     val alive: Boolean
+
+    /** Stops watching. */
+    fun forget()
 }
 
 /**
- * Remembers the processes behind connected Services. A binding that ended says little about the
+ * Remembers the process behind every connected Service. A binding that ended says little about the
  * process: the Runtime also closes bindings itself, and a blocked process may continue to work.
  */
 class ServiceProcesses {
     enum class State {
-        /** A process is alive, whether or not it answers. */
+        /** The process is alive, whether or not it answers. */
         RUNNING,
-
-        /** Every process this Runtime was connected to has ended. */
         ENDED,
 
         /** This Runtime was never connected to the Service. */
@@ -23,14 +24,18 @@ class ServiceProcesses {
     }
 
     private val lock = Any()
-    private val known = HashMap<String, Set<ServiceProcess>>()
+    private val known = HashMap<String, ServiceProcess>()
 
-    fun onConnected(serviceId: String, process: ServiceProcess) = synchronized(lock) {
-        known[serviceId] = known[serviceId].orEmpty().filterTo(mutableSetOf(process)) { it.alive }
+    /**
+     * A component runs in one process at a time, so the latest connection is enough: an earlier one
+     * led to the same process or to one that has ended.
+     */
+    fun onConnected(serviceId: String, process: ServiceProcess) {
+        synchronized(lock) { known.put(serviceId, process) }?.forget()
     }
 
-    fun stateOf(serviceId: String): State = synchronized(lock) {
-        val processes = known[serviceId] ?: return State.UNKNOWN
-        if (processes.any { it.alive }) State.RUNNING else State.ENDED
+    fun stateOf(serviceId: String): State {
+        val process = synchronized(lock) { known[serviceId] } ?: return State.UNKNOWN
+        return if (process.alive) State.RUNNING else State.ENDED
     }
 }

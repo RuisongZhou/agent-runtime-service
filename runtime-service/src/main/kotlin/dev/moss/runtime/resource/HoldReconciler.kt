@@ -23,7 +23,8 @@ import java.util.concurrent.atomic.AtomicLong
  * next binding or release starts over.
  *
  * Once the process has ended, its operations have ended as well. The holds are then released at once
- * if the package was uninstalled, or after [RuntimeConfig.holdReleaseMillis] if it does not come back.
+ * if the package was uninstalled. Otherwise the Service has [RuntimeConfig.holdReleaseMillis] to come
+ * back and answer. Crashing again does not give it more time.
  */
 class HoldReconciler(
     private val registry: HoldRegistry,
@@ -34,14 +35,14 @@ class HoldReconciler(
     private val isInstalled: (packageName: String) -> Boolean,
     private val bindingOf: (serviceId: String) -> ServiceBinding?,
 ) {
-    private class Check(var attempts: Int = 0, val startedNanos: Long = System.nanoTime()) {
-        /** When the check first found that the process had ended. */
-        var endedNanos: Long? = null
-    }
+    private class Check(var attempts: Int = 0, val startedNanos: Long = System.nanoTime())
 
     private val lock = Any()
     private val running = HashMap<String, Check>()
     private val suspended = HashMap<String, String>()
+
+    /** When the process of a Service was first found to have ended, until the Service answers a check. */
+    private val endedNanos = HashMap<String, Long>()
     private val markers = AtomicLong()
 
     /** Reason why the exclusive capabilities of the Service are suspended, or null. */
@@ -78,17 +79,19 @@ class HoldReconciler(
         if (binding == null) {
             // Uninstalled, disabled or isolated. Nobody can be asked, but the process may still run.
             if (registry.holdsOf(serviceId).isEmpty()) release(serviceId)
-            else retry(serviceId, "the Service is not available")
+            else retry(serviceId, "the Service is not available", last = true)
             return
         }
-        binding.whenBound { outcome ->
+        // The last chance has to be a real one, not a refusal because of an earlier failure.
+        val last = synchronized(lock) { endedNanos[serviceId]?.let(::isOver) == true }
+        binding.whenBound(evenAfterFailure = last) { outcome ->
             when (outcome) {
-                is BindOutcome.Failed -> retry(serviceId, outcome.message)
+                is BindOutcome.Failed -> retry(serviceId, outcome.message, last)
                 is BindOutcome.Ready -> {
                     val since = registry.beginCheck()
                     awaitEarlierRequests(outcome.bound) { received ->
-                        if (received) takeSnapshot(serviceId, binding, outcome.bound, since)
-                        else retry(serviceId, "the Service does not handle requests")
+                        if (received) takeSnapshot(serviceId, binding, outcome.bound, since, last)
+                        else retry(serviceId, "the Service does not handle requests", last)
                     }
                 }
             }
@@ -126,12 +129,12 @@ class HoldReconciler(
         }
     }
 
-    private fun takeSnapshot(serviceId: String, binding: ServiceBinding, bound: BoundService, since: Long) {
+    private fun takeSnapshot(serviceId: String, binding: ServiceBinding, bound: BoundService, since: Long, last: Boolean) {
         binding.lane.submit({ bound.service.resourceHolds }) { answer ->
             when {
-                answer is SyncLane.Outcome.Failed -> retry(serviceId, answer.reason)
-                !binding.isCurrent(bound.generation) -> retry(serviceId, "the binding was replaced")
-                answer is SyncLane.Outcome.Done && answer.value?.ready != true -> retry(serviceId, "the Service has not finished recovery")
+                answer is SyncLane.Outcome.Failed -> retry(serviceId, answer.reason, last)
+                !binding.isCurrent(bound.generation) -> retry(serviceId, "the binding was replaced", last)
+                answer is SyncLane.Outcome.Done && answer.value?.ready != true -> retry(serviceId, "the Service has not finished recovery", last)
                 answer is SyncLane.Outcome.Done -> {
                     registry.applySnapshot(serviceId, bound.entry.identity.packageName, bound.generation, answer.value, since)
                     finish(serviceId, null)
@@ -140,7 +143,10 @@ class HoldReconciler(
         }
     }
 
-    private fun retry(serviceId: String, reason: String) {
+    private fun isOver(sinceNanos: Long) = System.nanoTime() - sinceNanos >= config.holdReleaseMillis * 1_000_000
+
+    /** [last] tells that this attempt began after the time of the Service was over. */
+    private fun retry(serviceId: String, reason: String, last: Boolean) {
         // From the first failed attempt on, the holds are no longer known to be accurate.
         registry.markUnconfirmed(serviceId)
         val uninstalled = registry.holdsOf(serviceId).let { holds -> holds.isNotEmpty() && holds.none { isInstalled(it.packageName) } }
@@ -150,15 +156,14 @@ class HoldReconciler(
             // The system ends the processes of a package that it removes.
             ServiceProcesses.State.UNKNOWN -> uninstalled
         }
-        val now = System.nanoTime()
         val released: Boolean
         val giveUp: Boolean
         synchronized(lock) {
             val check = running[serviceId] ?: return
-            check.attempts++
-            if (ended && check.endedNanos == null) check.endedNanos = now
-            released = ended && (uninstalled || now - check.endedNanos!! >= config.holdReleaseMillis * 1_000_000)
-            giveUp = !ended && check.attempts >= config.holdCheckAttempts
+            // Only a running process can fail to answer. After a restart it gets all attempts again.
+            check.attempts = if (ended) 0 else check.attempts + 1
+            released = ended && (uninstalled || isOver(endedNanos.getOrPut(serviceId) { System.nanoTime() }) && last)
+            giveUp = check.attempts >= config.holdCheckAttempts
         }
         when {
             released -> release(serviceId)
@@ -174,7 +179,12 @@ class HoldReconciler(
 
     private fun finish(serviceId: String, failure: String?) {
         val check = synchronized(lock) {
-            if (failure == null) suspended.remove(serviceId) else suspended[serviceId] = failure
+            if (failure == null) {
+                suspended.remove(serviceId)
+                endedNanos.remove(serviceId)
+            } else {
+                suspended[serviceId] = failure
+            }
             running.remove(serviceId)
         } ?: return
         telemetry.time("hold_check", System.nanoTime() - check.startedNanos)

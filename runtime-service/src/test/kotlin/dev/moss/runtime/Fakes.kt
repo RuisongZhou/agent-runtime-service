@@ -150,6 +150,8 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
 
     class Process : ServiceProcess {
         @Volatile override var alive = true
+        @Volatile var forgotten = false
+        override fun forget() { forgotten = true }
     }
 
     @Volatile private var process: Process? = null

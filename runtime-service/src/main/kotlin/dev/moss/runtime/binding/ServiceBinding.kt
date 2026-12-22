@@ -96,15 +96,18 @@ class ServiceBinding(
 
     fun boundOrNull(): BoundService? = synchronized(lock) { bound }
 
-    /** Calls back once with a verified binding or the reason there is none. Binds on demand. */
-    fun whenBound(callback: (BindOutcome) -> Unit) {
+    /**
+     * Calls back once with a verified binding or the reason there is none. Binds on demand. With
+     * [evenAfterFailure] it tries although an attempt failed a moment ago.
+     */
+    fun whenBound(evenAfterFailure: Boolean = false, callback: (BindOutcome) -> Unit) {
         val immediate: BindOutcome? = synchronized(lock) {
             val current = bound
             when {
                 closed -> unavailable("the Service was removed or replaced")
                 lane.stuck -> unavailable("the Service does not answer")
                 current != null -> BindOutcome.Ready(current)
-                state == BindingState.UNBOUND && System.nanoTime() < retryAtNanos -> unavailable("the Service failed to bind recently")
+                !evenAfterFailure && state == BindingState.UNBOUND && System.nanoTime() < retryAtNanos -> unavailable("the Service failed to bind recently")
                 waiters.size >= config.maxBindWaiters ->
                     BindOutcome.Failed(ErrorCodes.RESOURCE_EXHAUSTED, "too many calls are waiting for the Service to bind")
                 else -> {

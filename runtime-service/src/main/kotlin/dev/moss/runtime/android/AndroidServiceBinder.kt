@@ -11,41 +11,42 @@ import dev.moss.runtime.binding.ServiceProcess
 import dev.moss.runtime.catalog.CatalogEntry
 import dev.moss.runtime.contract.ContractNames
 import dev.moss.runtime.spi.IAgentService
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 
 /** Binds the exact validated component. The executor only receives short connection callbacks. */
 class AndroidServiceBinder(private val context: Context, private val executor: Executor) : ServiceBinder {
-    /** Living processes. Keeps their Binder objects, because death is only reported for objects still referenced. */
-    private val processes = ConcurrentHashMap<IBinder, BinderProcess>()
-
-    private inner class BinderProcess(private val binder: IBinder) : ServiceProcess, IBinder.DeathRecipient {
+    /** Keeps the Binder object, because death is only reported for objects still referenced. */
+    private class BinderProcess(private val binder: IBinder) : ServiceProcess, IBinder.DeathRecipient {
         @Volatile
         override var alive = true
             private set
 
-        fun watch() = try {
-            binder.linkToDeath(this, 0)
-        } catch (e: RemoteException) {
-            binderDied()
+        init {
+            try {
+                binder.linkToDeath(this, 0)
+            } catch (e: RemoteException) {
+                alive = false
+            }
         }
 
         override fun binderDied() {
             alive = false
-            processes.remove(binder)
         }
-    }
 
-    private fun processOf(binder: IBinder): ServiceProcess {
-        processes[binder]?.let { return it }
-        val created = BinderProcess(binder)
-        return processes.putIfAbsent(binder, created) ?: created.also { it.watch() }
+        override fun forget() {
+            if (!alive) return
+            try {
+                binder.unlinkToDeath(this, 0)
+            } catch (e: NoSuchElementException) {
+                // It ended in this moment.
+            }
+        }
     }
 
     override fun bind(entry: CatalogEntry, listener: ServiceBinder.Listener): AutoCloseable? {
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) =
-                listener.onConnected(IAgentService.Stub.asInterface(binder), processOf(binder))
+                listener.onConnected(IAgentService.Stub.asInterface(binder), BinderProcess(binder))
 
             override fun onServiceDisconnected(name: ComponentName) = listener.onLost("the Service process ended")
             override fun onBindingDied(name: ComponentName) = listener.onLost("the component was replaced")

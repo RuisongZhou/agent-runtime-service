@@ -6,8 +6,8 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 
-/** The lease was released, so the old operation must stop. */
-class HoldReleasedException(holdId: String) : IllegalStateException("$holdId was released")
+/** The lease was released or belongs to an earlier process, so the old operation must stop. */
+class HoldReleasedException(holdId: String) : IllegalStateException("$holdId can no longer be used")
 
 /**
  * One exclusive hold granted by the Runtime. Every access to the resource has to go through [use].
@@ -22,6 +22,8 @@ class HoldLease internal constructor(
     private val table: HoldTable,
     /** Hold state the Runtime was told, or null before the terminal callback. */
     private var reported: HoldState?,
+    /** The Runtime may have given up a hold of an earlier process, so it can only be reported. */
+    private val reportOnly: Boolean = false,
 ) {
     private val gate = ReentrantReadWriteLock()
     private var released = false
@@ -30,7 +32,7 @@ class HoldLease internal constructor(
 
     /** Runs one step on the resource. Keep steps short: [release] waits for them. */
     fun <T> use(step: () -> T): T = gate.read {
-        if (released) throw HoldReleasedException(holdId)
+        if (released || reportOnly) throw HoldReleasedException(holdId)
         step()
     }
 
@@ -80,11 +82,12 @@ class HoldTable internal constructor(private val notifyReleased: (holdId: String
         add(HoldLease(holdId, resourceId, callerId, sessionId, this, reported = null))
 
     /**
-     * Takes over a hold of an earlier process whose job or activity is still running. Do this before
-     * holds are reported as recovered.
+     * Reports a hold of an earlier process until it is released, because the screen it belongs to is
+     * still open. Do this before holds are reported as recovered. The lease does not allow any further
+     * operation: [HoldLease.use] fails, and a job that wants to go on needs a new call.
      */
     fun restore(holdId: String, resourceId: String, callerId: String, sessionId: String): HoldLease =
-        add(HoldLease(holdId, resourceId, callerId, sessionId, this, reported = HoldState.ACTIVE))
+        add(HoldLease(holdId, resourceId, callerId, sessionId, this, reported = HoldState.ACTIVE, reportOnly = true))
 
     private fun add(lease: HoldLease): HoldLease {
         synchronized(leases) { leases[lease.holdId] = lease }
