@@ -1,0 +1,34 @@
+{
+    "descriptorVersion": "1.0",
+    "serviceId": "fixture.raw",
+    "serviceVersion": "1.0.0",
+    "spiVersion": "1.0",
+    "name": "Raw fixture",
+    "capabilities": [
+        {
+            "id": "act",
+            "version": "1.0",
+            "name": "Act",
+            "encoding": "application/json",
+            "inputSchema": "schemas/any.json",
+            "mode": "unary",
+            "session": "none",
+            "retryPolicy": "unsafe",
+            "cancellable": true,
+            "interaction": "none",
+            "exclusiveResource": "system.ui"
+        },
+        {
+            "id": "read",
+            "version": "1.0",
+            "name": "Read",
+            "encoding": "application/json",
+            "inputSchema": "schemas/any.json",
+            "mode": "unary",
+            "session": "none",
+            "retryPolicy": "read_only",
+            "cancellable": false,
+            "interaction": "none"
+        }
+    ]
+}

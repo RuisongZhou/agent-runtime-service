@@ -1,3 +1,29 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:allowBackup="false" android:hasCode="false" />
+    <application android:allowBackup="false" android:label="${applicationId}">
+        <service
+            android:name="${component}"
+            android:exported="true"
+            android:permission="${bindPermission}">
+            <intent-filter>
+                <action android:name="dev.moss.runtime.action.AGENT_SERVICE" />
+            </intent-filter>
+            <meta-data
+                android:name="dev.moss.runtime.descriptor"
+                android:value="agent/service.json" />
+        </service>
+
+        <!-- Stands for a native screen that outlives the Service process. -->
+        <activity
+            android:name=".HoldActivity"
+            android:exported="true"
+            android:process=":ui"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- Lets tests steer and observe the Service without going through the Runtime. -->
+        <provider
+            android:name=".ControlProvider"
+            android:authorities="${applicationId}.control"
+            android:exported="true"
+            android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+    </application>
 </manifest>

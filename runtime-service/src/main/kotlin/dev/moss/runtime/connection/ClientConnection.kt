@@ -1,0 +1,55 @@
+package dev.moss.runtime.connection
+
+import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.EnvelopeCodec
+import dev.moss.runtime.contract.RuntimeResponse
+import dev.moss.runtime.policy.Caller
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.serialization.json.JsonObject
+
+/** Delivers messages to one client. Implementations must not block the caller. */
+interface ClientChannel {
+    fun response(message: JsonObject)
+
+    /** Progress may be dropped when the client is slow. */
+    fun progress(message: JsonObject)
+    fun event(message: JsonObject)
+    fun subscriptionClosed(message: JsonObject)
+    fun catalogChanged(revision: String)
+    fun close(reason: String)
+}
+
+/** One caller connection. Calls and subscriptions belong to it and never move to a later one. */
+class ClientConnection(
+    val generation: Long,
+    val caller: Caller,
+    val channel: ClientChannel,
+    instanceId: String,
+    /** Handles requests in the order they arrived, so a cancellation always finds its call. */
+    val lane: Executor,
+) {
+    /** Holder identity for local callers without an Agent session. Not reusable after a reconnect. */
+    val internalSessionId = "${ContractNames.INTERNAL_SESSION_PREFIX}${instanceId.take(8)}:$generation"
+
+    /** Requests waiting on [lane]. */
+    val unread = AtomicInteger()
+
+    /** Control operations in progress, counted apart from calls. */
+    val controlOperations = AtomicInteger()
+
+    /** False until a rescan requested by this connection was published. Requests wait for it. */
+    @Volatile
+    var catalogCurrent = true
+
+    @Volatile
+    var open = true
+        private set
+
+    fun respond(response: RuntimeResponse) {
+        if (open) channel.response(EnvelopeCodec.encodeResponse(response))
+    }
+
+    /** Returns false when it was closed before. */
+    fun markClosed(): Boolean = synchronized(this) { open.also { open = false } }
+}

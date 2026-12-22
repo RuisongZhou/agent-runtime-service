@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Builds, installs and runs the device tests, and writes a report.
+
+Uses `adb` from PATH with the usual ANDROID_SERIAL and ANDROID_ADB_SERVER_PORT variables. The device
+needs no root. All fixture packages and the data of the Runtime on it are removed.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FIXTURES = ["alpha", "alphaNext", "beta", "raw", "duplicate", "broken", "futureSpi", "untrusted", "exposed", "liar"]
+RUNTIME = "dev.moss.runtime"
+RUNNER = "dev.moss.runtime.devicetests.test/androidx.test.runner.AndroidJUnitRunner"
+REMOTE = "/data/local/tmp/ars"
+# Package prefixes the Runtime APK may contain: itself, the contract and general-purpose libraries.
+ALLOWED_CLASSES = ("dev.moss.runtime.", "kotlin.", "kotlinx.serialization.", "org.intellij.lang.annotations.", "org.jetbrains.annotations.")
+
+
+def run(*command, check=True, **options):
+    result = subprocess.run([str(c) for c in command], text=True, capture_output=True, **options)
+    if check and result.returncode != 0:
+        sys.exit(f"{' '.join(map(str, command))} failed:\n{result.stdout[-3000:]}{result.stderr[-3000:]}")
+    return result.stdout
+
+
+def adb(*arguments, check=True):
+    return run("adb", *arguments, check=check)
+
+
+def build_tools():
+    sdk = pathlib.Path(os.environ["ANDROID_HOME"])
+    return max((sdk / "build-tools").iterdir(), key=lambda p: [int(n) for n in re.findall(r"\d+", p.name)])
+
+
+def output(module):
+    root = os.environ.get("ORG_GRADLE_PROJECT_buildRoot")
+    return (pathlib.Path(root) / module if root else ROOT / module / "build") / "outputs/apk"
+
+
+def check_runtime_apk(apk):
+    """Design §20.2, item 1: what the APK really contains and how it looks for Services."""
+    tools = build_tools()
+    with tempfile.TemporaryDirectory() as directory:
+        run("unzip", "-q", apk, "classes*.dex", "-d", directory)
+        dump = "".join(run(tools / "dexdump", dex) for dex in pathlib.Path(directory).glob("*.dex"))
+    classes = {name.replace("/", ".") for name in re.findall(r"Class descriptor\s*: 'L([^;]+);'", dump)}
+    foreign = sorted(c for c in classes if not c.startswith(ALLOWED_CLASSES))
+    sdks = sorted(c for c in classes if c.startswith(("dev.moss.runtime.service.", "dev.moss.runtime.client.")))
+    interfaces = sorted(c for c in classes if re.search(r"\.I[A-Z]\w+$", c) and c.startswith("dev.moss."))
+    manifest = run(tools / "aapt2", "dump", "xmltree", "--file", "AndroidManifest.xml", apk)
+    queries = manifest.split("E: queries", 1)[1].split("E: application", 1)[0]
+    problems = []
+    if foreign or sdks:
+        problems.append(f"unexpected classes: {(foreign + sdks)[:5]}")
+    if "dev.moss.runtime.action.AGENT_SERVICE" not in queries or "E: package" in queries:
+        problems.append("the manifest must query Services by action only")
+    return {
+        "test": "ApkCheck.s20_2_1_theRuntimeApkContainsOnlyTheContract",
+        "status": "failed" if problems else "passed",
+        "detail": "; ".join(problems) or f"{len(classes)} classes, interfaces: {', '.join(i.rsplit('.', 1)[1] for i in interfaces)}",
+    }
+
+
+def sign_with_other_key(apk, directory):
+    """The untrusted fixture gets a key that exists only for this run."""
+    key = directory / "untrusted.jks"
+    keytool = pathlib.Path(os.environ["JAVA_HOME"]) / "bin/keytool" if "JAVA_HOME" in os.environ else "keytool"
+    run(keytool, "-genkeypair", "-keystore", key, "-storepass", "untrusted", "-keypass", "untrusted", "-alias", "untrusted",
+        "-keyalg", "EC", "-validity", "1", "-dname", "CN=Untrusted")
+    signed = directory / "untrusted.apk"
+    run(build_tools() / "apksigner", "sign", "--ks", key, "--ks-pass", "pass:untrusted", "--out", signed, apk)
+    return signed
+
+
+def install():
+    runtime = output("runtime-service") / "debug/runtime-service-debug.apk"
+    # Debug builds also contain stubs of newer platform classes, the release build is what ships.
+    report = [check_runtime_apk(output("runtime-service") / "release/runtime-service-release-unsigned.apk")]
+    # The Runtime defines the permissions, so it goes first.
+    adb("install", "-r", "-d", runtime)
+    adb("install", "-r", "-d", output("testing/device-tests") / "androidTest/debug/device-tests-debug-androidTest.apk")
+    adb("shell", f"rm -rf {REMOTE} && mkdir -p {REMOTE}")
+    with tempfile.TemporaryDirectory() as directory:
+        for name in FIXTURES:
+            apk = output("testing/fixture-service") / name / "debug" / f"fixture-service-{name}-debug.apk"
+            if name == "untrusted":
+                apk = sign_with_other_key(apk, pathlib.Path(directory))
+            adb("push", apk, f"{REMOTE}/{name}.apk")
+    return report
+
+
+def instrument(*arguments):
+    """Runs the instrumentation in raw mode and returns one entry per test."""
+    process = subprocess.Popen(["adb", "shell", "am", "instrument", "-w", "-r", *arguments, RUNNER], text=True, stdout=subprocess.PIPE)
+    results, values, key, started = [], {}, None, time.monotonic()
+    for line in process.stdout:
+        line = line.rstrip("\n")
+        if match := re.match(r"INSTRUMENTATION_STATUS: (\w+)=(.*)", line):
+            key = match[1]
+            values[key] = match[2]
+        elif match := re.match(r"INSTRUMENTATION_STATUS_CODE: (-?\d+)", line):
+            code = int(match[1])
+            if code == 1:
+                started = time.monotonic()
+            else:
+                stack = values.get("stack", "")
+                # Everything before the first frame belongs to the message.
+                message = re.split(r"\n\s+at ", stack)[0]
+                results.append({
+                    "test": f"{values['class'].rsplit('.', 1)[1]}.{values['test']}",
+                    "status": {0: "passed", -3: "skipped", -4: "skipped"}.get(code, "failed"),
+                    "seconds": round(time.monotonic() - started, 1),
+                    **({"detail": message.replace("org.junit.AssumptionViolatedException: ", "")} if message else {}),
+                    **({"stack": stack} if code not in (0, -3, -4) else {}),
+                })
+                print_result(results[-1])
+            values, key = {}, None
+        elif line.startswith("INSTRUMENTATION_"):
+            key = None
+            if "shortMsg" in line or "Process crashed" in line:
+                results.append({"test": "instrumentation", "status": "failed", "detail": line})
+                print_result(results[-1])
+        elif key:
+            values[key] += "\n" + line
+    process.wait()
+    return results
+
+
+def print_result(entry):
+    print(f"{entry['status']:8} {entry['test']}" + (f"\n         {entry['detail']}" if entry.get("detail") else ""), flush=True)
+
+
+def reboot():
+    adb("reboot")
+    time.sleep(5)
+    adb("wait-for-device")
+    for _ in range(120):
+        if adb("shell", "getprop", "sys.boot_completed", check=False).strip() == "1":
+            break
+        time.sleep(2)
+    # The package manager answers before the user is unlocked.
+    time.sleep(10)
+
+
+def device_info():
+    names = ["ro.build.fingerprint", "ro.build.version.sdk", "ro.product.cpu.abi"]
+    info = {name: adb("shell", "getprop", name).strip() for name in names}
+    info["kernel"] = adb("shell", "uname", "-r").strip()
+    info["selinux"] = adb("shell", "getenforce").strip()
+    return info
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--filter", help="class or class#method within the test package, for example HoldsTest")
+    parser.add_argument("--reboot", action="store_true", help="also run the reboot test, which restarts the device")
+    parser.add_argument("--measure", action="store_true", help="run the performance measurements instead of the tests")
+    parser.add_argument("--report", type=pathlib.Path)
+    options = parser.parse_args()
+    options.report = options.report or ROOT / ("out/device-performance.json" if options.measure else "out/device-tests.json")
+
+    if not options.no_build:
+        run(ROOT / "gradlew", "-q", ":runtime-service:assemble", ":testing:fixture-service:assembleDebug",
+            ":testing:device-tests:assembleDebugAndroidTest", cwd=ROOT)
+    report = install()
+    print_result(report[0])
+    package = "dev.moss.runtime.devicetests"
+    measurements = None
+    if options.measure:
+        report += instrument("-e", "class", f"{package}.PerformanceTest")
+        measurements = json.loads(adb("shell", "run-as", f"{package}.test", "cat", "files/performance.json", check=False) or "{}")
+    elif options.filter:
+        report += instrument("-e", "class", f"{package}.{options.filter}")
+    else:
+        report += instrument("-e", "notClass", f"{package}.RebootTest,{package}.PerformanceTest")
+    if options.reboot:
+        report += instrument("-e", "class", f"{package}.RebootTest#phase1_leaveAHoldBehind")
+        reboot()
+        report += instrument("-e", "class", f"{package}.RebootTest#phase2_theRebootClearedIt")
+
+    commit = run("git", "rev-parse", "HEAD", cwd=ROOT).strip()
+    changed = bool(run("git", "status", "--porcelain", "--untracked-files=no", cwd=ROOT).strip())
+    options.report.parent.mkdir(parents=True, exist_ok=True)
+    options.report.write_text(json.dumps({"device": device_info(), "commit": commit, "uncommittedChanges": changed, "results": report,
+                                          **({"measurements": measurements} if measurements is not None else {})}, indent=2, ensure_ascii=False))
+    counts = {status: sum(r["status"] == status for r in report) for status in ("passed", "failed", "skipped")}
+    print(f"{counts}, report: {options.report}")
+    sys.exit(1 if counts["failed"] else 0)
+
+
+if __name__ == "__main__":
+    main()

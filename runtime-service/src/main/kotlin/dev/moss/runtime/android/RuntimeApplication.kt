@@ -1,0 +1,56 @@
+package dev.moss.runtime.android
+
+import android.app.Application
+import android.os.Binder
+import android.provider.Settings
+import android.util.Log
+import dev.moss.runtime.BuildConfig
+import dev.moss.runtime.R
+import dev.moss.runtime.RuntimeConfig
+import dev.moss.runtime.RuntimeCore
+import dev.moss.runtime.RuntimePlatform
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.resource.FileHoldStore
+import java.io.File
+import java.util.concurrent.Executors
+
+/** Owns the only RuntimeCore of the device. The process hosts nothing else. */
+open class RuntimeApplication : Application() {
+    lateinit var core: RuntimeCore
+        private set
+    lateinit var guests: GuestEndpoint
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        val telemetry = Telemetry { line, error -> if (error == null) Log.i(TAG, line) else Log.e(TAG, line, error) }
+        val config = RuntimeConfig()
+        val trust = SignerTrust(this, resources.getStringArray(R.array.trusted_service_signers).asList())
+        val bindCallbacks = Executors.newSingleThreadExecutor { Thread(it, "runtime-bind").apply { isDaemon = true } }
+        core = RuntimeCore(
+            RuntimePlatform(
+                scanner = InstalledPackageScanner(this, trust),
+                binder = AndroidServiceBinder(this, bindCallbacks),
+                holdStore = FileHoldStore(File(filesDir, "holds.json"), bootMarker()),
+                buildId = BuildConfig.BUILD_ID,
+                callingUid = Binder::getCallingUid,
+            ),
+            telemetry,
+            config,
+        )
+        PackageMonitor(::onPackageChanged).register(this)
+        core.start()
+        guests = GuestEndpoint(core, config, telemetry)
+        if (resources.getBoolean(R.bool.guest_gateway_socket)) guests.listen(GUEST_SOCKET)
+    }
+
+    protected open fun onPackageChanged(packageName: String) = core.catalog.refreshPackage(packageName)
+
+    /** Changes with every boot, which is what invalidates holds of the previous one. */
+    private fun bootMarker(): String = "boot-${Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, 0)}"
+
+    private companion object {
+        const val TAG = "AgentRuntime"
+        const val GUEST_SOCKET = "dev.moss.runtime.guest"
+    }
+}

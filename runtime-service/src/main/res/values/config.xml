@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Agent Runtime</string>
+
+    <!-- SHA-256 of additional certificates whose Services are trusted. Services signed like the
+         Runtime are always trusted. A deployment overlays this list. -->
+    <string-array name="trusted_service_signers" />
+
+    <!-- Abstract local socket for root or system gateways that relay guest streams. Deployments that
+         hand over streams through GuestChannelService leave it off. -->
+    <bool name="guest_gateway_socket">false</bool>
+</resources>

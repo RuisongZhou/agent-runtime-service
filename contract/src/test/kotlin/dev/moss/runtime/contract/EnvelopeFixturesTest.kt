@@ -1,0 +1,45 @@
+package dev.moss.runtime.contract
+
+import java.io.File
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+/** The guest client reads the same files, which keeps both implementations of the envelope aligned. */
+class EnvelopeFixturesTest {
+    private fun fixtures(name: String): List<JsonObject> =
+        (Json.parseToJsonElement(File("wire/fixtures/$name").readText()) as JsonArray).map { it.jsonObject }
+
+    @Test
+    fun requestsAreReadAndWrittenUnchangedOrRefusedWithAStableCode() {
+        for (fixture in fixtures("requests.json")) {
+            val name = fixture.string("name")
+            val operation = wireValueOrNull<Operation>(fixture.string("operation"))!!
+            val message = fixture.getValue("message").jsonObject
+            val error = fixture.string("error")
+            if (error == null) {
+                assertEquals(name, message, EnvelopeCodec.encodeRequest(EnvelopeCodec.decodeRequest(operation, message.toUtf8())))
+            } else {
+                val failure = assertThrows(name, InvalidEnvelopeException::class.java) { EnvelopeCodec.decodeRequest(operation, message.toUtf8()) }
+                assertEquals(name, error, failure.code)
+            }
+        }
+    }
+
+    @Test
+    fun responsesAreReadAndWrittenUnchangedOrRefused() {
+        for (fixture in fixtures("responses.json")) {
+            val name = fixture.string("name")
+            val message = fixture.getValue("message").jsonObject
+            if ("invalid" in fixture) {
+                assertThrows(name, MalformedJsonException::class.java) { EnvelopeCodec.decodeResponse(message.toUtf8()) }
+            } else {
+                assertEquals(name, message, EnvelopeCodec.encodeResponse(EnvelopeCodec.decodeResponse(message.toUtf8())))
+            }
+        }
+    }
+}

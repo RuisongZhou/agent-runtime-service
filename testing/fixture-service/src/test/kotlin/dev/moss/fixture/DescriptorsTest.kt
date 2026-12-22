@@ -1,0 +1,88 @@
+package dev.moss.fixture
+
+import dev.moss.runtime.contract.DescriptorException
+import dev.moss.runtime.contract.InteractionMode.BATCH
+import dev.moss.runtime.contract.InteractionMode.JOB
+import dev.moss.runtime.contract.InteractionMode.SESSION
+import dev.moss.runtime.contract.InteractionMode.SUBSCRIPTION
+import dev.moss.runtime.contract.InteractionMode.UNARY
+import dev.moss.runtime.contract.RetryPolicy.READ_ONLY
+import dev.moss.runtime.contract.RetryPolicy.SAFE
+import dev.moss.runtime.contract.RetryPolicy.UNSAFE
+import dev.moss.runtime.contract.SessionRequirement
+import dev.moss.runtime.contract.UserInteraction
+import dev.moss.runtime.service.DescriptorBuilder
+import java.io.File
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+/**
+ * Generates the packaged descriptors with the SDK and checks them as the Runtime will. Run with
+ * UPDATE_DESCRIPTORS=1 to write the files after a change.
+ */
+class DescriptorsTest {
+    private val ui = "system.ui"
+
+    private fun fixture(id: String, version: String) = DescriptorBuilder(id, version, "Fixture $id", "Test Service without business meaning")
+        .capability("echo", "1.0", "Echo", UNARY, "schemas/any.json", retryPolicy = READ_ONLY, description = "Returns its input and the confirmed caller")
+        .capability("work", "1.0", "Work", UNARY, "schemas/any.json", retryPolicy = READ_ONLY, cancellable = true, details = buildJsonObject { put("progress", true) })
+        .capability("size", "1.0", "Size", UNARY, "schemas/size.json", retryPolicy = READ_ONLY)
+        .capability("fail", "1.0", "Fail", UNARY, "schemas/any.json")
+        .capability("record.put", "1.0", "Put record", UNARY, "schemas/text.json", retryPolicy = SAFE)
+        .capability("record.count", "1.0", "Count records", UNARY, "schemas/any.json", retryPolicy = READ_ONLY)
+        .capability("batch", "1.0", "Batch", BATCH, "schemas/batch.json", "schemas/batch-result.json")
+        .capability("session.open", "1.0", "Open session", SESSION, "schemas/any.json", exclusiveResource = ui)
+        .capability("session.act", "1.0", "Act", UNARY, "schemas/act.json", session = SessionRequirement.OPTIONAL, exclusiveResource = ui)
+        .capability("session.close", "1.0", "Close session", UNARY, "schemas/any.json", session = SessionRequirement.REQUIRED)
+        .capability("job.start", "1.0", "Start job", JOB, "schemas/any.json", retryPolicy = SAFE, cancellable = true)
+        .capability("job.get", "1.0", "Get job", UNARY, "schemas/job.json", retryPolicy = READ_ONLY)
+        .capability("job.ui", "1.0", "Exclusive job", JOB, "schemas/any.json", cancellable = true, exclusiveResource = ui)
+        .capability("screen.show", "1.0", "Show screen", JOB, "schemas/any.json", interaction = UserInteraction.USER, exclusiveResource = ui)
+        .capability("watch", "1.0", "Watch", SUBSCRIPTION, "schemas/any.json", retryPolicy = READ_ONLY)
+        .capability("unwatch", "1.0", "Unwatch", UNARY, "schemas/any.json", retryPolicy = READ_ONLY)
+
+    private val descriptors = mapOf(
+        "alpha" to fixture("fixture.alpha", "1.0.0"),
+        "alphaNext" to fixture("fixture.alpha", "2.0.0").capability("reverse", "1.0", "Reverse", UNARY, "schemas/text.json", retryPolicy = READ_ONLY),
+        // One capability needs a resource this platform version does not know.
+        "beta" to fixture("fixture.beta", "1.0.0").capability("audio.play", "1.0", "Play", UNARY, "schemas/any.json", exclusiveResource = "system.audio"),
+        "raw" to DescriptorBuilder("fixture.raw", "1.0.0", "Raw fixture")
+            .capability("act", "1.0", "Act", UNARY, "schemas/any.json", retryPolicy = UNSAFE, cancellable = true, exclusiveResource = ui)
+            .capability("read", "1.0", "Read", UNARY, "schemas/any.json", retryPolicy = READ_ONLY),
+        "duplicate" to fixture("fixture.alpha", "9.0.0"),
+        "untrusted" to fixture("fixture.untrusted", "1.0.0"),
+        "exposed" to fixture("fixture.exposed", "1.0.0"),
+        "liar" to fixture("fixture.liar", "1.0.0"),
+        "futureSpi" to fixture("fixture.future", "1.0.0"),
+    )
+
+    @Test
+    fun packagedDescriptorsMatchTheirDefinitionAndPassValidation() {
+        for ((flavor, builder) in descriptors) {
+            val assets = File("src/$flavor/assets")
+            val generated = File.createTempFile("descriptor", ".json").also(builder::writeTo)
+            // The builder always writes the current SPI, so an incompatible one is patched in.
+            if (flavor == "futureSpi") generated.writeText(generated.readText().replace("\"spiVersion\": \"1.0\"", "\"spiVersion\": \"2.0\""))
+            val packaged = File(assets, "agent/service.json")
+            if (System.getenv("UPDATE_DESCRIPTORS") != null) {
+                packaged.parentFile!!.mkdirs()
+                generated.copyTo(packaged, overwrite = true)
+            }
+            assertEquals(flavor, generated.readText(), packaged.readText())
+            // Schemas are shared by all flavors.
+            val merged = File.createTempFile("assets", "").also { it.delete(); it.mkdirs() }
+            File("src/main/assets").copyRecursively(merged, overwrite = true)
+            assets.copyRecursively(merged, overwrite = true)
+            val declaration = DescriptorBuilder.validate(merged, "agent/service.json")
+            assertEquals(flavor, if (flavor == "beta") listOf("audio.play") else emptyList<String>(), declaration.isolated.map { it.id })
+        }
+    }
+
+    @Test
+    fun theBrokenDescriptorIsBroken() {
+        assertThrows(DescriptorException::class.java) { DescriptorBuilder.validate(File("src/broken/assets"), "agent/service.json") }
+    }
+}

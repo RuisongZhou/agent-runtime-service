@@ -1,0 +1,166 @@
+//! Length-prefixed JSON frames.
+
+use std::io::{self, Read, Write};
+
+use serde_json::{Map, Value, json};
+
+/// Largest JSON body of a frame, matching the Runtime.
+pub const MAX_FRAME_BYTES: usize = 260 * 1024;
+
+pub const HELLO: &str = "hello";
+pub const WELCOME: &str = "welcome";
+pub const DISCOVER: &str = "discover";
+pub const CALL: &str = "call";
+pub const GET_HEALTH: &str = "getHealth";
+pub const CANCEL: &str = "cancel";
+pub const RESPONSE: &str = "response";
+pub const PROGRESS: &str = "progress";
+pub const EVENT: &str = "event";
+pub const ACK_EVENTS: &str = "ackEvents";
+pub const DROP_SUBSCRIPTION: &str = "dropSubscription";
+pub const SUBSCRIPTION_CLOSED: &str = "subscriptionClosed";
+pub const CATALOG_CHANGED: &str = "catalogChanged";
+pub const GOODBYE: &str = "goodbye";
+pub const PING: &str = "ping";
+pub const PONG: &str = "pong";
+pub const GUEST: &str = "guest";
+
+/// Kind of a frame whose content is not a valid message. Its length was fine, so the stream goes on.
+pub const MALFORMED: &str = "malformed";
+
+/// Deepest nesting the Runtime accepts in a request envelope.
+pub const MAX_ENVELOPE_DEPTH: usize = 40;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub kind: String,
+    pub body: Map<String, Value>,
+}
+
+impl Frame {
+    /// `body` must be a JSON object.
+    pub fn new(kind: &str, body: Value) -> Self {
+        let Value::Object(body) = body else {
+            panic!("a frame body is an object")
+        };
+        Self {
+            kind: kind.to_owned(),
+            body,
+        }
+    }
+
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.body.get(key)?.as_str()
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let json = json!({"type": self.kind, "body": self.body}).to_string();
+        let mut bytes = Vec::with_capacity(4 + json.len());
+        bytes.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(json.as_bytes());
+        bytes
+    }
+
+    pub fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.encode())?;
+        output.flush()
+    }
+
+    /// Returns `None` when the stream ends between two frames. After an error the stream cannot be
+    /// resynchronised and has to be closed. Other callers may share the stream, so bad content in a
+    /// complete frame is not an error but a frame of kind [`MALFORMED`].
+    pub fn read(input: &mut impl Read) -> io::Result<Option<Self>> {
+        let mut length = [0u8; 4];
+        let first = loop {
+            match input.read(&mut length[..1]) {
+                Ok(count) => break count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        };
+        if first == 0 {
+            return Ok(None);
+        }
+        input.read_exact(&mut length[1..])?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length == 0 || length > MAX_FRAME_BYTES {
+            return Err(invalid("invalid frame length"));
+        }
+        let mut bytes = vec![0u8; length];
+        input.read_exact(&mut bytes)?;
+        let content = match serde_json::from_slice(&bytes) {
+            Ok(Value::Object(mut frame)) => match (frame.remove("type"), frame.remove("body")) {
+                (Some(Value::String(kind)), Some(Value::Object(body))) => Some(Self { kind, body }),
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(Some(content.unwrap_or_else(|| Self {
+            kind: MALFORMED.to_owned(),
+            body: Map::new(),
+        })))
+    }
+
+    /// Whether the Runtime would accept the nesting of this message.
+    pub fn is_shallow(&self) -> bool {
+        self.body.values().all(|value| fits(value, MAX_ENVELOPE_DEPTH - 1))
+    }
+}
+
+fn fits(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::Object(map) => levels > 0 && map.values().all(|item| fits(item, levels - 1)),
+        Value::Array(items) => levels > 0 && items.iter().all(|item| fits(item, levels - 1)),
+        _ => true,
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_survive_a_round_trip_and_end_cleanly() {
+        let frame = Frame::new(EVENT, json!({"n": 1, "text": "示例"}));
+        let mut bytes = frame.encode();
+        bytes.extend(Frame::new(PING, json!({})).encode());
+        let mut input = bytes.as_slice();
+        assert_eq!(Frame::read(&mut input).unwrap(), Some(frame));
+        assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, PING);
+        assert_eq!(Frame::read(&mut input).unwrap(), None);
+    }
+
+    #[test]
+    fn broken_framing_is_an_error_but_bad_content_is_not() {
+        for bytes in [&[0u8, 0, 0, 0][..], &[0x7f, 0, 0, 0], &[0, 0, 0, 9, b'{']] {
+            assert!(Frame::read(&mut &bytes[..]).is_err(), "{bytes:?}");
+        }
+        for content in ["[]", "{}", "{\"type\":\"event\",\"body\":NaN}"] {
+            let mut bytes = (content.len() as u32).to_be_bytes().to_vec();
+            bytes.extend(content.as_bytes());
+            bytes.extend(Frame::new(PING, json!({})).encode());
+            let mut input = bytes.as_slice();
+            assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, MALFORMED, "{content}");
+            assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, PING, "the stream goes on");
+        }
+    }
+
+    #[test]
+    fn numbers_and_nesting_are_preserved() {
+        let text = r#"{"type":"event","body":{"big":12345678901234567890123,"exact":0.10,"huge":1e999}}"#;
+        let mut bytes = (text.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(text.as_bytes());
+        let frame = Frame::read(&mut bytes.as_slice()).unwrap().unwrap();
+        let written = String::from_utf8(frame.encode()[4..].to_vec()).unwrap();
+        for number in ["12345678901234567890123", "0.10", "1e+999"] {
+            assert!(written.contains(number), "{written}");
+        }
+        let nested = |levels: usize| (0..levels).fold(json!(1), |inner, _| json!([inner]));
+        assert!(Frame::new(CALL, json!({"payload": nested(39)})).is_shallow());
+        assert!(!Frame::new(CALL, json!({"payload": nested(40)})).is_shallow());
+    }
+}

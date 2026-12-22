@@ -22,7 +22,11 @@ jobs:
           distribution: corretto
           java-version: '17'
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-      - run: ./gradlew assembleDebug testDebugUnitTest
+      - run: >-
+          ./gradlew assembleDebug testDebugUnitTest
+          :testing:fixture-service:testAlphaDebugUnitTest
+          :testing:device-tests:assembleDebugAndroidTest
+          :runtime-service:checkRuntimeDependencies
   guest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -41,4 +45,6 @@ jobs:
         with:
           workspaces: guest
       - run: cargo fmt --all --check
-      - run: cargo test --locked
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release --target aarch64-unknown-linux-musl

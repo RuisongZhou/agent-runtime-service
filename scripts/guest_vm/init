@@ -1,0 +1,15 @@
+#!/bin/sh
+# Init of the test guest: a Linux kernel, busybox, the Guest Bridge and the test command server.
+/bin/busybox mkdir -p /proc /sys /dev /run /tmp
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+/bin/busybox --install -s /bin
+modprobe virtio_pci
+modprobe vmw_vsock_virtio_transport || echo "GUEST: no vsock transport"
+echo "GUEST: kernel $(uname -r), booted after $(cut -d' ' -f1 /proc/uptime) s"
+# Started by init and restarted when it ends, as a guest image would do.
+while true; do /bin/guest-bridge --connect vsock:2:7100; sleep 1; done &
+/bin/guest-testkit serve vsock:any:7200 &
+echo "GUEST: ready"
+while true; do sleep 3600; done

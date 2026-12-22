@@ -1,0 +1,337 @@
+package dev.moss.runtime
+
+import android.os.DeadObjectException
+import dev.moss.runtime.binding.ServiceBinder
+import dev.moss.runtime.catalog.Candidate
+import dev.moss.runtime.catalog.CatalogEntry
+import dev.moss.runtime.catalog.CatalogIssue
+import dev.moss.runtime.catalog.ComponentIdentity
+import dev.moss.runtime.catalog.PackageScanner
+import dev.moss.runtime.connection.ClientChannel
+import dev.moss.runtime.connection.ClientConnection
+import dev.moss.runtime.contract.CapabilityDeclaration
+import dev.moss.runtime.contract.ContractVersion
+import dev.moss.runtime.contract.Hello
+import dev.moss.runtime.contract.InteractionMode
+import dev.moss.runtime.contract.Operation
+import dev.moss.runtime.contract.RetryPolicy
+import dev.moss.runtime.contract.ServiceDeclaration
+import dev.moss.runtime.contract.SessionRequirement
+import dev.moss.runtime.contract.UserInteraction
+import dev.moss.runtime.contract.string
+import dev.moss.runtime.contract.toSpi
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Caller
+import dev.moss.runtime.resource.Hold
+import dev.moss.runtime.resource.HoldReconciler
+import dev.moss.runtime.resource.HoldStore
+import dev.moss.runtime.resource.HostHoldVerifier
+import dev.moss.runtime.spi.CancelRequest
+import dev.moss.runtime.spi.CancelResult
+import dev.moss.runtime.spi.IAgentCallback
+import dev.moss.runtime.spi.IAgentService
+import dev.moss.runtime.spi.ICancelCallback
+import dev.moss.runtime.spi.IRuntimeControlCallback
+import dev.moss.runtime.spi.IRuntimeEventCallback
+import dev.moss.runtime.spi.InvokeError
+import dev.moss.runtime.spi.InvokeRequest
+import dev.moss.runtime.spi.InvokeResult
+import dev.moss.runtime.spi.ResourceHold
+import dev.moss.runtime.spi.ResourceSnapshot
+import dev.moss.runtime.spi.ServiceDescriptor
+import dev.moss.runtime.spi.ServiceEvent
+import dev.moss.runtime.spi.ServiceHealth
+import dev.moss.runtime.spi.SubscriptionRef
+import java.time.Instant
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+
+const val SERVICE_UID = 10_100
+const val UI = "system.ui"
+
+fun capability(
+    id: String,
+    version: String = "1.0",
+    retry: RetryPolicy = RetryPolicy.READ_ONLY,
+    cancellable: Boolean = true,
+    exclusive: Boolean = false,
+    digest: String = "digest-$id-$version",
+) = CapabilityDeclaration(
+    id, ContractVersion.parse(version)!!, id, null, "application/json", JsonObject(emptyMap()), null,
+    InteractionMode.UNARY, emptyList(), SessionRequirement.NONE, retry, cancellable, UserInteraction.NONE,
+    if (exclusive) UI else null, null, digest,
+)
+
+/** A Service under test control. Answers nothing by itself. */
+class FakeService(val serviceId: String, vararg val capabilities: CapabilityDeclaration, val packageName: String = "pkg.$serviceId") {
+    class Received(val request: InvokeRequest, val callback: IAgentCallback)
+
+    var versionCode = 1L
+    val binds = AtomicInteger()
+    val invocations: BlockingQueue<Received> = LinkedBlockingQueue()
+    val invokeCount = AtomicInteger()
+
+    /** Everything that has arrived, unlike [invocations] never taken away. */
+    val received = CopyOnWriteArrayList<Received>()
+    val cancels: BlockingQueue<CancelRequest> = LinkedBlockingQueue()
+
+    @Volatile var cancelAnswer: Boolean? = true
+    @Volatile var health = "ready"
+    @Volatile var describe: () -> ServiceDescriptor = { entry().declaration.toSpi() }
+    @Volatile var snapshot: () -> ResourceSnapshot = { ResourceSnapshot().also { it.ready = true; it.holds = emptyArray() } }
+    @Volatile var dead = false
+
+    /** While set, oneway calls wait in order, like in the Binder queue of a busy process. Synchronous calls overtake them. */
+    @Volatile var queueing = false
+    private val queued = ArrayDeque<() -> Unit>()
+
+    private fun oneway(call: () -> Unit) {
+        val later = synchronized(queued) { queueing.also { if (it) queued.addLast(call) } }
+        if (!later) call()
+    }
+
+    fun deliverQueued() {
+        val calls = synchronized(queued) { queueing = false; queued.toList().also { queued.clear() } }
+        calls.forEach { it() }
+    }
+    @Volatile var control: IRuntimeControlCallback? = null
+    @Volatile var events: IRuntimeEventCallback? = null
+    @Volatile var listener: ServiceBinder.Listener? = null
+
+    fun entry() = CatalogEntry(
+        ComponentIdentity(packageName, "Service", SERVICE_UID, versionCode, versionCode, "signer"),
+        ServiceDeclaration(serviceId, "$versionCode.0.0", ContractVersion(1, 0), serviceId, null, capabilities.asList(), emptyList()),
+    )
+
+    /** What a real process does: a new Binder object for every bind. */
+    fun connect(): IAgentService = object : IAgentService {
+        override fun asBinder() = null
+        override fun describe(): ServiceDescriptor = this@FakeService.describe.invoke()
+        override fun getHealth(): ServiceHealth = ServiceHealth().also { it.status = this@FakeService.health }
+        override fun getResourceHolds(): ResourceSnapshot = snapshot.invoke()
+        override fun setRuntimeCallbacks(control: IRuntimeControlCallback, events: IRuntimeEventCallback) {
+            this@FakeService.control = control
+            this@FakeService.events = events
+        }
+
+        override fun invoke(request: InvokeRequest, callback: IAgentCallback) {
+            if (dead) throw DeadObjectException()
+            oneway {
+                invokeCount.incrementAndGet()
+                val item = Received(request, callback)
+                received += item
+                invocations += item
+            }
+        }
+
+        override fun cancel(request: CancelRequest, callback: ICancelCallback) {
+            if (dead) throw DeadObjectException()
+            oneway {
+                val marker = request.requestId.startsWith(HoldReconciler.MARKER_PREFIX)
+                if (!marker) cancels += request
+                (if (marker) false else cancelAnswer)?.let { answer ->
+                    callback.onCancelResult(CancelResult().also { it.requestId = request.requestId; it.accepted = answer })
+                }
+            }
+        }
+    }
+
+    fun next(): Received = assertPresent(invocations.poll(3, TimeUnit.SECONDS), "invocation of $serviceId")
+
+    /** The process ends: the binding is lost and nothing more is delivered. */
+    fun die() = listener!!.onLost("the Service process ended")
+
+    fun event(subscriptionId: String, sequence: Long, endReason: String? = null) = events!!.onEvent(ServiceEvent().also {
+        it.subscriptionId = subscriptionId
+        it.sequence = sequence
+        it.endReason = endReason
+        it.encoding = "application/json"
+        it.data = if (endReason == null) """{"n":$sequence}""".toByteArray() else ByteArray(0)
+    })
+}
+
+fun FakeService.Received.complete(hold: String? = null, status: String = "ok", fill: (InvokeResult) -> Unit = {}) =
+    callback.onComplete(InvokeResult().also {
+        it.invocationId = request.invocationId
+        it.status = status
+        it.encoding = "application/json"
+        it.result = """{"done":true}""".toByteArray()
+        it.holdState = hold
+        fill(it)
+    })
+
+fun FakeService.Received.subscribe(id: String) = complete { it.subscriptionRef = SubscriptionRef().also { ref -> ref.subscriptionId = id } }
+
+fun FakeService.Received.fail(code: String, execution: String? = null, hold: String? = null) =
+    callback.onError(InvokeError().also {
+        it.invocationId = request.invocationId
+        it.code = code
+        it.execution = execution
+        it.holdState = hold
+    })
+
+fun holdOf(request: InvokeRequest, state: String) = ResourceHold().also {
+    it.resourceId = UI
+    it.holdId = request.holdId
+    it.callerId = request.callerId
+    it.sessionId = request.sessionId
+    it.holdState = state
+}
+
+fun readySnapshot(vararg holds: ResourceHold) = ResourceSnapshot().also {
+    it.ready = true
+    it.holds = arrayOf(*holds)
+}
+
+class MemoryHoldStore(holds: List<Hold> = emptyList(), lost: Boolean = false) : HoldStore {
+    override val initial = HoldStore.Initial(holds, lost)
+
+    @Volatile var saved = holds
+    @Volatile var complete = !lost
+    override fun save(holds: List<Hold>, complete: Boolean) {
+        saved = holds
+        this.complete = complete
+    }
+}
+
+class RecordingChannel : ClientChannel {
+    val responses = ConcurrentHashMap<String, BlockingQueue<JsonObject>>()
+    val events: BlockingQueue<JsonObject> = LinkedBlockingQueue()
+    val closedSubscriptions: BlockingQueue<JsonObject> = LinkedBlockingQueue()
+    val revisions: BlockingQueue<String> = LinkedBlockingQueue()
+    val progress: BlockingQueue<JsonObject> = LinkedBlockingQueue()
+
+    private fun queue(requestId: String) = responses.computeIfAbsent(requestId) { LinkedBlockingQueue() }
+
+    /** Kinds of messages in the order they were sent. */
+    val order = CopyOnWriteArrayList<String>()
+
+    override fun response(message: JsonObject) {
+        order += "response"
+        queue(message.string("requestId")!!) += message
+    }
+
+    override fun progress(message: JsonObject) { progress += message }
+    override fun event(message: JsonObject) { events += message }
+    override fun subscriptionClosed(message: JsonObject) { order += "closed"; closedSubscriptions += message }
+    override fun catalogChanged(revision: String) { revisions += revision }
+    override fun close(reason: String) = Unit
+
+    fun answer(requestId: String): JsonObject = assertPresent(queue(requestId).poll(5, TimeUnit.SECONDS), "answer to $requestId")
+    fun noAnswer(requestId: String, millis: Long = 150) = assertNull(queue(requestId).poll(millis, TimeUnit.MILLISECONDS))
+}
+
+/** A client that builds plain envelopes, as any language could. */
+class TestClient(private val harness: Harness, val caller: Caller) {
+    val channel = RecordingChannel()
+    val connection: ClientConnection = (harness.core.connect(Hello(listOf("1"), "test"), caller, channel) as RuntimeCore.ConnectResult.Connected).connection
+
+    fun send(operation: Operation, session: String? = null, timeoutMillis: Long = 5_000, fields: String): String {
+        val requestId = "req-${COUNTER.incrementAndGet()}"
+        val message = buildJsonObject {
+            put("requestId", requestId)
+            put("protocolVersion", "1")
+            put("deadline", Instant.now().plusMillis(timeoutMillis).toString())
+            session?.let { put("sessionId", it) }
+            Json.parseToJsonElement(fields).jsonObject.forEach { (key, value) -> put(key, value) }
+        }
+        harness.core.submit(connection, operation, message)
+        return requestId
+    }
+
+    fun call(service: String, capability: String, session: String? = null, version: String = "1.0", timeoutMillis: Long = 5_000, extra: String = ""): String =
+        send(Operation.CALL, session, timeoutMillis, """{"serviceId":"$service","capabilityId":"$capability","capabilityVersion":"$version","payload":{"encoding":"application/json","data":{}}$extra}""")
+
+    fun cancel(target: String, session: String? = null): String = send(Operation.CANCEL, session, fields = """{"targetRequestId":"$target"}""")
+
+    fun discover(fields: String = "{}"): JsonObject = channel.answer(send(Operation.DISCOVER, fields = fields))
+    fun health(service: String): JsonObject = channel.answer(send(Operation.GET_HEALTH, fields = """{"serviceId":"$service"}"""))
+    fun answer(requestId: String) = channel.answer(requestId)
+    fun close() = harness.core.disconnect(connection, "test")
+
+    private companion object {
+        val COUNTER = AtomicInteger()
+    }
+}
+
+class Harness(
+    vararg services: FakeService,
+    val store: MemoryHoldStore = MemoryHoldStore(),
+    config: RuntimeConfig = RuntimeConfig(
+        bindTimeoutMillis = 400, syncCallTimeoutMillis = 150, bindBackoffMinMillis = 1, bindBackoffMaxMillis = 5,
+        holdCheckAttempts = 2, holdCheckRetryMillis = 20, holdCheckAfterTimeoutMillis = 20,
+    ),
+    verifier: HostHoldVerifier = HostHoldVerifier { false },
+) : AutoCloseable {
+    val installed = ConcurrentHashMap<String, FakeService>().also { map -> services.forEach { map[it.packageName] = it } }
+    val rejected = ConcurrentHashMap<String, CatalogIssue>()
+    val telemetry = Telemetry { _, error -> error?.printStackTrace() }
+
+    private val scanner = object : PackageScanner {
+        override fun scanAll() = (installed.keys + rejected.keys).flatMap(::scanPackage)
+        override fun scanPackage(packageName: String): List<Candidate> =
+            listOfNotNull(installed[packageName]?.let { Candidate.Valid(it.entry()) }, rejected[packageName]?.let { Candidate.Rejected(it) })
+
+        override fun isCurrent(identity: ComponentIdentity) = installed[identity.packageName]?.entry()?.identity == identity
+    }
+
+    private val binder = object : ServiceBinder {
+        override fun bind(entry: CatalogEntry, listener: ServiceBinder.Listener): AutoCloseable? {
+            val service = installed[entry.identity.packageName] ?: return null
+            service.binds.incrementAndGet()
+            if (service.dead) return null
+            service.listener = listener
+            Thread { listener.onConnected(service.connect()) }.start()
+            return AutoCloseable { }
+        }
+    }
+
+    val core = RuntimeCore(
+        RuntimePlatform(scanner, binder, store, "test", callingUid = { SERVICE_UID }, holdVerifier = verifier), telemetry, config,
+    ).also { it.start() }
+
+    fun local(name: String = "app") = TestClient(this, Caller("android:u0:$name", Caller.Kind.LOCAL, diagnostics = true))
+    fun guest(name: String = "vm") = TestClient(this, Caller("guest:$name", Caller.Kind.GUEST, diagnostics = false))
+
+    fun install(service: FakeService) {
+        installed[service.packageName] = service
+        core.catalog.refreshPackage(service.packageName)
+    }
+
+    fun uninstall(service: FakeService) {
+        installed.remove(service.packageName)
+        core.catalog.refreshPackage(service.packageName)
+    }
+
+    override fun close() = core.close()
+}
+
+fun <T : Any> assertPresent(value: T?, what: String): T {
+    assertNotNull("no $what", value)
+    return value!!
+}
+
+fun JsonObject.status() = string("status")
+fun JsonObject.code() = this["error"]?.jsonObject?.string("code")
+fun JsonObject.execution() = this["error"]?.jsonObject?.string("execution")
+fun JsonObject.accepted() = (this["result"]!!.jsonObject["cancelAccepted"] as JsonPrimitive).content.toBoolean()
+
+fun eventually(what: String, millis: Long = 3_000, condition: () -> Boolean) {
+    val end = System.nanoTime() + millis * 1_000_000
+    while (!condition()) {
+        check(System.nanoTime() < end) { "timed out waiting for: $what" }
+        Thread.sleep(5)
+    }
+}

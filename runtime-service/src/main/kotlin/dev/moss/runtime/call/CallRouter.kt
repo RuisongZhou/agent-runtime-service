@@ -1,0 +1,532 @@
+package dev.moss.runtime.call
+
+import android.os.RemoteException
+import dev.moss.runtime.RuntimeConfig
+import dev.moss.runtime.RuntimeThreads
+import dev.moss.runtime.binding.BindOutcome
+import dev.moss.runtime.binding.BoundService
+import dev.moss.runtime.binding.ServiceBinding
+import dev.moss.runtime.catalog.Catalog
+import dev.moss.runtime.catalog.CatalogEntry
+import dev.moss.runtime.connection.ClientConnection
+import dev.moss.runtime.contract.BoundedJson
+import dev.moss.runtime.contract.CallStatus
+import dev.moss.runtime.contract.CapabilityDeclaration
+import dev.moss.runtime.contract.ContractLimits
+import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.EnvelopeCodec
+import dev.moss.runtime.contract.ErrorCodes
+import dev.moss.runtime.contract.Execution
+import dev.moss.runtime.contract.HoldState
+import dev.moss.runtime.contract.MalformedJsonException
+import dev.moss.runtime.contract.Operation
+import dev.moss.runtime.contract.Payload
+import dev.moss.runtime.contract.RequestBody
+import dev.moss.runtime.contract.RetryPolicy
+import dev.moss.runtime.contract.RuntimeError
+import dev.moss.runtime.contract.RuntimeRequest
+import dev.moss.runtime.contract.RuntimeResponse
+import dev.moss.runtime.contract.toUtf8
+import dev.moss.runtime.contract.wireValueOrNull
+import dev.moss.runtime.event.EventHub
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Caller
+import dev.moss.runtime.policy.CallerPolicy
+import dev.moss.runtime.resource.AcquireResult
+import dev.moss.runtime.resource.HoldReconciler
+import dev.moss.runtime.resource.HoldRegistry
+import dev.moss.runtime.resource.Holder
+import dev.moss.runtime.spi.CancelRequest
+import dev.moss.runtime.spi.CancelResult
+import dev.moss.runtime.spi.IAgentCallback
+import dev.moss.runtime.spi.ICancelCallback
+import dev.moss.runtime.spi.InvokeError
+import dev.moss.runtime.spi.InvokeRequest
+import dev.moss.runtime.spi.InvokeResult
+import dev.moss.runtime.spi.ProgressEvent
+import java.io.IOException
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/** Admits, routes and settles calls. Holds no business state and never repeats a call by itself. */
+class CallRouter(
+    private val config: RuntimeConfig,
+    private val threads: RuntimeThreads,
+    private val telemetry: Telemetry,
+    private val catalog: Catalog,
+    private val policy: CallerPolicy,
+    private val holds: HoldRegistry,
+    private val reconciler: HoldReconciler,
+    private val events: EventHub,
+    private val bindingOf: (CatalogEntry) -> ServiceBinding?,
+    private val callingUid: () -> Int,
+) {
+    val table = CallTable(config)
+    private val ids = AtomicLong()
+
+    /** Services keep invocations across a Runtime restart, so the IDs of two processes must differ. */
+    private val idPrefix = "inv-${UUID.randomUUID().toString().take(8)}"
+
+    fun call(connection: ClientConnection, request: RuntimeRequest, body: RequestBody.Call) {
+        val remaining = request.deadline.toEpochMilli() - Instant.now().toEpochMilli()
+        if (remaining <= 0) {
+            connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline has passed"))
+            return
+        }
+        val limit = remaining.coerceAtMost(config.maxCallMillis)
+        val invocation = Invocation("$idPrefix-${ids.incrementAndGet()}", connection, request, body, System.nanoTime() + limit * 1_000_000)
+        val refusal = table.add(invocation)
+        if (refusal != null) {
+            val code = if (refusal == CallTable.Refusal.DUPLICATE) ErrorCodes.INVALID_REQUEST else ErrorCodes.RESOURCE_EXHAUSTED
+            telemetry.event("call_refused", "request" to request.requestId, "service" to body.serviceId, "reason" to refusal.name)
+            connection.respond(RuntimeResponse.notStarted(request.requestId, code, refusal.message))
+            return
+        }
+        invocation.timer = threads.after(limit) { expire(invocation) }
+        route(invocation, rebindsLeft = 1)
+    }
+
+    /** Resolves the target against the current catalog and waits for its binding. */
+    private fun route(invocation: Invocation, rebindsLeft: Int) {
+        val call = invocation.call
+        val entry = catalog.snapshot.entries[call.serviceId]
+        if (entry != null && catalog.isSuspended(entry.identity.packageName)) {
+            catalog.afterRefresh { threads.control.execute { route(invocation, rebindsLeft) } }
+            return
+        }
+        val caller = invocation.connection.caller
+        val versions = entry?.declaration?.capabilities.orEmpty().filter { it.id == call.capabilityId }
+        if (entry == null || versions.isEmpty()) {
+            return refuse(invocation, ErrorCodes.CAPABILITY_UNAVAILABLE, "${call.serviceId}/${call.capabilityId} is not available")
+        }
+        val capability = entry.declaration.find(call.capabilityId, call.capabilityVersion)
+            ?: return refuse(
+                invocation, ErrorCodes.UNSUPPORTED_CAPABILITY_VERSION,
+                "version ${call.capabilityVersion} is not available, offered: ${versions.joinToString { it.version.toString() }}",
+            )
+        if (!policy.allows(caller, Operation.CALL, entry, capability)) {
+            return refuse(invocation, ErrorCodes.PERMISSION_DENIED, "the caller may not use this capability")
+        }
+        if (call.payload.encoding != capability.encoding) {
+            return refuse(invocation, ErrorCodes.INVALID_REQUEST, "the capability expects ${capability.encoding}")
+        }
+        if (capability.retryPolicy == RetryPolicy.SAFE && call.idempotencyKey == null) {
+            return refuse(invocation, ErrorCodes.INVALID_REQUEST, "the capability requires an idempotencyKey")
+        }
+        val resource = capability.exclusiveResource
+        if (resource != null) {
+            val holder = holderOf(invocation)
+                ?: return refuse(invocation, ErrorCodes.INVALID_REQUEST, "an exclusive capability requires a sessionId")
+            holds.wouldRefuse(resource, holder)?.let { return refuseResource(invocation, resource, it) }
+            if (reconciler.suspension(entry.serviceId) != null) {
+                reconciler.checkUncertain(entry.serviceId)
+                return refuse(invocation, ErrorCodes.RESOURCE_UNCONFIRMED, "the holds of the Service are being checked")
+            }
+        }
+        val binding = bindingOf(entry) ?: return refuse(invocation, ErrorCodes.CAPABILITY_UNAVAILABLE, "the Service was removed")
+        synchronized(invocation) {
+            invocation.entry = entry
+            invocation.capability = capability
+        }
+        binding.whenBound { outcome ->
+            when (outcome) {
+                is BindOutcome.Ready -> threads.control.execute { dispatch(invocation, entry, capability, outcome.bound) }
+                is BindOutcome.Failed -> {
+                    // The package may have changed while the call was waiting. Resolve it once more.
+                    val replaced = catalog.isSuspended(entry.identity.packageName) || catalog.snapshot.entries[entry.serviceId] != entry
+                    if (replaced && rebindsLeft > 0) threads.control.execute { route(invocation, rebindsLeft - 1) }
+                    else refuse(invocation, outcome.code, outcome.message)
+                }
+            }
+        }
+    }
+
+    /** Local callers may work without an Agent session, a guest has to name the Agent. */
+    private fun holderOf(invocation: Invocation): Holder? {
+        val caller = invocation.connection.caller
+        val session = invocation.request.sessionId
+            ?: invocation.connection.internalSessionId.takeIf { caller.kind == Caller.Kind.LOCAL }
+            ?: return null
+        return Holder(caller.callerId, session)
+    }
+
+    private fun refuseResource(invocation: Invocation, resource: String, refused: AcquireResult.Refused) {
+        if (refused.unconfirmed) {
+            holds.servicesToCheck().forEach(reconciler::checkUncertain)
+            refuse(invocation, ErrorCodes.RESOURCE_UNCONFIRMED, "$resource is being checked")
+        } else {
+            refuse(invocation, ErrorCodes.RESOURCE_BUSY, "$resource is in use")
+        }
+    }
+
+    private fun dispatch(invocation: Invocation, entry: CatalogEntry, capability: CapabilityDeclaration, bound: BoundService) {
+        bound.missing[capability.id to capability.version]?.let {
+            return refuse(invocation, ErrorCodes.CAPABILITY_UNAVAILABLE, it)
+        }
+        if (catalog.snapshot.entries[entry.serviceId] != entry || catalog.isSuspended(entry.identity.packageName)) {
+            return route(invocation, rebindsLeft = 0)
+        }
+        val resource = capability.exclusiveResource
+        val holder = if (resource != null) holderOf(invocation) else null
+        synchronized(invocation) {
+            if (invocation.phase != Invocation.Phase.PENDING) return
+            if (invocation.isExpired) {
+                return refuse(invocation, ErrorCodes.DEADLINE_EXCEEDED, "the deadline passed before dispatch")
+            }
+            if (resource != null && holder != null) {
+                val acquired = try {
+                    holds.acquire(resource, holder, entry.serviceId, entry.identity.packageName, bound.generation)
+                } catch (e: IOException) {
+                    telemetry.failure("hold_acquire", e)
+                    return refuse(invocation, ErrorCodes.INTERNAL, "the hold could not be recorded")
+                }
+                when (acquired) {
+                    is AcquireResult.Refused -> return refuseResource(invocation, resource, acquired)
+                    is AcquireResult.Granted -> invocation.holdId = acquired.holdId
+                }
+            }
+            invocation.phase = Invocation.Phase.DISPATCHED
+            invocation.bound = bound
+            invocation.dispatchedNanos = System.nanoTime()
+            try {
+                bound.service.invoke(spiRequest(invocation, capability, bound, holder), callbackFor(invocation, bound))
+            } catch (e: RemoteException) {
+                // A oneway transaction that throws was never delivered.
+                invocation.phase = Invocation.Phase.PENDING
+                invocation.holdId?.let(holds::withdraw)
+                invocation.holdId = null
+                // Small transactions report a full buffer like an ended process.
+                val alive = bound.service.asBinder()?.isBinderAlive == true
+                val code = if (alive) ErrorCodes.RESOURCE_EXHAUSTED else ErrorCodes.SERVICE_UNAVAILABLE
+                return refuse(invocation, code, if (alive) "the Service does not take more requests" else "the Service process ended")
+            }
+            invocation.holdId?.let(holds::onDispatched)
+        }
+        telemetry.time("dispatch_wait", invocation.dispatchedNanos - invocation.startedNanos)
+        telemetry.event(
+            "call_dispatched", "request" to invocation.request.requestId, "invocation" to invocation.id,
+            "service" to entry.serviceId, "capability" to capability.id, "generation" to bound.generation,
+        )
+    }
+
+    private fun spiRequest(invocation: Invocation, capability: CapabilityDeclaration, bound: BoundService, holder: Holder?) =
+        InvokeRequest().apply {
+            invocationId = invocation.id
+            requestId = invocation.request.requestId
+            spiVersion = bound.spi.toString()
+            callerId = invocation.connection.caller.callerId
+            sessionId = holder?.sessionId ?: invocation.request.sessionId
+            projectId = invocation.request.projectId
+            capabilityId = capability.id
+            capabilityVersion = capability.version.toString()
+            idempotencyKey = invocation.call.idempotencyKey
+            deadlineEpochMillis = invocation.request.deadline.toEpochMilli()
+            holdId = invocation.holdId
+            encoding = invocation.call.payload.encoding
+            payload = invocation.call.payload.data.toUtf8()
+        }
+
+    private fun callbackFor(invocation: Invocation, bound: BoundService) = object : IAgentCallback.Stub() {
+        private fun accepts(invocationId: String?) = callingUid() == bound.entry.identity.uid && invocationId == invocation.id
+
+        override fun onProgress(event: ProgressEvent) {
+            if (accepts(event.invocationId)) progress(invocation, bound, event)
+        }
+
+        override fun onComplete(result: InvokeResult) {
+            if (accepts(result.invocationId) && claimTerminal(invocation)) threads.control.execute { complete(invocation, bound, result) }
+        }
+
+        override fun onError(error: InvokeError) {
+            if (accepts(error.invocationId) && claimTerminal(invocation)) threads.control.execute { fail(invocation, bound, error) }
+        }
+    }
+
+    private fun progress(invocation: Invocation, bound: BoundService, event: ProgressEvent) {
+        val data = event.data ?: return
+        synchronized(invocation) {
+            if (invocation.phase != Invocation.Phase.DISPATCHED) return
+            val now = System.nanoTime()
+            if (now - invocation.progressWindowNanos > 1_000_000_000) {
+                invocation.progressWindowNanos = now
+                invocation.progressInWindow = 0
+            }
+            if (data.size > ContractLimits.MAX_PROGRESS_BYTES || ++invocation.progressInWindow > config.progressPerSecond) {
+                telemetry.count("progress_dropped")
+                return
+            }
+        }
+        bound.eventLane.execute {
+            val content = try {
+                BoundedJson.parse(data, ContractLimits.MAX_PROGRESS_BYTES)
+            } catch (e: MalformedJsonException) {
+                telemetry.count("progress_dropped")
+                return@execute
+            }
+            if (invocation.connection.open) {
+                invocation.connection.channel.progress(buildJsonObject {
+                    put("requestId", invocation.request.requestId)
+                    put("sequence", event.sequence)
+                    put("payload", Payload(ContractNames.ENCODING_JSON, content).toJson())
+                })
+            }
+        }
+    }
+
+    /** Decided on the Binder thread, where callbacks still arrive in the order they were sent. */
+    private fun claimTerminal(invocation: Invocation): Boolean = synchronized(invocation) {
+        if (invocation.terminalSeen) telemetry.count("terminal_repeated")
+        !invocation.terminalSeen.also { invocation.terminalSeen = true }
+    }
+
+    /** Runs before the result is forwarded, so the caller never sees an answer with an outdated hold. */
+    private fun updateHold(invocation: Invocation, bound: BoundService, holdState: String?) {
+        val holdId = invocation.holdId ?: return
+        val current = bindingOf(bound.entry)?.isCurrent(bound.generation) == true
+        if (current && !holds.onTerminal(holdId, bound.generation, wireValueOrNull<HoldState>(holdState))) {
+            telemetry.event("hold_state_missing", "invocation" to invocation.id, "hold" to holdId)
+            reconciler.checkRoutine(bound.entry.serviceId)
+        }
+        if (current && reconciler.suspension(bound.entry.serviceId) != null) reconciler.onUpdate(bound.entry.serviceId)
+    }
+
+    private fun complete(invocation: Invocation, bound: BoundService, result: InvokeResult) {
+        updateHold(invocation, bound, result.holdState)
+        val requestId = invocation.request.requestId
+        val subscription = result.subscriptionRef
+        val owner = subscription?.subscriptionId?.let { id ->
+            EventHub.Owner(
+                EventHub.Key(bound.entry.serviceId, id), bound.generation, invocation.connection.caller.callerId,
+                invocation.request.sessionId, invocation.request.projectId, requestId,
+            )
+        }
+        val answered = synchronized(invocation) { invocation.phase == Invocation.Phase.SETTLED }
+        if (answered) {
+            // The caller was already told "unknown" and will never learn about this subscription.
+            owner?.let(::cancelSubscription)
+            return
+        }
+        val response = try {
+            val status = wireValueOrNull<CallStatus>(result.status)
+            if (status != CallStatus.OK && status != CallStatus.ACCEPTED) throw MalformedJsonException("status is invalid")
+            RuntimeResponse(
+                requestId = requestId,
+                status = status,
+                result = payload(result.encoding, result.result),
+                jobRef = result.jobRef?.let { ref ->
+                    buildJsonObject {
+                        put("serviceId", bound.entry.serviceId)
+                        put("jobId", identifier("jobId", ref.jobId))
+                        put("queryCapability", identifier("queryCapability", ref.queryCapability))
+                    }
+                },
+                sessionRef = result.sessionRef?.let { reference(bound, "id", it.id, it.closeCapability, it.expiresAtEpochMillis) },
+                subscriptionRef = subscription?.let { reference(bound, "subscriptionId", it.subscriptionId, it.closeCapability, it.expiresAtEpochMillis) },
+            )
+        } catch (e: MalformedJsonException) {
+            invalidResponse(requestId, e.message)
+        } catch (e: IllegalArgumentException) {
+            invalidResponse(requestId, e.message)
+        }
+        if (owner != null && response.status != CallStatus.UNKNOWN) {
+            val refused = events.register(owner, invocation.connection)
+            if (refused != null) {
+                cancelSubscription(owner)
+                settle(invocation, RuntimeResponse(requestId, CallStatus.ERROR, error = RuntimeError(ErrorCodes.RESOURCE_EXHAUSTED, refused, Execution.EXECUTED)))
+                return
+            }
+        }
+        val told = settle(invocation, response)
+        if (owner == null || response.status == CallStatus.UNKNOWN) return
+        // The deadline may have answered in the meantime.
+        if (told) events.activate(owner.key) else events.drop(invocation.connection, owner.key)
+        // An answer that was still queued when its binding ended. The subscription ended with it.
+        if (bindingOf(bound.entry)?.isCurrent(bound.generation) != true) {
+            events.closeGeneration(bound.generation, ErrorCodes.SERVICE_DISCONNECTED)
+        }
+    }
+
+    private fun fail(invocation: Invocation, bound: BoundService, error: InvokeError) {
+        updateHold(invocation, bound, error.holdState)
+        val requestId = invocation.request.requestId
+        val response = try {
+            RuntimeResponse(
+                requestId = requestId,
+                status = CallStatus.ERROR,
+                result = payload(error.encoding, error.result),
+                error = RuntimeError(
+                    code = identifier("code", error.code),
+                    message = error.message?.take(MAX_ERROR_MESSAGE),
+                    // An absent or unknown value stays absent: the impact is not known.
+                    execution = wireValueOrNull<Execution>(error.execution),
+                ),
+            )
+        } catch (e: MalformedJsonException) {
+            invalidResponse(requestId, e.message)
+        }
+        settle(invocation, response)
+    }
+
+    /** The Service finished in some way, but its answer cannot be trusted. */
+    private fun invalidResponse(requestId: String, reason: String?) =
+        RuntimeResponse.unknown(requestId, ErrorCodes.INVALID_SERVICE_RESPONSE, "the Service broke the contract: $reason")
+
+    private fun payload(encoding: String?, data: ByteArray?): JsonObject? {
+        if (data == null) return null
+        if (encoding != ContractNames.ENCODING_JSON) throw MalformedJsonException("result encoding is not supported")
+        val content = if (data.isEmpty()) JsonNull else BoundedJson.parse(data, ContractLimits.MAX_PAYLOAD_BYTES)
+        return Payload(encoding, content).toJson()
+    }
+
+    private fun reference(bound: BoundService, idKey: String, id: String?, closeCapability: String?, expiresAt: Long) = buildJsonObject {
+        put("serviceId", bound.entry.serviceId)
+        put(idKey, identifier(idKey, id))
+        closeCapability?.let { put("closeCapability", identifier("closeCapability", it)) }
+        if (expiresAt > 0) put("expiresAt", Instant.ofEpochMilli(expiresAt).toString())
+    }
+
+    private fun identifier(name: String, value: String?): String =
+        value?.takeIf(EnvelopeCodec::isValidId) ?: throw MalformedJsonException("$name is missing or invalid")
+
+    private fun refuse(invocation: Invocation, code: String, message: String) {
+        settle(invocation, RuntimeResponse.notStarted(invocation.request.requestId, code, message), onlyIn = Invocation.Phase.PENDING)
+    }
+
+    /** Answers the caller once. Later results of the same invocation only affect its hold. */
+    private fun settle(invocation: Invocation, response: RuntimeResponse, onlyIn: Invocation.Phase? = null): Boolean {
+        synchronized(invocation) {
+            if (invocation.phase == Invocation.Phase.SETTLED) return false
+            if (onlyIn != null && invocation.phase != onlyIn) return false
+            invocation.phase = Invocation.Phase.SETTLED
+            invocation.timer?.cancel(false)
+        }
+        table.remove(invocation)
+        val now = System.nanoTime()
+        telemetry.time("call_total", now - invocation.startedNanos)
+        if (invocation.dispatchedNanos != 0L) telemetry.time("call_service", now - invocation.dispatchedNanos)
+        val outcome = response.error?.code ?: response.status.wire
+        telemetry.count("result.$outcome")
+        // Only for resolved targets, so that callers cannot create counters with invented names.
+        invocation.capability?.let { telemetry.count("call.${invocation.call.serviceId}/${it.id}@${it.version}.$outcome") }
+        telemetry.event(
+            "call_settled", "request" to invocation.request.requestId, "invocation" to invocation.id,
+            "service" to invocation.call.serviceId, "capability" to invocation.call.capabilityId,
+            "status" to response.status.wire, "code" to response.error?.code, "execution" to response.error?.execution?.wire,
+        )
+        invocation.connection.respond(response)
+        return true
+    }
+
+    private fun expire(invocation: Invocation) {
+        // The answer has arrived and is about to be processed.
+        if (synchronized(invocation) { invocation.terminalSeen }) return
+        val requestId = invocation.request.requestId
+        if (settle(invocation, RuntimeResponse.notStarted(requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline passed before dispatch"), onlyIn = Invocation.Phase.PENDING)) return
+        if (!settle(invocation, RuntimeResponse.unknown(requestId, ErrorCodes.DEADLINE_EXCEEDED, "no result was received before the deadline"))) return
+        val bound = invocation.bound ?: return
+        if (invocation.capability?.cancellable == true) {
+            sendCancel(bound, cancelRequest(invocation.connection, invocation.request) { invocationId = invocation.id }, IGNORE_CANCEL_RESULT)
+        }
+        if (invocation.holdId != null) {
+            // Neither the timeout nor the cancellation proves that the resource is free.
+            threads.after(config.holdCheckAfterTimeoutMillis) { reconciler.checkRoutine(bound.entry.serviceId) }
+        }
+    }
+
+    /** Ends calls that can no longer get an answer because the binding is gone. */
+    fun onBindingLost(serviceId: String, generation: Long) {
+        for (invocation in table.ofService(serviceId)) {
+            // An answer that arrived before the end of the process is still authoritative.
+            if (synchronized(invocation) { invocation.bound?.generation != generation || invocation.terminalSeen }) continue
+            settle(
+                invocation,
+                RuntimeResponse.unknown(invocation.request.requestId, ErrorCodes.SERVICE_DISCONNECTED, "the Service went away before answering"),
+                onlyIn = Invocation.Phase.DISPATCHED,
+            )
+        }
+    }
+
+    /** Nobody waits for these calls any more. Dispatched ones run on so that their holds are settled. */
+    fun onConnectionClosed(connection: ClientConnection) {
+        for (invocation in table.of(connection)) refuse(invocation, ErrorCodes.CONNECTION_LOST, "the connection was closed")
+    }
+
+    /**
+     * Cancels a call in flight. The target must belong to the same connection, session and project.
+     * [finish] receives whether the cancellation was accepted.
+     */
+    fun cancelCall(connection: ClientConnection, request: RuntimeRequest, targetRequestId: String, finish: (Boolean, String?) -> Unit) {
+        val target = table.find(connection, targetRequestId)
+            ?.takeIf { it.request.sessionId == request.sessionId && it.request.projectId == request.projectId }
+            ?: return finish(false, "NOT_IN_FLIGHT")
+        val withdrawn = settle(
+            target,
+            RuntimeResponse.notStarted(targetRequestId, ErrorCodes.CANCELLED, "cancelled before dispatch"),
+            onlyIn = Invocation.Phase.PENDING,
+        )
+        if (withdrawn) return finish(true, null)
+        // Taking the monitor waits for a dispatch in progress, so the Service sees the call first.
+        val bound = synchronized(target) { target.bound.takeIf { target.phase == Invocation.Phase.DISPATCHED } }
+            ?: return finish(false, "NOT_IN_FLIGHT")
+        if (target.capability?.cancellable != true) return finish(false, "NOT_CANCELLABLE")
+        forwardCancel(bound, cancelRequest(connection, request) { invocationId = target.id }, finish)
+    }
+
+    fun forwardCancel(bound: BoundService, request: CancelRequest, finish: (Boolean, String?) -> Unit) {
+        val callback = object : ICancelCallback.Stub() {
+            override fun onCancelResult(result: CancelResult) {
+                if (callingUid() == bound.entry.identity.uid && result.requestId == request.requestId) {
+                    threads.control.execute { finish(result.accepted, result.reason) }
+                }
+            }
+        }
+        if (!sendCancel(bound, request, callback)) finish(false, "SERVICE_UNAVAILABLE")
+    }
+
+    fun cancelRequest(connection: ClientConnection, request: RuntimeRequest, target: CancelRequest.() -> Unit) = CancelRequest().apply {
+        requestId = request.requestId
+        callerId = connection.caller.callerId
+        sessionId = request.sessionId
+        projectId = request.projectId
+        target()
+    }
+
+    /** The subscriber is gone, so the Service should stop producing events. Best effort. */
+    fun cancelSubscription(owner: EventHub.Owner) = threads.control.execute {
+        val bound = catalog.snapshot.entries[owner.key.serviceId]?.let(bindingOf)?.boundOrNull()
+        if (bound?.generation == owner.generation) {
+            sendCancel(
+                bound,
+                CancelRequest().apply {
+                    requestId = "runtime:${owner.requestId}"
+                    callerId = owner.callerId
+                    sessionId = owner.sessionId
+                    projectId = owner.projectId
+                    subscriptionId = owner.key.subscriptionId
+                },
+                IGNORE_CANCEL_RESULT,
+            )
+        }
+    }
+
+    private fun sendCancel(bound: BoundService, request: CancelRequest, callback: ICancelCallback): Boolean = try {
+        bound.service.cancel(request, callback)
+        true
+    } catch (e: RemoteException) {
+        telemetry.event("cancel_not_delivered", "service" to bound.entry.serviceId, "request" to request.requestId)
+        false
+    }
+
+    private companion object {
+        const val MAX_ERROR_MESSAGE = 512
+
+        val IGNORE_CANCEL_RESULT = object : ICancelCallback.Stub() {
+            override fun onCancelResult(result: CancelResult) = Unit
+        }
+    }
+}
