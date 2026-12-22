@@ -463,6 +463,44 @@ class HoldTest {
         }
 
     @Test
+    fun theTimeToComeBackStartsWhenTheProcessEndsEvenIfNobodyAsks(): Unit = Harness(first, second, config = impatient).use { harness ->
+        val client = harness.guest()
+        harness.occupy(client, first)
+        first.snapshot = ::unready
+        first.listener!!.onLost("the binding broke, the process did not")
+        eventually("the check gave up") { harness.core.dump().contains("suspended first") }
+        first.dead = true
+        first.endProcess()
+        eventually("released without any request") { harness.store.saved.isEmpty() }
+    }
+
+    @Test
+    fun aFullQueueOfWaitingCallsIsNotAFailedLastChance() {
+        val config = impatient.copy(bindTimeoutMillis = 3_000, maxBindWaiters = 1)
+        Harness(first, second, config = config).use { harness ->
+            val client = harness.guest()
+            val job = client.call("first", "act", session = "a")
+            val old = first.next()
+            first.snapshot = { readySnapshot(holdOf(old.request, "reserved")) }
+            first.dead = true
+            first.die()
+            client.answer(job)
+            // It starts again, but slowly, and an ordinary call takes the only place to wait.
+            Thread.sleep(50)
+            first.connectGate = CountDownLatch(1)
+            first.dead = false
+            eventually("starting") {
+                client.call("first", "read")
+                first.binds.get() > 1 && harness.core.dump().contains("binding")
+            }
+            Thread.sleep(800)
+            first.connectGate!!.countDown()
+            eventually("it was asked") { client.outcome("second", "b").code() == "RESOURCE_BUSY" }
+            assertEquals(old.request.holdId, harness.store.saved.single().holdId)
+        }
+    }
+
+    @Test
     fun aRestartDoesNotBringBackAHoldThatWasGivenUp() {
         first.snapshot = {
             readySnapshot(

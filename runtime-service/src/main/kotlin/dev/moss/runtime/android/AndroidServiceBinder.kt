@@ -16,7 +16,7 @@ import java.util.concurrent.Executor
 /** Binds the exact validated component. The executor only receives short connection callbacks. */
 class AndroidServiceBinder(private val context: Context, private val executor: Executor) : ServiceBinder {
     /** Keeps the Binder object, because death is only reported for objects still referenced. */
-    private class BinderProcess(private val binder: IBinder) : ServiceProcess, IBinder.DeathRecipient {
+    private class BinderProcess(private val binder: IBinder, private val listener: ServiceBinder.Listener) : ServiceProcess, IBinder.DeathRecipient {
         @Volatile
         override var alive = true
             private set
@@ -31,6 +31,7 @@ class AndroidServiceBinder(private val context: Context, private val executor: E
 
         override fun binderDied() {
             alive = false
+            listener.onProcessEnded()
         }
 
         override fun forget() {
@@ -46,7 +47,7 @@ class AndroidServiceBinder(private val context: Context, private val executor: E
     override fun bind(entry: CatalogEntry, listener: ServiceBinder.Listener): AutoCloseable? {
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName, binder: IBinder) =
-                listener.onConnected(IAgentService.Stub.asInterface(binder), BinderProcess(binder))
+                listener.onConnected(IAgentService.Stub.asInterface(binder), BinderProcess(binder, listener))
 
             override fun onServiceDisconnected(name: ComponentName) = listener.onLost("the Service process ended")
             override fun onBindingDied(name: ComponentName) = listener.onLost("the component was replaced")

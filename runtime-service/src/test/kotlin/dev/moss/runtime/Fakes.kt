@@ -46,6 +46,7 @@ import java.time.Instant
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -93,6 +94,9 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     @Volatile var snapshot: () -> ResourceSnapshot = { ResourceSnapshot().also { it.ready = true; it.holds = emptyArray() } }
     @Volatile var dead = false
 
+    /** While set, the process takes its time to start. */
+    @Volatile var connectGate: CountDownLatch? = null
+
     /** While set, oneway calls wait in order, like in the Binder queue of a busy process. Synchronous calls overtake them. */
     @Volatile var queueing = false
     private val queued = ArrayDeque<() -> Unit>()
@@ -116,18 +120,20 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     )
 
     /** What a real process does: a new Binder object for every bind. */
-    fun connect(): IAgentService = object : IAgentService {
+    fun connect(process: Process): IAgentService = object : IAgentService {
+        private fun <T> answer(result: () -> T): T = if (dead || !process.alive) throw DeadObjectException() else result()
+
         override fun asBinder() = null
-        override fun describe(): ServiceDescriptor = this@FakeService.describe.invoke()
-        override fun getHealth(): ServiceHealth = ServiceHealth().also { it.status = this@FakeService.health }
-        override fun getResourceHolds(): ResourceSnapshot = snapshot.invoke()
+        override fun describe(): ServiceDescriptor = answer(this@FakeService.describe)
+        override fun getHealth(): ServiceHealth = answer { ServiceHealth().also { it.status = this@FakeService.health } }
+        override fun getResourceHolds(): ResourceSnapshot = answer(snapshot)
         override fun setRuntimeCallbacks(control: IRuntimeControlCallback, events: IRuntimeEventCallback) {
             this@FakeService.control = control
             this@FakeService.events = events
         }
 
         override fun invoke(request: InvokeRequest, callback: IAgentCallback) {
-            if (dead) throw DeadObjectException()
+            answer { }
             oneway {
                 invokeCount.incrementAndGet()
                 val item = Received(request, callback)
@@ -137,7 +143,7 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
         }
 
         override fun cancel(request: CancelRequest, callback: ICancelCallback) {
-            if (dead) throw DeadObjectException()
+            answer { }
             oneway {
                 val marker = request.requestId.startsWith(HoldReconciler.MARKER_PREFIX)
                 if (!marker) cancels += request
@@ -160,7 +166,10 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     fun runningProcess(): Process = synchronized(this) { process?.takeIf { it.alive } ?: Process().also { process = it } }
 
     /** The process ends without the binding noticing, for example because it was closed before. */
-    fun endProcess() = synchronized(this) { process?.alive = false }
+    fun endProcess() {
+        val ended = synchronized(this) { process?.takeIf { it.alive }?.also { it.alive = false } }
+        if (ended != null) listener!!.onProcessEnded()
+    }
 
     fun next(): Received = assertPresent(invocations.poll(3, TimeUnit.SECONDS), "invocation of $serviceId")
 
@@ -315,7 +324,7 @@ class Harness(
             service.binds.incrementAndGet()
             if (service.dead) return null
             service.listener = listener
-            Thread { listener.onConnected(service.connect(), service.runningProcess()) }.start()
+            Thread { service.connectGate?.await(); service.runningProcess().let { listener.onConnected(service.connect(it), it) } }.start()
             return AutoCloseable { }
         }
     }

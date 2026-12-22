@@ -425,6 +425,8 @@ class RuntimeCore(
             threads.control.execute { reconciler.checkUncertain(entry.serviceId) }
         }
 
+        override fun onProcessEnded(serviceId: String) = threads.control.execute { reconciler.onProcessEnded(serviceId) }
+
         override fun onOutdated(entry: CatalogEntry) = catalog.refreshPackage(entry.identity.packageName)
 
         override fun onConflict(entry: CatalogEntry, conflict: DescriptorCheck.Conflict) {

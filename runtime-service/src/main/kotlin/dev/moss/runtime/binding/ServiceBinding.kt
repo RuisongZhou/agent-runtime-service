@@ -23,6 +23,9 @@ interface ServiceBinder {
 
         /** The process died, the package changed or the component returned no binder. */
         fun onLost(reason: String)
+
+        /** The process of the latest connection ended. Also reported after the binding was closed. */
+        fun onProcessEnded()
     }
 
     /** Binds the exact component. Returns null when the system refuses. */
@@ -43,7 +46,9 @@ class BoundService(
 
 sealed interface BindOutcome {
     data class Ready(val bound: BoundService) : BindOutcome
-    data class Failed(val code: String, val message: String) : BindOutcome
+
+    /** [attempted] is false when the Service was not even contacted for this request. */
+    data class Failed(val code: String, val message: String, val attempted: Boolean = false) : BindOutcome
 }
 
 enum class BindingState(val wire: String) { UNBOUND("unbound"), BINDING("binding"), BOUND("bound") }
@@ -70,6 +75,8 @@ class ServiceBinding(
 
         /** The generation ended. [bound] is false when it never became usable. */
         fun onLost(entry: CatalogEntry, generation: Long, bound: Boolean)
+
+        fun onProcessEnded(serviceId: String)
 
         /** The installed package is not the validated one. */
         fun onOutdated(entry: CatalogEntry)
@@ -137,6 +144,7 @@ class ServiceBinding(
             }
 
             override fun onLost(reason: String) = fail(current, reason)
+            override fun onProcessEnded() = events.onProcessEnded(entry.serviceId)
         })
         if (opened == null) {
             fail(current, "the system refused to bind the component")
@@ -202,9 +210,11 @@ class ServiceBinding(
         val wasBound: Boolean
         val dropped: List<(BindOutcome) -> Unit>
         val toClose: AutoCloseable?
+        val replaced: Boolean
         synchronized(lock) {
             if (generation != current || state == BindingState.UNBOUND) return
             wasBound = state == BindingState.BOUND
+            replaced = closed
             state = BindingState.UNBOUND
             bound = null
             bindTimer?.cancel(false)
@@ -222,7 +232,8 @@ class ServiceBinding(
         toClose?.close()
         telemetry.event("binding_lost", "service" to entry.serviceId, "generation" to current, "bound" to wasBound, "reason" to reason)
         events.onLost(entry, current, wasBound)
-        dropped.forEach { it(unavailable(reason)) }
+        // Whoever waited for a replaced component has not tried the new one.
+        dropped.forEach { it(BindOutcome.Failed(ErrorCodes.SERVICE_UNAVAILABLE, reason, attempted = !replaced)) }
     }
 
     /** Ends the binding for good because the entry left the catalog. */

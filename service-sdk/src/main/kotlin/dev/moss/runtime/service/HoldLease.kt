@@ -84,7 +84,8 @@ class HoldTable internal constructor(private val notifyReleased: (holdId: String
     /**
      * Reports a hold of an earlier process until it is released, because the screen it belongs to is
      * still open. Do this before holds are reported as recovered. The lease does not allow any further
-     * operation: [HoldLease.use] fails, and a job that wants to go on needs a new call.
+     * operation: [HoldLease.use] fails. A job that wants to go on has to release it first and needs a
+     * new call, because the Runtime refuses other operations while the hold is reported as active.
      */
     fun restore(holdId: String, resourceId: String, callerId: String, sessionId: String): HoldLease =
         add(HoldLease(holdId, resourceId, callerId, sessionId, this, reported = HoldState.ACTIVE, reportOnly = true))

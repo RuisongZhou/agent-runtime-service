@@ -65,6 +65,11 @@ class HoldReconciler(
         if (wasSuspended || registry.needsCheck(serviceId)) start(serviceId)
     }
 
+    /** Starts the time to come back even if an earlier check gave up and no binding is left to report the loss. */
+    fun onProcessEnded(serviceId: String) {
+        if (processes.stateOf(serviceId) == ServiceProcesses.State.ENDED && registry.holdsOf(serviceId).isNotEmpty()) checkUncertain(serviceId)
+    }
+
     private fun start(serviceId: String) {
         synchronized(lock) {
             if (serviceId in running) return
@@ -86,7 +91,7 @@ class HoldReconciler(
         val last = synchronized(lock) { endedNanos[serviceId]?.let(::isOver) == true }
         binding.whenBound(evenAfterFailure = last) { outcome ->
             when (outcome) {
-                is BindOutcome.Failed -> retry(serviceId, outcome.message, last)
+                is BindOutcome.Failed -> retry(serviceId, outcome.message, last && outcome.attempted)
                 is BindOutcome.Ready -> {
                     val since = registry.beginCheck()
                     awaitEarlierRequests(outcome.bound) { received ->
