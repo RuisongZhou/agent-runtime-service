@@ -154,6 +154,16 @@ class EventHub(
         }
     }
 
+    /** Ends the subscriptions of a connection to Services it may no longer use, including what is still buffered. */
+    fun closeServices(connection: ClientConnection, services: Set<String>, reason: String) {
+        synchronized(lock) {
+            subscriptions.values.filter { it.connection === connection && it.owner.key.serviceId in services }.forEach {
+                end(it, reason)
+                abandon(it.owner)
+            }
+        }
+    }
+
     /** Ends one subscription from the platform side, for example when its events exceed the limits. */
     fun closeKey(key: Key, reason: String) {
         synchronized(lock) {

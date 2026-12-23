@@ -35,6 +35,7 @@ class GuestSession(
     private val frames: FrameReader,
     output: OutputStream,
     private val stream: Closeable,
+    private val caller: Caller = Caller("guest:$guestId", Caller.Kind.GUEST, diagnostics = false),
 ) {
     private val writer = FrameWriter(output)
 
@@ -50,13 +51,14 @@ class GuestSession(
     /** Blocks until the stream ends. The caller provides the thread. */
     fun run() {
         var connection: ClientConnection? = null
-        var reason = "the guest disconnected"
+        var reason = "the peer disconnected"
         try {
             val writerThread = Thread(writer::run, "guest-writer-$guestId").apply { isDaemon = true }
             writerThread.start()
-            core.after(config.handshakeMillis) { if (!established) stream.close() }
+            val timeout = core.after(config.handshakeMillis) { if (!established) stream.close() }
             connection = handshake() ?: return
             established = true
+            timeout.cancel(false)
             keepAlive()
             while (true) {
                 val frame = frames.next() ?: break
@@ -82,7 +84,6 @@ class GuestSession(
         } catch (e: MalformedJsonException) {
             throw FrameException(e.message!!)
         }
-        val caller = Caller("guest:$guestId", Caller.Kind.GUEST, diagnostics = false)
         return when (val result = core.connect(hello, caller, channel)) {
             is RuntimeCore.ConnectResult.Connected -> {
                 writer.control(Frames.WELCOME, result.welcome.toJson())
@@ -135,8 +136,9 @@ class GuestSession(
     private val channel = object : ClientChannel {
         override fun response(message: JsonObject) = writer.control(Frames.RESPONSE, message)
         override fun progress(message: JsonObject) = writer.droppable(Frames.PROGRESS, message)
-        override fun event(message: JsonObject) = writer.event(Frames.EVENT, message)
+        override fun event(message: JsonObject) = writer.event(Frames.EVENT, message, message.string("serviceId"))
         override fun subscriptionClosed(message: JsonObject) = writer.event(Frames.SUBSCRIPTION_CLOSED, message)
+        override fun withhold(services: Set<String>) = writer.withhold(services)
         override fun catalogChanged(revision: String) =
             writer.control(Frames.CATALOG_CHANGED, buildJsonObject { put("catalogRevision", revision) })
         override fun close(reason: String) = writer.finish(reason)
@@ -145,26 +147,33 @@ class GuestSession(
     /** Writes responses and notices ahead of events. A peer that stops reading loses the connection. */
     private inner class FrameWriter(private val output: OutputStream) {
         private val lock = Object()
-        private val control = ArrayDeque<ByteArray>()
-        private val events = ArrayDeque<ByteArray>()
+        private val control = ArrayDeque<Queued>()
+        private val events = ArrayDeque<Queued>()
         private var queuedBytes = 0
         private var finished = false
 
-        fun control(type: String, body: JsonElement) = enqueue(control, Frames.encode(type, body))
+        fun control(type: String, body: JsonElement) = enqueue(control, Queued(Frames.encode(type, body)))
 
         /** Bounded by the event window of each subscription. */
-        fun event(type: String, body: JsonElement) = enqueue(events, Frames.encode(type, body))
+        fun event(type: String, body: JsonObject, content: String? = null) = enqueue(events, Queued(Frames.encode(type, body), content))
+
+        /** Also covers subscriptions that ended before, which nobody else remembers. */
+        fun withhold(services: Set<String>) = synchronized(lock) {
+            events.filter { it.content in services }.forEach { queuedBytes -= it.bytes.size }
+            events.removeAll { it.content in services }
+            Unit
+        }
 
         fun droppable(type: String, body: JsonElement) {
             synchronized(lock) { if (control.size > MAX_CONTROL_FRAMES / 4) return }
             control(type, body)
         }
 
-        private fun enqueue(queue: ArrayDeque<ByteArray>, frame: ByteArray) {
+        private fun enqueue(queue: ArrayDeque<Queued>, frame: Queued) {
             val overflow = synchronized(lock) {
                 if (finished) return
                 queue.addLast(frame)
-                queuedBytes += frame.size
+                queuedBytes += frame.bytes.size
                 lock.notifyAll()
                 control.size > MAX_CONTROL_FRAMES || queuedBytes > MAX_QUEUED_BYTES
             }
@@ -174,13 +183,15 @@ class GuestSession(
         fun finish(reason: String, code: String? = null) {
             synchronized(lock) {
                 if (finished) return
-                control.addLast(Frames.encode(Frames.GOODBYE, buildJsonObject {
+                control.addLast(Queued(Frames.encode(Frames.GOODBYE, buildJsonObject {
                     code?.let { put("code", it) }
                     put("reason", reason)
-                }))
+                })))
                 finished = true
                 lock.notifyAll()
             }
+            // An agent that stopped reading would otherwise keep its stream after the access ended.
+            if (caller.kind == Caller.Kind.AGENT) core.after(config.farewellMillis, stream::close)
         }
 
         fun run() {
@@ -188,9 +199,9 @@ class GuestSession(
                 while (true) {
                     val frame = synchronized(lock) {
                         while (control.isEmpty() && events.isEmpty() && !finished) lock.wait()
-                        (control.removeFirstOrNull() ?: events.removeFirstOrNull())?.also { queuedBytes -= it.size }
+                        (control.removeFirstOrNull() ?: events.removeFirstOrNull())?.also { queuedBytes -= it.bytes.size }
                     } ?: break
-                    output.write(frame)
+                    output.write(frame.bytes)
                     output.flush()
                 }
             } catch (e: IOException) {
@@ -200,6 +211,9 @@ class GuestSession(
             }
         }
     }
+
+    /** [content] is the Service whose content it carries. Notices of the platform have none. */
+    private class Queued(val bytes: ByteArray, val content: String? = null)
 
     private companion object {
         val EMPTY = JsonObject(emptyMap())

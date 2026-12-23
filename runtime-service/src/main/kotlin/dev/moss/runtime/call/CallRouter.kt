@@ -31,7 +31,7 @@ import dev.moss.runtime.contract.wireValueOrNull
 import dev.moss.runtime.event.EventHub
 import dev.moss.runtime.observe.Telemetry
 import dev.moss.runtime.policy.Caller
-import dev.moss.runtime.policy.CallerPolicy
+import dev.moss.runtime.policy.Permit
 import dev.moss.runtime.resource.AcquireResult
 import dev.moss.runtime.resource.HoldReconciler
 import dev.moss.runtime.resource.HoldRegistry
@@ -59,7 +59,6 @@ class CallRouter(
     private val threads: RuntimeThreads,
     private val telemetry: Telemetry,
     private val catalog: Catalog,
-    private val policy: CallerPolicy,
     private val holds: HoldRegistry,
     private val reconciler: HoldReconciler,
     private val events: EventHub,
@@ -72,14 +71,14 @@ class CallRouter(
     /** Services keep invocations across a Runtime restart, so the IDs of two processes must differ. */
     private val idPrefix = "inv-${UUID.randomUUID().toString().take(8)}"
 
-    fun call(connection: ClientConnection, request: RuntimeRequest, body: RequestBody.Call) {
+    fun call(connection: ClientConnection, request: RuntimeRequest, body: RequestBody.Call, permit: Permit) {
         val remaining = request.deadline.toEpochMilli() - Instant.now().toEpochMilli()
         if (remaining <= 0) {
             connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline has passed"))
             return
         }
         val limit = remaining.coerceAtMost(config.maxCallMillis)
-        val invocation = Invocation("$idPrefix-${ids.incrementAndGet()}", connection, request, body, System.nanoTime() + limit * 1_000_000)
+        val invocation = Invocation("$idPrefix-${ids.incrementAndGet()}", connection, request, body, permit, System.nanoTime() + limit * 1_000_000)
         val refusal = table.add(invocation)
         if (refusal != null) {
             val code = if (refusal == CallTable.Refusal.DUPLICATE) ErrorCodes.INVALID_REQUEST else ErrorCodes.RESOURCE_EXHAUSTED
@@ -94,12 +93,12 @@ class CallRouter(
     /** Resolves the target against the current catalog and waits for its binding. */
     private fun route(invocation: Invocation, rebindsLeft: Int) {
         val call = invocation.call
-        val entry = catalog.snapshot.entries[call.serviceId]
+        // A withheld Service gets the same answer as one that is not installed, whatever else is wrong with the call.
+        val entry = catalog.snapshot.entries[call.serviceId]?.takeIf { invocation.permit.allows(Operation.CALL, it, null) }
         if (entry != null && catalog.isSuspended(entry.identity.packageName)) {
             catalog.afterRefresh { threads.control.execute { route(invocation, rebindsLeft) } }
             return
         }
-        val caller = invocation.connection.caller
         val versions = entry?.declaration?.capabilities.orEmpty().filter { it.id == call.capabilityId }
         if (entry == null || versions.isEmpty()) {
             return refuse(invocation, ErrorCodes.CAPABILITY_UNAVAILABLE, "${call.serviceId}/${call.capabilityId} is not available")
@@ -109,7 +108,7 @@ class CallRouter(
                 invocation, ErrorCodes.UNSUPPORTED_CAPABILITY_VERSION,
                 "version ${call.capabilityVersion} is not available, offered: ${versions.joinToString { it.version.toString() }}",
             )
-        if (!policy.allows(caller, Operation.CALL, entry, capability)) {
+        if (!invocation.permit.allows(Operation.CALL, entry, capability)) {
             return refuse(invocation, ErrorCodes.PERMISSION_DENIED, "the caller may not use this capability")
         }
         if (call.payload.encoding != capability.encoding) {
@@ -174,6 +173,10 @@ class CallRouter(
             if (invocation.phase != Invocation.Phase.PENDING) return
             if (invocation.isExpired) {
                 return refuse(invocation, ErrorCodes.DEADLINE_EXCEEDED, "the deadline passed before dispatch")
+            }
+            // The access may have ended while the call was waiting for the binding.
+            if (!invocation.permit.allows(Operation.CALL, entry, capability)) {
+                return refuse(invocation, ErrorCodes.PERMISSION_DENIED, "the caller may not use this capability")
             }
             if (resource != null && holder != null) {
                 val acquired = try {
@@ -342,6 +345,11 @@ class CallRouter(
                 settle(invocation, RuntimeResponse(requestId, CallStatus.ERROR, error = RuntimeError(ErrorCodes.RESOURCE_EXHAUSTED, refused, Execution.EXECUTED)))
                 return
             }
+            // The call may finish after the access ended, its subscription may not start. Checked once it is
+            // registered, so that it is found either here or by RuntimeCore.policyChanged.
+            if (!invocation.permit.allows(Operation.CALL, bound.entry, invocation.capability)) {
+                events.closeKey(owner.key, ErrorCodes.PERMISSION_DENIED)
+            }
         }
         val told = settle(invocation, response)
         if (owner == null || response.status == CallStatus.UNKNOWN) return
@@ -419,6 +427,7 @@ class CallRouter(
             "call_settled", "request" to invocation.request.requestId, "invocation" to invocation.id,
             "service" to invocation.call.serviceId, "capability" to invocation.call.capabilityId,
             "status" to response.status.wire, "code" to response.error?.code, "execution" to response.error?.execution?.wire,
+            "caller" to invocation.connection.caller.callerId,
         )
         invocation.connection.respond(response)
         return true
@@ -458,13 +467,23 @@ class CallRouter(
         for (invocation in table.of(connection)) refuse(invocation, ErrorCodes.CONNECTION_LOST, "the connection was closed")
     }
 
+    /** Ends the calls to these Services that have not started. Those that have keep their answer. */
+    fun withhold(connection: ClientConnection, services: Set<String>) {
+        for (invocation in table.of(connection).filter { it.call.serviceId in services }) {
+            refuse(invocation, ErrorCodes.PERMISSION_DENIED, "the caller may not use this capability")
+        }
+    }
+
     /**
      * Cancels a call in flight. The target must belong to the same connection, session and project.
      * [finish] receives whether the cancellation was accepted.
      */
-    fun cancelCall(connection: ClientConnection, request: RuntimeRequest, targetRequestId: String, finish: (Boolean, String?) -> Unit) {
+    fun cancelCall(
+        connection: ClientConnection, request: RuntimeRequest, permit: Permit, targetRequestId: String, finish: (Boolean, String?) -> Unit,
+    ) {
         val target = table.find(connection, targetRequestId)
             ?.takeIf { it.request.sessionId == request.sessionId && it.request.projectId == request.projectId }
+            ?.takeIf { mayCancel(permit, it) }
             ?: return finish(false, "NOT_IN_FLIGHT")
         val withdrawn = settle(
             target,
@@ -477,6 +496,11 @@ class CallRouter(
             ?: return finish(false, "NOT_IN_FLIGHT")
         if (target.capability?.cancellable != true) return finish(false, "NOT_CANCELLABLE")
         forwardCancel(bound, cancelRequest(connection, request) { invocationId = target.id }, finish)
+    }
+
+    /** Without an entry nothing was sent yet, and withdrawing the call concerns no Service. */
+    private fun mayCancel(permit: Permit, target: Invocation): Boolean = synchronized(target) {
+        target.entry?.let { permit.allows(Operation.CANCEL, it, target.capability) } != false
     }
 
     fun forwardCancel(bound: BoundService, request: CancelRequest, finish: (Boolean, String?) -> Unit) {

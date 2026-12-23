@@ -1,14 +1,18 @@
 //! MCP server over newline-delimited JSON streams. Every capability in the catalog is a tool, so a new Service shows up
 //! without rebuilding or restarting this adapter.
 
+mod access;
 mod tools;
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use runtime_client::{Call, Client, Context, Endpoint, Notice};
+use access::Gate;
+pub use access::Pairing;
+use runtime_client::{Call, Client, ConnectError, Context, Endpoint, Notice, Stream};
 use serde_json::{Value, json};
 use tools::{Catalog, KEY_META, Target};
 
@@ -20,12 +24,54 @@ struct Server {
     endpoint: Endpoint,
     context: Context,
     timeout: Duration,
+    /// Set when the user has to allow this agent first. It then owns all attempts to connect.
+    gate: Option<Arc<Gate>>,
     client: Mutex<Option<Client>>,
-    catalog: RwLock<Option<Catalog>>,
+    catalog: RwLock<Listing>,
+    /// Whether the client knows tools of Services, which end with the access.
+    listed: AtomicBool,
     /// Tool calls by JSON-RPC ID, for cancellation.
     running: Mutex<HashMap<String, Running>>,
     /// Progress tokens by request ID.
     progress: Mutex<HashMap<String, Value>>,
+}
+
+/// The catalog that calls are looked up in. Reading one takes several questions, so refreshes of the client
+/// and of the worker can overlap and end in any order.
+#[derive(Default)]
+struct Listing {
+    catalog: Option<Catalog>,
+    /// Refreshes are numbered as they begin. This is the latest one.
+    begun: u64,
+    /// The one `catalog` is from.
+    kept: u64,
+    /// This one and all before it may have seen what is no longer true. The revision of the catalog cannot
+    /// tell, because it stays the same when only the access of this agent changes.
+    outdated: u64,
+}
+
+impl Listing {
+    fn begin(&mut self) -> u64 {
+        self.begun += 1;
+        self.begun
+    }
+
+    /// The Services changed or belong to another connection.
+    fn discard(&mut self) {
+        self.catalog = None;
+        self.outdated = self.begun;
+    }
+
+    /// Returns what counts now, which is a later result if there is one. A later refresh that is still under
+    /// way changes nothing yet: it can fail, and the client may call at once what it was just given.
+    fn keep(&mut self, refresh: u64, catalog: Catalog) -> Catalog {
+        if refresh > self.kept && refresh > self.outdated {
+            self.kept = refresh;
+            self.catalog = Some(catalog.clone());
+            return catalog;
+        }
+        self.catalog.clone().unwrap_or(catalog)
+    }
 }
 
 /// A cancellation can arrive while the call is still being prepared on its own thread.
@@ -34,14 +80,40 @@ enum Running {
     Sent(Client, String),
 }
 
+/// For guests, whose host vouches for them.
 pub fn serve(input: impl BufRead, output: impl Write + Send + 'static, endpoint: Endpoint, context: Context, timeout: Duration) {
+    run(input, output, endpoint, context, timeout, None);
+}
+
+/// For agents in other apps of the device, which the user has to allow first.
+pub fn serve_paired(
+    input: impl BufRead,
+    output: impl Write + Send + 'static,
+    endpoint: Endpoint,
+    context: Context,
+    timeout: Duration,
+    pairing: Pairing,
+) {
+    run(input, output, endpoint, context, timeout, Some(pairing));
+}
+
+fn run(
+    input: impl BufRead,
+    output: impl Write + Send + 'static,
+    endpoint: Endpoint,
+    context: Context,
+    timeout: Duration,
+    pairing: Option<Pairing>,
+) {
     let server = Arc::new(Server {
         output: Mutex::new(Box::new(output)),
         endpoint,
         context,
         timeout,
+        gate: pairing.map(|pairing| Arc::new(Gate::new(pairing))),
         client: Mutex::default(),
         catalog: RwLock::default(),
+        listed: AtomicBool::default(),
         running: Mutex::default(),
         progress: Mutex::default(),
     });
@@ -59,6 +131,9 @@ pub fn serve(input: impl BufRead, output: impl Write + Send + 'static, endpoint:
 
 impl Drop for Server {
     fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            gate.end();
+        }
         if let Some(client) = self.client.get_mut().unwrap() {
             client.close();
         }
@@ -80,8 +155,10 @@ impl Server {
     fn receive(self: &Arc<Self>, message: Value) {
         let method = message["method"].as_str().unwrap_or_default().to_owned();
         let Some(id) = message.get("id").cloned() else {
-            if method == "notifications/cancelled" {
-                self.cancel(&message["params"]["requestId"]);
+            match (method.as_str(), &self.gate) {
+                ("notifications/cancelled", _) => self.cancel(&message["params"]["requestId"]),
+                ("notifications/initialized", Some(gate)) => gate.start(self),
+                _ => {}
             }
             return;
         };
@@ -108,6 +185,9 @@ impl Server {
             "initialize" => {
                 let requested = params["protocolVersion"].as_str().unwrap_or_default();
                 let version = PROTOCOLS.iter().find(|p| **p == requested).unwrap_or(&PROTOCOLS[0]);
+                if let Some(gate) = &self.gate {
+                    gate.introduce(&params["clientInfo"]);
+                }
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": true}, "logging": {}},
@@ -115,10 +195,17 @@ impl Server {
                 }))
             }
             "ping" | "logging/setLevel" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": self.refresh()?.tools})),
+            "tools/list" => match &self.gate {
+                Some(gate) => Ok(json!({"tools": self.available(gate)})),
+                None => Ok(json!({"tools": self.refresh()?.tools})),
+            },
             "tools/call" => self.call(id, params),
             _ => Err((-32601, format!("unknown method {method}"))),
         }
+    }
+
+    fn connected(&self) -> Option<Client> {
+        self.client.lock().unwrap().clone().filter(Client::is_connected)
     }
 
     /// The current connection, opened again when the Bridge was restarted.
@@ -128,10 +215,25 @@ impl Server {
             return Ok(client.clone());
         }
         let unavailable = |error: &dyn std::fmt::Display| (-32000, format!("the Runtime cannot be reached: {error}"));
+        if self.gate.is_some() {
+            return Err(unavailable(&"the connection was lost"));
+        }
         let stream = self.endpoint.connect().map_err(|error| unavailable(&error))?;
-        let (client, notices) = Client::open(stream, "runtime-mcp").map_err(|error| unavailable(&error))?;
+        let client = self.handshake(stream).map_err(|error| unavailable(&error))?;
         *slot = Some(client.clone());
-        self.catalog.write().unwrap().take();
+        Ok(client)
+    }
+
+    /// Continues on a stream on which the agent was allowed.
+    fn open(self: &Arc<Self>, stream: Stream) -> Result<(), ConnectError> {
+        let client = self.handshake(stream)?;
+        *self.client.lock().unwrap() = Some(client);
+        Ok(())
+    }
+
+    fn handshake(self: &Arc<Self>, stream: Stream) -> Result<Client, ConnectError> {
+        let (client, notices) = Client::open(stream, "runtime-mcp")?;
+        self.catalog.write().unwrap().discard();
         let server = Arc::downgrade(self);
         let source = client.clone();
         std::thread::spawn(move || {
@@ -143,12 +245,47 @@ impl Server {
         Ok(client)
     }
 
+    fn tools_changed(&self) {
+        self.catalog.write().unwrap().discard();
+        self.announce_tools();
+    }
+
+    fn announce_tools(&self) {
+        self.notify("notifications/tools/list_changed", json!({}));
+    }
+
+    /// The access ended. Without tools to take back, the client need not list them again.
+    fn withdraw_tools(&self) {
+        self.catalog.write().unwrap().discard();
+        if self.listed.swap(false, Ordering::Relaxed) {
+            self.announce_tools();
+        }
+    }
+
+    /// While the Runtime is only unreachable, the tools stay as they were. Agents often read the list
+    /// just once per conversation, and the calls explain what is wrong.
+    fn available(self: &Arc<Self>, gate: &Arc<Gate>) -> Vec<Value> {
+        gate.start(self);
+        gate.wait_for_start();
+        let known = self.catalog.read().unwrap().catalog.clone();
+        let services = self.refresh().ok().or(known.filter(|_| !gate.is_refused()));
+        self.listed.store(services.is_some(), Ordering::Relaxed);
+        if self.connected().is_some() {
+            gate.listed(services.is_some());
+        }
+        services.map_or_else(|| vec![access::tool()], |catalog| catalog.tools)
+    }
+
     fn forward(&self, client: &Client, notice: Notice) {
+        match (notice, &self.gate) {
+            (Notice::Disconnected, Some(gate)) => gate.lost(),
+            (notice, _) => self.pass_on(client, notice),
+        }
+    }
+
+    fn pass_on(&self, client: &Client, notice: Notice) {
         match notice {
-            Notice::CatalogChanged(_) | Notice::Renewed | Notice::Disconnected => {
-                self.catalog.write().unwrap().take();
-                self.notify("notifications/tools/list_changed", json!({}));
-            }
+            Notice::CatalogChanged(_) | Notice::Renewed | Notice::Disconnected => self.tools_changed(),
             Notice::Event(event) => {
                 self.notify(
                     "notifications/message",
@@ -181,6 +318,7 @@ impl Server {
     /// Reads the catalog service by service, because all schemas together can exceed one message.
     fn refresh(self: &Arc<Self>) -> Result<Catalog, (i32, String)> {
         let client = self.client()?;
+        let refresh = self.catalog.write().unwrap().begin();
         let list = |fields: Value| {
             let response = client.discover(fields, LIST_TIMEOUT);
             match response.result().and_then(|result| result["services"].as_array()) {
@@ -198,14 +336,13 @@ impl Server {
             )?);
         }
         let catalog = Catalog::from_services(&services);
-        *self.catalog.write().unwrap() = Some(catalog.clone());
-        Ok(catalog)
+        Ok(self.catalog.write().unwrap().keep(refresh, catalog))
     }
 
     fn target(self: &Arc<Self>, name: &str) -> Result<Target, (i32, String)> {
         // Reconnecting also drops a catalog that belongs to the previous connection.
         self.client()?;
-        let cached = self.catalog.read().unwrap().clone();
+        let cached = self.catalog.read().unwrap().catalog.clone();
         let catalog = match cached {
             Some(catalog) => catalog,
             None => self.refresh()?,
@@ -218,6 +355,18 @@ impl Server {
     }
 
     fn call(self: &Arc<Self>, id: &Value, params: &Value) -> Result<Value, (i32, String)> {
+        if let Some(gate) = &self.gate {
+            gate.start(self);
+            if params["name"] == access::TOOL {
+                return Ok(gate.call(&params["arguments"]));
+            }
+            if self.connected().is_none() {
+                gate.reconnect();
+            }
+            if self.connected().is_none() {
+                return Ok(gate.refusal());
+            }
+        }
         let target = self.target(params["name"].as_str().unwrap_or_default())?;
         let client = self.client()?;
         let key = target.keyed.then(|| {

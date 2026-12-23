@@ -6,6 +6,7 @@ import dev.moss.runtime.connection.ClientConnection
 import dev.moss.runtime.contract.CapabilityDeclaration
 import dev.moss.runtime.contract.RequestBody
 import dev.moss.runtime.contract.RuntimeRequest
+import dev.moss.runtime.policy.Permit
 import java.util.concurrent.ScheduledFuture
 
 /**
@@ -17,6 +18,8 @@ class Invocation(
     val connection: ClientConnection,
     val request: RuntimeRequest,
     val call: RequestBody.Call,
+    /** What the caller could use when the request arrived, and has not lost since. */
+    val permit: Permit,
     /** Monotonic, so a step of the wall clock does not affect calls under way. */
     private val expiresNanos: Long,
 ) {

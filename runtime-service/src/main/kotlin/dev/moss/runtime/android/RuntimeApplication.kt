@@ -8,6 +8,7 @@ import android.database.ContentObserver
 import android.os.Binder
 import android.os.Handler
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import dev.moss.runtime.BuildConfig
@@ -16,6 +17,7 @@ import dev.moss.runtime.RuntimeConfig
 import dev.moss.runtime.RuntimeCore
 import dev.moss.runtime.RuntimePlatform
 import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Pairings
 import dev.moss.runtime.resource.FileHoldStore
 import java.io.File
 import java.util.concurrent.Executors
@@ -26,10 +28,12 @@ open class RuntimeApplication : Application() {
         private set
     lateinit var guests: GuestEndpoint
         private set
+    internal lateinit var pairings: Pairings
+        private set
     @Volatile var foreground = false
         internal set
 
-    private val diagnosticsConnection = object : ServiceConnection {
+    private val selfConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) = Unit
         override fun onServiceDisconnected(name: ComponentName) = Unit
     }
@@ -41,6 +45,7 @@ open class RuntimeApplication : Application() {
         val dynamic = if (resources.getBoolean(R.bool.dynamic_service_signers)) observeSigners(telemetry) else null
         val trust = SignerTrust(resources.getStringArray(R.array.trusted_service_signers).asList(), dynamic, telemetry)
         val bindCallbacks = Executors.newSingleThreadExecutor { Thread(it, "runtime-bind").apply { isDaemon = true } }
+        pairings = Pairings(File(noBackupFilesDir, "agents.json"), telemetry, SystemClock::elapsedRealtime)
         core = RuntimeCore(
             RuntimePlatform(
                 scanner = InstalledPackageScanner(this, trust),
@@ -48,15 +53,20 @@ open class RuntimeApplication : Application() {
                 holdStore = FileHoldStore(File(filesDir, "holds.json"), bootMarker()),
                 buildId = BuildConfig.BUILD_ID,
                 callingUid = Binder::getCallingUid,
+                policy = pairings,
             ),
             telemetry,
             config,
         )
+        pairings.onChange = core::policyChanged
         PackageMonitor(::onPackageChanged).register(this)
         core.start()
-        guests = GuestEndpoint(core, config, telemetry)
+        guests = GuestEndpoint(core, config, telemetry, pairings)
         if (resources.getBoolean(R.bool.guest_gateway_socket)) guests.listen(GUEST_SOCKET)
-        bindService(Intent(this, RuntimeDiagnosticsService::class.java), diagnosticsConnection, BIND_AUTO_CREATE)
+        // The console binds to these without starting them, which works only while they exist.
+        for (component in listOf(RuntimeDiagnosticsService::class.java, AgentAccessService::class.java)) {
+            bindService(Intent(this, component), selfConnection, BIND_AUTO_CREATE)
+        }
     }
 
     protected open fun onPackageChanged(packageName: String) = core.catalog.refreshPackage(packageName)

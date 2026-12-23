@@ -17,6 +17,9 @@ interface ClientChannel {
     fun event(message: JsonObject)
     fun subscriptionClosed(message: JsonObject)
     fun catalogChanged(revision: String)
+
+    /** Events of these Services that are still waiting must not be delivered any more. */
+    fun withhold(services: Set<String>) = Unit
     fun close(reason: String)
 }
 

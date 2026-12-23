@@ -1,0 +1,7 @@
+<!-- An ordinary app that asks for what it cannot get, because the test script signs it with another key. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="dev.moss.runtime.permission.MANAGE_AGENTS" />
+    <queries>
+        <package android:name="dev.moss.runtime" />
+    </queries>
+</manifest>

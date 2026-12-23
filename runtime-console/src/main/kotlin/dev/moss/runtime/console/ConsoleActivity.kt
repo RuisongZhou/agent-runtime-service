@@ -3,6 +3,7 @@ package dev.moss.runtime.console
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -15,21 +16,26 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.LinearLayout.LayoutParams
-import android.widget.ScrollView
 import android.widget.TextView
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 
 class ConsoleActivity : Activity() {
     private lateinit var connection: StatusConnection
+    private lateinit var access: AccessConnection
     private var current = ConsoleState(Availability.CONNECTING)
+    private var agentAccess = AccessState(null, "正在读取接入状态。")
+    private var dialog: DecisionDialog? = null
+
+    /** From a dialog that was open before the window was made again. */
+    private var restored: OpenDecision? = null
     private val status by lazy { label("", 30, PAPER, true) }
     private val detail by lazy { label("", 16, PALE) }
     private val version by lazy { label("", 19, PAPER, true) }
     private val uptime by lazy { label("", 19, PAPER, true) }
-    private val services by lazy { Panel("Service 目录") }
-    private val activity by lazy { Panel("当前活动") }
-    private val events by lazy { Panel("最近事件") }
+    private val requests by lazy { ItemList("等待允许的智能体") }
+    private val agents by lazy { ItemList("智能体接入") }
+    private val services by lazy { ItemList("Service 目录") }
+    private val activity by lazy { ItemList("当前活动") }
+    private val events by lazy { ItemList("最近事件") }
     private val wide get() = resources.configuration.screenWidthDp >= 870
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,7 +47,8 @@ class ConsoleActivity : Activity() {
             insets
         }
         root.addView(toolbar())
-        val scroll = ScrollView(this).apply { isFillViewport = true }
+        // With an ID, the position survives a change of the window size.
+        val scroll = SteadyScrollView(this).apply { id = R.id.page; isFillViewport = true }
         val page = FrameLayout(this)
         val content = column().apply {
             val margin = dp(if (wide) 28 else 12)
@@ -55,22 +62,56 @@ class ConsoleActivity : Activity() {
         scroll.addView(page)
         root.addView(scroll, LayoutParams(-1, 0, 1f))
         content.addView(summary())
+        content.addView(requests, spaced())
         if (wide) {
             val columns = LinearLayout(this)
-            columns.addView(services, LayoutParams(0, -2, 1.15f).apply { rightMargin = dp(20) })
+            val left = column()
+            left.addView(agents)
+            left.addView(services, spaced())
+            columns.addView(left, LayoutParams(0, -2, 1.15f).apply { rightMargin = dp(20) })
             val right = column()
             right.addView(activity)
             right.addView(events, spaced())
             columns.addView(right, LayoutParams(0, -2, 1f))
             content.addView(columns, spaced())
         } else {
+            content.addView(agents, spaced())
             content.addView(services, spaced())
             content.addView(activity, spaced())
             content.addView(events, spaced())
         }
         setContentView(root)
-        connection = StatusConnection(this, ::render)
-        render(current)
+        connection = StatusConnection(this) {
+            // Coming back or in a window of another size, the page keeps its content, height and position
+            // until the first answer.
+            if (it.availability != Availability.CONNECTING || current.snapshot == null) {
+                current = it
+                render()
+                access.follow(it.availability)
+            }
+        }
+        access = AccessConnection(this) {
+            agentAccess = it
+            render()
+        }
+        val previous = lastNonConfigurationInstance as? Retained
+        if (previous != null) {
+            current = previous.status
+            agentAccess = previous.access
+        }
+        restored = if (previous != null) previous.open else savedInstanceState?.getString(DECISION)?.let(OpenDecision::decode)
+        render()
+    }
+
+    /** The content is shown at once in the next window, so that the page has its height when the position is restored. */
+    private class Retained(val status: ConsoleState, val access: AccessState, val open: OpenDecision?)
+
+    @Deprecated("The framework has no other way to hand over an object")
+    override fun onRetainNonConfigurationInstance(): Any = Retained(current, agentAccess, dialog?.open ?: restored)
+
+    override fun onSaveInstanceState(state: Bundle) {
+        super.onSaveInstanceState(state)
+        (dialog?.open ?: restored)?.let { state.putString(DECISION, it.encode()) }
     }
 
     override fun onStart() {
@@ -80,11 +121,16 @@ class ConsoleActivity : Activity() {
 
     override fun onStop() {
         connection.stop()
+        access.close()
+        // Until the state is read again after coming back.
+        dialog?.update(null)
         super.onStop()
     }
 
     override fun onDestroy() {
         connection.close()
+        access.shutdown()
+        dialog?.dismiss()
         super.onDestroy()
     }
 
@@ -98,15 +144,16 @@ class ConsoleActivity : Activity() {
             title.compoundDrawablePadding = dp(12)
         }
         addView(title, LayoutParams(0, -2, 1f))
-        val copy = Button(this@ConsoleActivity).apply {
-            text = "复制诊断信息"
-            textSize = 15f
-            setTextColor(PAPER)
-            setPadding(dp(16), 0, dp(16), 0)
-            background = RippleDrawable(ColorStateList.valueOf(0x339ECCA9), surface(DARK, 10), null)
-            setOnClickListener { copyDiagnostics() }
-        }
-        addView(copy, LayoutParams(-2, dp(48)))
+        addView(button("复制诊断信息", true).apply { setOnClickListener { copyDiagnostics() } }, LayoutParams(-2, dp(48)))
+    }
+
+    private fun button(value: String, primary: Boolean) = Button(this).apply {
+        text = value
+        textSize = 15f
+        setTextColor(if (primary) PAPER else AMBER)
+        setPadding(dp(16), 0, dp(16), 0)
+        val shape = surface(if (primary) DARK else PAPER, 10).apply { if (!primary) setStroke(dp(1), AMBER) }
+        background = RippleDrawable(ColorStateList.valueOf(0x339ECCA9), shape, null)
     }
 
     private fun summary() = column().apply {
@@ -138,8 +185,8 @@ class ConsoleActivity : Activity() {
         addView(value)
     }
 
-    private fun render(state: ConsoleState) {
-        current = state
+    private fun render() {
+        val state = current
         val snapshot = state.snapshot
         status.text = state.availability.title
         detail.text = when (snapshot?.value("foreground")) {
@@ -151,48 +198,129 @@ class ConsoleActivity : Activity() {
         version.text = state.installedVersion ?: "—"
         uptime.text = snapshot?.number("uptimeMillis")?.let(::duration) ?: "—"
         val unavailable = listOf(Row("状态暂不可用"))
-        services.update(snapshot?.let(::catalogRows) ?: unavailable)
-        activity.update(snapshot?.let(::activityRows) ?: unavailable)
-        events.update(snapshot?.let(::eventRows) ?: unavailable)
+        val caller = { id: String -> callerLabel(id, agentAccess.access) }
+        services.update((snapshot?.let(::catalogRows) ?: unavailable).map(::Item))
+        activity.update((snapshot?.let { activityRows(it, caller) } ?: unavailable).map(::Item))
+        events.update((snapshot?.let { eventRows(it, caller) } ?: unavailable).map(::Item))
+        renderAgents(agentAccess.access)
     }
 
-    private inner class Panel(title: String) : LinearLayout(this@ConsoleActivity) {
-        private var previous = emptyList<Row>()
+    private fun renderAgents(access: AgentAccess?) {
+        val waiting = access?.requests.orEmpty().map { request ->
+            val source = "配对码  ${readableCode(request.code)}    ·    来源应用  ${sourceApp(request.uid)}"
+            Item(Row("${access!!.label(request.id)}  申请接入", source, true, request.id + request.code), listOf(Action("处理申请", true) {
+                open(Decision(Decision.Kind.ALLOW, request.id, request.code))
+            }))
+        }
+        requests.visibility = if (waiting.isEmpty()) View.GONE else View.VISIBLE
+        requests.update(waiting)
+        val allowed = access?.agents.orEmpty().map { agent ->
+            val state = if (agent.streams > 0) "已连接" else "未连接"
+            val detail = "可用服务  ${agent.services.joinToString("、", transform = access!!::serviceName)}\n来源应用  ${sourceApp(agent.uid)}"
+            Item(Row("${access.label(agent.id)}    $state", detail, key = agent.id), listOf(
+                Action("修改服务", true) { open(Decision(Decision.Kind.CHANGE, agent.id, selected = agent.services.toSet())) },
+                Action("撤销接入", false) { open(Decision(Decision.Kind.REVOKE, agent.id)) },
+            ))
+        }
+        val empty = when {
+            access == null -> agentAccess.message
+            !access.enabled -> "当前 Runtime 没有开放智能体接入。"
+            else -> "还没有允许任何智能体。智能体首次连接时会提交申请，并显示在这里。"
+        }
+        val unsaved = Item(Row(
+            "撤销还没有保存", "撤销已经生效，但 Runtime 没能写入存储，正在自动重试。保存成功后这条提示会消失，在此之前请不要重启设备。", true, "unsaved",
+        ))
+        agents.update(listOfNotNull(unsaved.takeIf { access?.unsaved == true }) + allowed.ifEmpty { listOf(Item(Row("", empty, key = "empty"))) })
+        dialog?.update(access)
+        // Only with the current state, because the request may have ended meanwhile.
+        if (access != null && dialog == null) restored?.let(::open)
+    }
+
+    private fun open(decision: Decision) = open(OpenDecision(decision))
+
+    private fun open(decision: OpenDecision) {
+        val access = agentAccess.access ?: return
+        restored = null
+        // The answer may have arrived while there was no window.
+        if (dialog != null || isFinishing || decision.done) return
+        dialog = DecisionDialog(this, this.access, decision, access) { dialog = null }
+    }
+
+    /** The system knows the UID of the other side. Several apps can share one. */
+    internal fun sourceApp(uid: Int, detailed: Boolean = false): String {
+        val names = packageManager.getPackagesForUid(uid).orEmpty().sorted().mapNotNull { name ->
+            try {
+                val label = packageManager.getApplicationLabel(packageManager.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0)))
+                if (detailed) "$label（$name）" else "$label"
+            } catch (_: PackageManager.NameNotFoundException) {
+                null
+            }
+        }
+        return names.joinToString("、").ifEmpty { "UID $uid" }
+    }
+
+    private class Action(val label: String, val primary: Boolean, val run: () -> Unit)
+    private class Item(val row: Row, val actions: List<Action> = emptyList())
+
+    /** A row stays in place while its text changes, so neither the focus nor a screen reader loses it. */
+    private inner class ItemList(title: String) : LinearLayout(this@ConsoleActivity) {
+        private val rows = KeyedChildren<Item, ItemView>(
+            key = { it.row.key },
+            create = { ItemView(it.actions) },
+            update = { view, item -> view.update(item) },
+            insert = { view, index -> addView(view, index + 1) },
+            remove = ::removeView,
+        )
 
         init {
             orientation = VERTICAL
             background = surface(PAPER, 16)
             val margin = dp(if (wide) 24 else 16)
-            setPadding(margin, dp(18), margin, dp(8))
+            setPadding(margin, dp(18), margin, dp(12))
             addView(label(title, 22, INK, true))
         }
 
-        fun update(rows: List<Row>) {
-            if (rows == previous) return
-            previous = rows
-            removeViews(1, childCount - 1)
-            for (row in rows) {
-                addView(View(context).apply { setBackgroundColor(LINE) }, LayoutParams(-1, dp(1)).apply { topMargin = dp(14) })
-                addView(label(row.title, 18, if (row.warning) AMBER else GREEN, true), spaced())
-                if (row.detail.isNotBlank()) addView(label(row.detail, 16, MUTED).apply {
-                    setLineSpacing(dp(5).toFloat(), 1f)
-                    setPadding(0, dp(5), 0, dp(6))
-                })
-            }
+        fun update(items: List<Item>) = rows.show(items)
+    }
+
+    private inner class ItemView(actions: List<Action>) : LinearLayout(this@ConsoleActivity) {
+        private val title = label("", 18, GREEN, true)
+        private val detail = label("", 16, MUTED).apply {
+            setLineSpacing(dp(5).toFloat(), 1f)
+            setPadding(0, dp(5), 0, dp(6))
+        }
+        private val buttons = actions.map { button(it.label, it.primary) }
+
+        init {
+            orientation = VERTICAL
+            addView(View(context).apply { setBackgroundColor(LINE) }, LayoutParams(-1, dp(1)).apply { topMargin = dp(14) })
+            addView(title, spaced())
+            addView(detail)
+            if (buttons.isNotEmpty()) addView(LinearLayout(context).apply {
+                buttons.forEach { addView(it, LayoutParams(-2, dp(48)).apply { rightMargin = dp(12) }) }
+            }, LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+
+        fun update(item: Item) {
+            title.replace(item.row.title)
+            title.setTextColor(if (item.row.warning) AMBER else GREEN)
+            detail.replace(item.row.detail)
+            buttons.zip(item.actions) { button, action -> button.setOnClickListener { action.run() } }
+        }
+
+        /** Setting the same text would still lay out the page and interrupt a screen reader. */
+        private fun TextView.replace(value: String) {
+            if (text.toString() != value) text = value
+            visibility = if (value.isBlank()) View.GONE else View.VISIBLE
         }
     }
 
     private fun copyDiagnostics() {
-        val state = current
-        val diagnostic = buildString {
-            appendLine("Runtime 状态 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-            appendLine("Runtime APK ${state.installedVersion ?: "—"}  ${state.availability.title}")
-            append(state.snapshot?.let { PRETTY.encodeToString(JsonObject.serializer(), it) } ?: state.availability.detail)
-        }
+        val diagnostic = diagnosticText(current, "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Runtime 诊断", diagnostic))
     }
 
-    private fun label(value: String, size: Int, color: Int, strong: Boolean = false) = TextView(this).apply {
+    internal fun label(value: String, size: Int, color: Int, strong: Boolean = false) = TextView(this).apply {
         text = value
         textSize = size.toFloat()
         setTextColor(color)
@@ -200,14 +328,15 @@ class ConsoleActivity : Activity() {
     }
 
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-    private fun spaced() = LayoutParams(-1, -2).apply { topMargin = dp(if (wide) 16 else 12) }
+    internal fun spaced() = LayoutParams(-1, -2).apply { topMargin = dp(if (wide) 16 else 12) }
     private fun surface(color: Int, radius: Int) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radius).toFloat()
     }
-    private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+    internal fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
-    private companion object {
+    internal companion object {
+        private const val DECISION = "decision"
         val PAPER = 0xFFFCFDF9.toInt()
         val DARK = 0xFF193B33.toInt()
         val PALE = 0xFFC5E5D3.toInt()
@@ -216,6 +345,5 @@ class ConsoleActivity : Activity() {
         val MUTED = 0xFF4A6158.toInt()
         val LINE = 0xFFDFE6DE.toInt()
         val AMBER = 0xFF8A4519.toInt()
-        val PRETTY = Json { prettyPrint = true }
     }
 }

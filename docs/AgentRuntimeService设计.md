@@ -576,6 +576,7 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 - **目录同步**。Runtime 可向支持通知的连接推送目录变更及 catalogRevision，Bridge 和 Client 据此失效能力与 Schema 缓存。MCP 支持工具列表变更通知时，适配器转发变更提示，由客户端重新执行 tools/list。链路或客户端不支持推送时，Client 在重连、显式刷新、缓存到期或能力不可用时重新 discover。新增 Service 无需重新编译 Bridge、CLI、Runtime Client、MCP 或 Harness。
 - **控制通道**。Binder RPC over vsock 是待验证的跨 VM 传输候选，指用户空间 Binder RPC 会话，底层可使用 virtio-vsock。Android 本机 Binder/AIDL 使用内核 Binder。独立 Host Gateway 和自研 RPC 为备选。
 - **数据通道**。大文件按需使用专用通道，调用封装只携带受控引用、大小、访问方式和有效期。virtiofs 的可用性、访问隔离和实际数据路径需目标设备验证。
+- **其他应用里的 Agent**。复用 Guest 的帧协议和本地套接字，不经过虚拟机。Agent 提交自己生成的口令，Runtime 只据此产生一项待处理申请和随机配对码。用户在管理界面核对配对码并选择 Service 后，授权绑定到口令和内核给出的 UID，自报名称不参与判断。管理接口是单独的 Binder 组件，使用单独的签名级权限。协议见 `contract/wire/README.md` 的「配对」一节。
 - **本机接入**。Android 本机的 Agent 能力调用和事件统一经 RuntimeService 代理。平台不向调用方分发下层 Service 的 Binder 接口。
 
 ## 17. MemoryService 的记录与索引
@@ -592,6 +593,9 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 - Service 组件使用由受信宿主持有的签名级绑定权限，并在 SPI 边界核验约定的 Runtime 调用身份。Service 只接受 Runtime 转发的调用，仍须校验业务对象与操作权限。
 - Runtime 对发现、详情、调用和取消分别应用调用方授权，目录和诊断输出按调用方权限过滤。
 - Runtime 根据 Android 本机调用身份或宿主管理的 Guest 连接确认 callerId。目前信任受控 Harness 分配的 sessionId。sessionId 与 projectId 只表明上下文，不能单独授予权限。
+- 其他应用里的 Agent 由用户逐个授权，范围以 Service 为单位，对发现、健康查询、调用和取消同时生效。Runtime 为每次授权生成新的 callerId，不授予诊断权限。撤销或缩小范围后，新请求和尚未发出的事件立即停止，已派发的调用可以完成。之后重新允许，不恢复原来的订阅。请求进入 Runtime 时记下当时的授权代次，处理和派发时核对，停用期间收到的请求不会因为重新允许而执行。决定按顺序执行，前一项在所有连接上生效后才处理下一项。Runtime 只保存口令摘要，记录损坏或版本不明时按未授权处理。
+- 本地套接字的名称可能被其他应用在 Runtime 未运行时占用，Agent 尚不能验证 Runtime 的身份，因此该入口只在调试版开放。正式版开放前须补充反向验证。
+- 该入口依赖应用之间的本地套接字连接。SELinux 处于 Enforcing 时，系统默认策略拒绝这种连接（`connectto`），目前只在 Permissive 设备上验证过。要用于 Enforcing 固件，须由系统策略放行到 Runtime 的连接，或改用系统允许的传输方式。
 - 复杂租约、Guest 实例证明、完整身份体系，以及会话和项目范围的校验在功能完成后的安全加固阶段处理。
 
 ## 20. 验证方案

@@ -33,6 +33,10 @@ object Frames {
     /** First frame from a trusted host gateway. Names the guest that owns the stream. */
     const val GUEST = "guest"
 
+    /** First frame from an agent in another app, answered before `hello`. */
+    const val PAIR = "pair"
+    const val PAIR_RESULT = "pairResult"
+
     /** Type of a frame whose content is not a valid message. Its length was fine, so the stream goes on. */
     const val MALFORMED = "malformed"
 

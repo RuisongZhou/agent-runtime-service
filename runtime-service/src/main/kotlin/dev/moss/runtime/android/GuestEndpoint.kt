@@ -10,12 +10,14 @@ import android.system.OsConstants
 import dev.moss.runtime.RuntimeConfig
 import dev.moss.runtime.RuntimeCore
 import dev.moss.runtime.api.IGuestChannels
+import dev.moss.runtime.connection.AgentGate
 import dev.moss.runtime.connection.GuestSession
 import dev.moss.runtime.contract.EnvelopeCodec
 import dev.moss.runtime.contract.FrameReader
 import dev.moss.runtime.contract.Frames
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Pairings
 import java.io.Closeable
 import java.io.FileDescriptor
 import java.io.IOException
@@ -26,7 +28,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * Accepts connected guest streams from host components that manage virtual machines. The Runtime
  * neither starts nor stops a machine. It only notices when a stream opens or ends.
  */
-class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeConfig, private val telemetry: Telemetry) : IGuestChannels.Stub() {
+class GuestEndpoint internal constructor(
+    private val core: RuntimeCore,
+    private val config: RuntimeConfig,
+    private val telemetry: Telemetry,
+    pairings: Pairings,
+) : IGuestChannels.Stub() {
+    private val agents = AgentGate(core, config, telemetry, pairings)
     private val sessions = AtomicInteger()
     private val streams = HashMap<String, ArrayDeque<Closeable>>()
 
@@ -44,7 +52,8 @@ class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeCo
 
     /**
      * Local alternative to [attach] for native gateways: they connect to an abstract socket and name
-     * the guest in the first frame. Only root and system processes are accepted.
+     * the guest in the first frame. Only root and system processes may do that. Agents in other apps use
+     * the same socket and have to be allowed by the user.
      */
     fun listen(name: String) {
         val server = try {
@@ -70,12 +79,17 @@ class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeCo
 
     private fun accept(socket: LocalSocket) {
         val uid = socket.peerCredentials.uid
+        val stream = closing(socket.fileDescriptor, socket)
         if (uid !in TRUSTED_GATEWAY_UIDS) {
-            telemetry.event("guest_refused", "uid" to uid)
-            socket.close()
+            // An app can run any number of isolated processes, each with a UID of its own, and evade the limits per UID.
+            if (Process.isApplicationUid(uid) || uid == Process.SHELL_UID) {
+                agents.accept(uid, socket.inputStream, socket.outputStream, stream)
+            } else {
+                telemetry.count("agent_refused")
+                stream.close()
+            }
             return
         }
-        val stream = closing(socket.fileDescriptor, socket)
         start("guest-gateway", stream) {
             val frames = FrameReader(socket.inputStream.buffered())
             val guestId = frames.next()?.takeIf { it.type == Frames.GUEST }?.body?.string("guestId")

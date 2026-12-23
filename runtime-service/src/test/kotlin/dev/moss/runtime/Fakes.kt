@@ -23,6 +23,7 @@ import dev.moss.runtime.contract.string
 import dev.moss.runtime.contract.toSpi
 import dev.moss.runtime.observe.Telemetry
 import dev.moss.runtime.policy.Caller
+import dev.moss.runtime.policy.CallerPolicy
 import dev.moss.runtime.resource.Hold
 import dev.moss.runtime.resource.HoldReconciler
 import dev.moss.runtime.resource.HoldStore
@@ -300,6 +301,7 @@ class Harness(
         bindTimeoutMillis = 400, syncCallTimeoutMillis = 150, bindBackoffMinMillis = 1, bindBackoffMaxMillis = 5,
         holdCheckAttempts = 2, holdCheckRetryMillis = 20, holdCheckAfterTimeoutMillis = 20,
     ),
+    policy: CallerPolicy = CallerPolicy.ADMITTED,
 ) : AutoCloseable {
     val installed = ConcurrentHashMap<String, FakeService>().also { map -> services.forEach { map[it.packageName] = it } }
     val rejected = ConcurrentHashMap<String, CatalogIssue>()
@@ -332,7 +334,7 @@ class Harness(
     }
 
     val core = RuntimeCore(
-        RuntimePlatform(scanner, binder, store, "test", callingUid = { SERVICE_UID }), telemetry, config,
+        RuntimePlatform(scanner, binder, store, "test", callingUid = { SERVICE_UID }, policy), telemetry, config,
     ).also { it.start() }
 
     fun local(name: String = "app") = TestClient(this, Caller("android:u0:$name", Caller.Kind.LOCAL, diagnostics = true))

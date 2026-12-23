@@ -1,7 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="dev.moss.runtime.permission.DIAGNOSTICS" />
+    <uses-permission android:name="dev.moss.runtime.permission.MANAGE_AGENTS" />
     <queries>
         <package android:name="dev.moss.runtime" />
+        <!-- To name the app in which an agent runs. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
     <application
         android:allowBackup="false"

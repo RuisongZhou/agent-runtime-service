@@ -2,11 +2,11 @@ package dev.moss.runtime
 
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -31,7 +31,9 @@ class RuntimeThreads(private val onUncaught: (Throwable) -> Unit) : AutoCloseabl
     val blocking: ExecutorService =
         ThreadPoolExecutor(0, 32, 30, TimeUnit.SECONDS, SynchronousQueue(), factory("blocking"))
 
-    private val timers: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(factory("timers"))
+    /** A cancelled task is dropped at once, because it can hold on to a whole connection. */
+    private val timers: ScheduledExecutorService =
+        ScheduledThreadPoolExecutor(1, factory("timers")).apply { removeOnCancelPolicy = true }
 
     /** Runs tasks one after another on [pool], for work whose order matters. */
     fun serial(pool: Executor): Executor {
