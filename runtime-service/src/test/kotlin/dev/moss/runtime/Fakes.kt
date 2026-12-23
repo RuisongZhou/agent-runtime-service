@@ -246,8 +246,12 @@ class RecordingChannel : ClientChannel {
     /** Kinds of messages in the order they were sent. */
     val order = CopyOnWriteArrayList<String>()
 
+    /** Requests in the order they were answered. */
+    val answered = CopyOnWriteArrayList<String>()
+
     override fun response(message: JsonObject) {
         order += "response"
+        answered += message.string("requestId")!!
         queue(message.string("requestId")!!) += message
     }
 
@@ -289,6 +293,13 @@ class TestClient(private val harness: Harness, val caller: Caller) {
     fun answer(requestId: String) = channel.answer(requestId)
     fun close() = harness.core.disconnect(connection, "test")
 
+    /** Returns once the Runtime has looked at everything sent so far, even if it only decided to wait. */
+    fun settle() {
+        val done = CountDownLatch(1)
+        connection.lane.execute(done::countDown)
+        check(done.await(3, TimeUnit.SECONDS)) { "the lane is blocked" }
+    }
+
     private companion object {
         val COUNTER = AtomicInteger()
     }
@@ -310,8 +321,10 @@ class Harness(
     private val disabled: MutableSet<String> = ConcurrentHashMap.newKeySet()
     val telemetry = Telemetry { _, error -> error?.printStackTrace() }
 
+    @Volatile var scanFailure: RuntimeException? = null
+
     private val scanner = object : PackageScanner {
-        override fun scanAll() = (installed.keys + rejected.keys).flatMap(::scanPackage)
+        override fun scanAll() = scanFailure?.let { throw it } ?: (installed.keys + rejected.keys).flatMap(::scanPackage)
         override fun scanPackage(packageName: String): List<Candidate> =
             listOfNotNull(rejected[packageName]?.let { Candidate.Rejected(it) } ?: installed[packageName]?.let { Candidate.Valid(it.entry()) })
 
@@ -362,6 +375,32 @@ class Harness(
     fun disable(service: FakeService) {
         disabled += service.packageName
         uninstall(service)
+    }
+
+    /**
+     * Takes a refresh apart, so that a test decides what arrives when. All requests wait until [publish].
+     * From then on the catalog is current, but whoever waits for it is only told after [resume].
+     */
+    inner class Refresh(request: () -> Unit = { core.catalog.refreshAll(trustChanged = true) }) {
+        private val start = CountDownLatch(1)
+        private val published = CountDownLatch(1)
+        private val end = CountDownLatch(1)
+
+        init {
+            core.catalog.afterRefresh(start::await)
+            request()
+            core.catalog.afterRefresh { published.countDown(); end.await() }
+        }
+
+        fun publish() {
+            start.countDown()
+            check(published.await(3, TimeUnit.SECONDS)) { "the refresh did not end" }
+        }
+
+        fun resume() {
+            publish()
+            end.countDown()
+        }
     }
 
     override fun close() = core.close()

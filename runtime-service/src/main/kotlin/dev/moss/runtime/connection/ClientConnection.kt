@@ -35,8 +35,11 @@ class ClientConnection(
     /** Holder identity for local callers without an Agent session. Not reusable after a reconnect. */
     val internalSessionId = "${ContractNames.INTERNAL_SESSION_PREFIX}${instanceId.take(8)}:$generation"
 
-    /** Requests waiting on [lane]. */
+    /** Requests that arrived and were not handled yet. */
     val unread = AtomicInteger()
+
+    /** The unread requests that [lane] has reached, in order. They stay here while the catalog is refreshed. Only touched on [lane]. */
+    val waiting = ArrayDeque<() -> Unit>()
 
     /** Control operations in progress, counted apart from calls. */
     val controlOperations = AtomicInteger()

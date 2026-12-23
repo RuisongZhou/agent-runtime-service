@@ -228,8 +228,25 @@ class RuntimeCore(
             return
         }
         connection.lane.execute {
+            connection.waiting.addLast { decoded(connection, decode) { handle(connection, it, permit) } }
+            handleWaiting(connection)
+        }
+    }
+
+    /**
+     * Runs on the lane and never blocks it. A request that has to wait keeps its place ahead of later ones.
+     * Every request brings a run of its own, so one that fails does not leave those behind it waiting.
+     */
+    private fun handleWaiting(connection: ClientConnection) {
+        while (connection.waiting.isNotEmpty()) {
+            if (!recovered || !connection.catalogCurrent || catalog.trustRefreshPending) {
+                // Nothing is answered from an outdated catalog or before old holds are known.
+                catalog.afterRefresh { connection.lane.execute { handleWaiting(connection) } }
+                return
+            }
+            val handle = connection.waiting.removeFirst()
             connection.unread.decrementAndGet()
-            decoded(connection, decode) { handle(connection, it, permit) }
+            handle()
         }
     }
 
@@ -245,11 +262,6 @@ class RuntimeCore(
     }
 
     private fun handle(connection: ClientConnection, request: RuntimeRequest, permit: Permit) {
-        if (!recovered || !connection.catalogCurrent || catalog.trustRefreshPending) {
-            // Nothing is answered from an outdated catalog or before old holds are known.
-            catalog.afterRefresh { connection.lane.execute { handle(connection, request, permit) } }
-            return
-        }
         when (val body = request.body) {
             is RequestBody.Call -> router.call(connection, request, body, permit)
             is RequestBody.Discover -> control(connection, request) { reply -> discover(connection.caller, request, permit, body, reply) }
