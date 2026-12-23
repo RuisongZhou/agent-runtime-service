@@ -10,6 +10,9 @@ object ContractNames {
 
     const val ACTION_AGENT_RUNTIME = "dev.moss.runtime.action.AGENT_RUNTIME"
     const val ACTION_GUEST_CHANNELS = "dev.moss.runtime.action.GUEST_CHANNELS"
+    const val RUNTIME_PACKAGE = "dev.moss.runtime"
+    const val DIAGNOSTICS_COMPONENT = "dev.moss.runtime.android.RuntimeDiagnosticsService"
+    const val DIAGNOSTICS_SCHEMA = 1
 
     /** Held by the Runtime only. Services require it on their component. */
     const val PERMISSION_BIND_AGENT_SERVICE = "dev.moss.runtime.permission.BIND_AGENT_SERVICE"

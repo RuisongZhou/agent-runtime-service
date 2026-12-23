@@ -45,4 +45,7 @@ class CallTable(private val config: RuntimeConfig) {
 
     @Synchronized
     fun size(): Int = byId.size
+
+    @Synchronized
+    fun snapshot(): List<Invocation> = byId.values.toList()
 }

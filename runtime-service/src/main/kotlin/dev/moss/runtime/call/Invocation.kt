@@ -33,7 +33,7 @@ class Invocation(
 
     val isExpired: Boolean get() = System.nanoTime() - expiresNanos >= 0
 
-    var phase = Phase.PENDING
+    @Volatile var phase = Phase.PENDING
     var entry: CatalogEntry? = null
     var capability: CapabilityDeclaration? = null
     var bound: BoundService? = null

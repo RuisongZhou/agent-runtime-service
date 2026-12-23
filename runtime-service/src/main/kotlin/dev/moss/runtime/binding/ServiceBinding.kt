@@ -6,12 +6,15 @@ import dev.moss.runtime.catalog.CatalogEntry
 import dev.moss.runtime.contract.ContractVersion
 import dev.moss.runtime.contract.DescriptorCheck
 import dev.moss.runtime.contract.ErrorCodes
+import dev.moss.runtime.contract.HealthStatus
 import dev.moss.runtime.contract.compareWith
+import dev.moss.runtime.contract.wireValueOrNull
 import dev.moss.runtime.observe.Telemetry
 import dev.moss.runtime.spi.IAgentService
 import dev.moss.runtime.spi.IRuntimeControlCallback
 import dev.moss.runtime.spi.IRuntimeEventCallback
 import dev.moss.runtime.spi.ServiceHealth
+import java.time.Instant
 import java.util.concurrent.Executor
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.atomic.AtomicLong
@@ -95,6 +98,22 @@ class ServiceBinding(
     private var failures = 0
     private var retryAtNanos = 0L
     private var closed = false
+    private var lastFailure: String? = null
+    private var lastHealth: String? = null
+    private var healthCheckedAt: Instant? = null
+
+    data class Status(
+        val state: BindingState,
+        val failure: String?,
+        val health: String?,
+        val healthCheckedAt: Instant?,
+        val missing: Map<Pair<String, ContractVersion>, String>,
+    )
+
+    fun status(): Status = synchronized(lock) {
+        Status(state, if (lane.stuck) "the Service does not answer" else lastFailure,
+            lastHealth, healthCheckedAt, bound?.missing.orEmpty())
+    }
 
     fun state(): BindingState = synchronized(lock) { state }
 
@@ -194,6 +213,7 @@ class ServiceBinding(
             if (generation != result.generation || state != BindingState.BINDING) return
             state = BindingState.BOUND
             bound = result
+            lastFailure = null
             failures = 0
             retryAtNanos = 0
             bindTimer?.cancel(false)
@@ -217,6 +237,9 @@ class ServiceBinding(
             replaced = closed
             state = BindingState.UNBOUND
             bound = null
+            lastFailure = reason
+            lastHealth = null
+            healthCheckedAt = null
             bindTimer?.cancel(false)
             toClose = connection
             connection = null
@@ -253,7 +276,16 @@ class ServiceBinding(
     fun health(callback: (SyncLane.Outcome<ServiceHealth>) -> Unit) {
         val current = boundOrNull()
         if (current == null) callback(SyncLane.Outcome.Failed("the Service is not bound"))
-        else lane.submit({ current.service.health }, callback)
+        else lane.submit({ current.service.health }) { outcome ->
+            synchronized(lock) {
+                if (bound === current) {
+                    lastHealth = (outcome as? SyncLane.Outcome.Done)?.value
+                        ?.let { wireValueOrNull<HealthStatus>(it.status)?.wire } ?: "unknown"
+                    healthCheckedAt = Instant.now()
+                }
+            }
+            callback(outcome)
+        }
     }
 
     private fun unavailable(message: String) = BindOutcome.Failed(ErrorCodes.SERVICE_UNAVAILABLE, message)
