@@ -83,9 +83,12 @@ internal class OpenDecision(decision: Decision, private var outcome: String? = n
         changed()
     }
 
-    fun canConfirm(access: AgentAccess?) = !sending && !settled && decision.isReady(access)
+    /** What the page knows may be older than the answer that there is nothing to decide any more. */
+    private val closed get() = sending || settled || outcome == GONE
 
-    fun canDeny(access: AgentAccess?) = !sending && access?.accepts(decision) == true
+    fun canConfirm(access: AgentAccess?) = !closed && decision.isReady(access)
+
+    fun canDeny(access: AgentAccess?) = !closed && access?.accepts(decision) == true
 
     /** For the case that the process ends. Nobody would hear the answer to what is on its way then. */
     fun encode() = buildJsonObject {

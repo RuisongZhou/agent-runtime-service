@@ -31,7 +31,10 @@ internal class DecisionDialog(
     private val choices = LinearLayout(page).apply { orientation = LinearLayout.VERTICAL }
     private val boxes = mutableMapOf<String, CheckBox>()
     private val none = page.label("还没有安装任何服务。", 16, ConsoleActivity.MUTED)
-    private val problem = page.label("", 16, ConsoleActivity.AMBER)
+    private val problem = page.label("", 16, ConsoleActivity.AMBER).apply {
+        setPadding(page.dp(24), page.dp(8), page.dp(24), page.dp(4))
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    }
     private val services = KeyedChildren<ServiceChoice, CheckBox>(
         key = { it.id },
         create = { service -> CheckBox(page).also { prepare(it, service.id) } },
@@ -68,13 +71,20 @@ internal class DecisionDialog(
             body.addView(none, page.spaced())
             body.addView(choices)
         }
-        body.addView(problem, page.spaced())
+        // Below what scrolls, so that a long list cannot hide it. The list gives way when there is little room.
+        val content = LinearLayout(page).apply {
+            orientation = LinearLayout.VERTICAL
+            val width = LinearLayout.LayoutParams.MATCH_PARENT
+            val height = LinearLayout.LayoutParams.WRAP_CONTENT
+            addView(SteadyScrollView(page).apply { addView(body) }, LinearLayout.LayoutParams(width, height, 1f))
+            addView(problem, LinearLayout.LayoutParams(width, height))
+        }
         val title = when (kind) {
             Decision.Kind.ALLOW -> "允许「$label」接入？"
             Decision.Kind.CHANGE -> "修改「$label」可以使用的服务"
             Decision.Kind.REVOKE -> "撤销「$label」的接入？"
         }
-        dialog = AlertDialog.Builder(page).setTitle(title).setView(SteadyScrollView(page).apply { addView(body) })
+        dialog = AlertDialog.Builder(page).setTitle(title).setView(content)
             .setPositiveButton(CONFIRM.getValue(kind), null)
             .setNegativeButton("取消", null)
             .apply { if (kind == Decision.Kind.ALLOW) setNeutralButton("拒绝", null) }

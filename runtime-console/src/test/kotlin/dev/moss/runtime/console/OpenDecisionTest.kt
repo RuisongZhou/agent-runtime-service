@@ -49,6 +49,21 @@ class OpenDecisionTest {
     }
 
     @Test
+    fun whatIsGoneCannotBeDecidedWithAnOlderState() {
+        val change = OpenDecision(Decision(Decision.Kind.CHANGE, "agent:a", selected = setOf("memory")))
+        for ((open, before) in listOf(allow() to waiting, change to allowed, revoke() to allowed)) {
+            open.follow(before)
+            assertTrue(open.canConfirm(before))
+            open.send()
+            open.answer("gone")
+            assertFalse("${open.decision.kind}", open.canConfirm(before) || open.canDeny(before))
+            open.follow(before)
+            assertFalse("${open.decision.kind}", open.canConfirm(before) || open.canDeny(before))
+            assertTrue(open.problem!!.contains("已经失效"))
+        }
+    }
+
+    @Test
     fun aRevocationThatIsNotStoredYetIsFinalAndStaysOnTheScreen() {
         val open = revoke()
         open.send()
