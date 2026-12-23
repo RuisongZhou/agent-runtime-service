@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Runtime 状态</string>
+    <style name="ConsoleTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#F0F3ED</item>
+        <item name="android:colorAccent">#255A49</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>
