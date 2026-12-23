@@ -21,6 +21,8 @@ const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(30);
 /// A connection that lasted this long is opened again at once.
 const STABLE: Duration = Duration::from_secs(10);
+/// However often the agent asks, attempts keep this distance. Questions in between share the next one.
+const GAP: Duration = Duration::from_millis(500);
 /// How long a request of the client waits for an attempt that is under way.
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -61,12 +63,15 @@ struct Progress {
     /// Numbers of attempts, to recognise the end of one that begins from now on.
     begun: u64,
     finished: u64,
+    begun_at: Option<Instant>,
     /// When the worker tries again by itself.
     due: Option<Instant>,
     /// Whether the next attempt may make a new request.
     renew: bool,
     retry: Duration,
     connected_at: Option<Instant>,
+    /// The client got no services although the agent is connected. The delay before the next look.
+    unlisted: Option<Duration>,
     started: bool,
     ended: bool,
 }
@@ -106,10 +111,12 @@ impl Gate {
                 state: State::Starting,
                 begun: 0,
                 finished: 0,
+                begun_at: None,
                 due: None,
                 renew: false,
                 retry: FIRST_RETRY,
                 connected_at: None,
+                unlisted: None,
                 started: false,
                 ended: false,
             }),
@@ -155,11 +162,44 @@ impl Gate {
         while let Some(renew) = self.wait_until_due() {
             let Some(server) = server.upgrade() else { return };
             if server.connected().is_some() {
+                self.look_again(&server);
                 self.progress.lock().unwrap().finish(State::Connected);
             } else {
                 self.attempt(&server, renew);
             }
             self.changed.notify_all();
+        }
+    }
+
+    /// Whether the client could be given services over the current connection. If not, the worker keeps
+    /// looking for them, because the client has no reason to ask again.
+    pub fn listed(&self, success: bool) {
+        let mut progress = self.progress.lock().unwrap();
+        if success {
+            progress.unlisted = None;
+        } else if progress.unlisted.is_none() {
+            progress.unlisted = Some(FIRST_RETRY);
+            progress.try_in(FIRST_RETRY);
+            self.changed.notify_all();
+        }
+    }
+
+    fn look_again(&self, server: &Arc<Server>) {
+        if self.progress.lock().unwrap().unlisted.is_none() {
+            return;
+        }
+        let found = server.refresh().is_ok();
+        let mut progress = self.progress.lock().unwrap();
+        // Unless the client was given the services in the meantime.
+        let Some(delay) = progress.unlisted else { return };
+        if found {
+            progress.unlisted = None;
+            drop(progress);
+            server.announce_tools();
+        } else {
+            let delay = (delay * 2).min(LAST_RETRY);
+            progress.unlisted = Some(delay);
+            progress.try_in(delay);
         }
     }
 
@@ -172,6 +212,7 @@ impl Gate {
                 Some(due) if due <= now => {
                     progress.due = None;
                     progress.begun += 1;
+                    progress.begun_at = Some(now);
                     return Some(std::mem::take(&mut progress.renew));
                 }
                 Some(due) => self.changed.wait_timeout(progress, due - now).unwrap().0,
@@ -185,7 +226,11 @@ impl Gate {
         let state = self.present(server, renew);
         let mut progress = self.progress.lock().unwrap();
         match &state {
-            State::Connected => progress.connected_at = Some(Instant::now()),
+            State::Connected => {
+                progress.connected_at = Some(Instant::now());
+                // The client is about to be told to list again.
+                progress.unlisted = None;
+            }
             State::Answered(Access::Pending(_)) => {
                 progress.retry = FIRST_RETRY;
                 progress.try_in(POLL);
@@ -228,7 +273,8 @@ impl Gate {
     /// Lets the worker try now and waits a moment for the outcome.
     fn hurry(&self, renew: bool) {
         let mut progress = self.progress.lock().unwrap();
-        progress.try_in(Duration::ZERO);
+        let since = progress.begun_at.map_or(GAP, |begun| begun.elapsed());
+        progress.try_in(GAP.saturating_sub(since));
         progress.renew |= renew;
         let next = progress.begun + 1;
         self.changed.notify_all();
@@ -275,8 +321,12 @@ impl Gate {
 
     fn message(&self) -> String {
         let file = self.pairing.credential.display();
-        match &self.progress.lock().unwrap().state {
+        let progress = self.progress.lock().unwrap();
+        match &progress.state {
             State::Starting => "正在连接 Runtime，请稍后再试。".to_owned(),
+            State::Connected if progress.unlisted.is_some() => {
+                "已经连接 Runtime，但暂时读不到服务列表，正在自动重试。读到后工具列表会更新，请稍后再试。".to_owned()
+            }
             State::Connected | State::Answered(Access::Allowed) => {
                 "已经连接 Runtime，可以使用用户允许的服务。如果工具列表没有更新，请新开一个对话。".to_owned()
             }

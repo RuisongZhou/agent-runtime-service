@@ -14,6 +14,10 @@ among running Agents. Without it a new one is created for this process.
 --pair is for agents in another app of the device where the Runtime runs. The user has to allow
 them in the app of the Runtime. The secret of the agent is created on first use and kept in
 PATH, by default ~/.agent-runtime/credential. NAME is shown to the user.
+
+ENDPOINT defaults to $AGENT_RUNTIME_ENDPOINT, then unix:/run/agent-runtime/bridge.sock. With --pair
+the variable is ignored and the default is the socket of the Runtime on the same device, because
+the secret is sent there.
 ";
 
 fn main() -> ExitCode {
@@ -33,7 +37,7 @@ fn main() -> ExitCode {
 }
 
 fn configure() -> Result<(Endpoint, Context, Duration, Option<Pairing>), String> {
-    let mut endpoint = std::env::var(ENDPOINT_VARIABLE).ok();
+    let mut endpoint = None;
     let (mut pair, mut credential, mut name) = (false, None, None);
     let mut context = Context {
         session_id: Some(format!("mcp-{}", runtime_client::new_id())),
@@ -67,7 +71,12 @@ fn configure() -> Result<(Endpoint, Context, Duration, Option<Pairing>), String>
     } else {
         None
     };
-    let default = if pair { AGENT_ENDPOINT } else { DEFAULT_ENDPOINT };
-    let endpoint = endpoint.as_deref().unwrap_or(default).parse()?;
+    let endpoint = match endpoint {
+        Some(endpoint) => endpoint,
+        // The variable is for guests and may be inherited. The secret must not follow it to another machine.
+        None if pair => AGENT_ENDPOINT.to_owned(),
+        None => std::env::var(ENDPOINT_VARIABLE).unwrap_or_else(|_| DEFAULT_ENDPOINT.to_owned()),
+    }
+    .parse()?;
     Ok((endpoint, context, Duration::from_millis(timeout), pairing))
 }

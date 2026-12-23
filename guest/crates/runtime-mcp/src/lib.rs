@@ -209,6 +209,10 @@ impl Server {
 
     fn tools_changed(&self) {
         self.catalog.write().unwrap().take();
+        self.announce_tools();
+    }
+
+    fn announce_tools(&self) {
         self.notify("notifications/tools/list_changed", json!({}));
     }
 
@@ -216,7 +220,7 @@ impl Server {
     fn withdraw_tools(&self) {
         self.catalog.write().unwrap().take();
         if self.listed.swap(false, Ordering::Relaxed) {
-            self.notify("notifications/tools/list_changed", json!({}));
+            self.announce_tools();
         }
     }
 
@@ -228,6 +232,9 @@ impl Server {
         let known = self.catalog.read().unwrap().clone();
         let services = self.refresh().ok().or(known.filter(|_| !gate.is_refused()));
         self.listed.store(services.is_some(), Ordering::Relaxed);
+        if self.connected().is_some() {
+            gate.listed(services.is_some());
+        }
         services.map_or_else(|| vec![access::tool()], |catalog| catalog.tools)
     }
 

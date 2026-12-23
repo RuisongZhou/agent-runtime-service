@@ -56,8 +56,14 @@ impl Credential {
         if content.is_empty() {
             private()?;
             let secret = crate::random_hex::<{ SECRET_LENGTH / 2 }>();
-            (&file).write_all(format!("{secret}\n").as_bytes())?;
-            file.sync_all()?;
+            let stored = (&file)
+                .write_all(format!("{secret}\n").as_bytes())
+                .and_then(|()| file.sync_all());
+            if let Err(error) = stored {
+                // Half a secret would look like the file of somebody else from now on.
+                let _ = file.set_len(0);
+                return Err(error);
+            }
             return Ok(Self(secret));
         }
         let secret = content.strip_suffix('\n').unwrap_or(&content);
@@ -67,7 +73,7 @@ impl Credential {
                 "the file does not contain a secret",
             ));
         }
-        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
             private()?;
         }
         Ok(Self(secret.to_owned()))
@@ -142,7 +148,7 @@ mod tests {
     }
 
     fn mode(path: &Path) -> u32 {
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
     #[test]
@@ -156,9 +162,11 @@ mod tests {
         assert_ne!(Credential::open(&folder.0.join("other")).unwrap().0, first.0);
         assert!(!format!("{first:?}").contains(&first.0));
 
-        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(Credential::open(&path).unwrap().0, first.0);
-        assert_eq!(mode(&path), 0o600, "a readable secret is closed again");
+        for other in [0o644, 0o640, 0o700, 0o4600] {
+            fs::set_permissions(&path, Permissions::from_mode(other)).unwrap();
+            assert_eq!(Credential::open(&path).unwrap().0, first.0);
+            assert_eq!(mode(&path), 0o600, "from {other:o}");
+        }
     }
 
     #[test]

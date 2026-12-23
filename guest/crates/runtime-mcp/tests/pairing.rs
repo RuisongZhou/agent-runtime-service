@@ -22,6 +22,9 @@ struct Script {
     renewed: Option<Value>,
     presented: Vec<Value>,
     calls: u32,
+    /// How many of the next discoveries fail, and how many there were.
+    failing_discoveries: u32,
+    discoveries: u32,
     /// Ends the stream after the next call instead of answering it.
     drop_call: bool,
     streams: Vec<TcpStream>,
@@ -89,9 +92,20 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
                 let _ = Frame::new(frame::WELCOME, json!({"time": "2026-01-01T00:00:00Z"})).write(&mut stream);
                 continue;
             }
-            frame::DISCOVER => json!({"services": [{"serviceId": "memory", "name": "记忆", "capabilities": [
-                {"capabilityId": "add", "capabilityVersion": "1.0", "name": "add", "retryPolicy": "unsafe", "mode": "unary"},
-            ]}]}),
+            frame::DISCOVER => {
+                let mut script = script.lock().unwrap();
+                script.discoveries += 1;
+                if script.failing_discoveries > 0 {
+                    script.failing_discoveries -= 1;
+                    let body = json!({"requestId": request.text("requestId"), "status": "error",
+                        "error": {"code": "DEADLINE_EXCEEDED", "execution": "not_started"}});
+                    Frame::new(frame::RESPONSE, body).write(&mut stream).unwrap();
+                    continue;
+                }
+                json!({"services": [{"serviceId": "memory", "name": "记忆", "capabilities": [
+                    {"capabilityId": "add", "capabilityVersion": "1.0", "name": "add", "retryPolicy": "unsafe", "mode": "unary"},
+                ]}]})
+            }
             frame::CALL => {
                 let mut script = script.lock().unwrap();
                 script.calls += 1;
@@ -254,6 +268,58 @@ fn an_allowed_agent_has_its_tools_from_the_start_and_may_carry_a_configured_name
     let mut agent = Agent::with(&runtime.endpoint, Some("My Agent"));
     assert_eq!(agent.tools(), ["memory__add"]);
     assert_eq!(runtime.presented()[0]["name"], "My Agent");
+}
+
+#[test]
+fn services_that_cannot_be_listed_at_first_appear_by_themselves() {
+    let runtime = Runtime::new(json!({"status": "allowed"}));
+    runtime.script.lock().unwrap().failing_discoveries = 3;
+    let mut agent = Agent::new(&runtime);
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    let (message, error) = agent.call("runtime_access", json!({}));
+    assert!(message.contains("读不到服务列表") && !error, "{message}");
+
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["memory__add"]);
+    assert!(agent.call("runtime_access", json!({})).0.contains("已经连接"));
+    assert!(!agent.call("memory__add", json!({})).1);
+    agent.assert_quiet(Duration::from_millis(2500));
+    assert_eq!(runtime.presented().len(), 1, "the connection was never the problem");
+}
+
+#[test]
+fn services_that_stay_unreadable_are_asked_for_less_and_less_often() {
+    let runtime = Runtime::new(json!({"status": "allowed"}));
+    runtime.script.lock().unwrap().failing_discoveries = u32::MAX;
+    let mut agent = Agent::new(&runtime);
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    agent.assert_quiet(Duration::from_millis(4500));
+    // The list of the client, then after one and after three seconds.
+    assert_eq!(runtime.script.lock().unwrap().discoveries, 3);
+    // The client reads the list itself before the next attempt, so there is nothing to tell it.
+    runtime.script.lock().unwrap().failing_discoveries = 0;
+    assert_eq!(agent.tools(), ["memory__add"]);
+    agent.assert_quiet(Duration::from_millis(3500));
+}
+
+#[test]
+fn many_questions_at_once_lead_to_few_attempts() {
+    let runtime = Runtime::new(pending("121212"));
+    let mut agent = Agent::new(&runtime);
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    for id in 100..120 {
+        agent.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "runtime_access"}}));
+    }
+    for _ in 100..120 {
+        let line = agent.lines.recv_timeout(SOON).unwrap();
+        assert!(
+            line["result"]["content"][0]["text"].as_str().unwrap().contains("121 212"),
+            "{line}"
+        );
+    }
+    assert!(runtime.presented().len() <= 3, "{}", runtime.presented().len());
 }
 
 #[test]
