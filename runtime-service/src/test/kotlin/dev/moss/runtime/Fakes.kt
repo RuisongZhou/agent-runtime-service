@@ -52,6 +52,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -270,7 +271,8 @@ class TestClient(private val harness: Harness, val caller: Caller) {
     val channel = RecordingChannel()
     val connection: ClientConnection = (harness.core.connect(Hello(listOf("1"), "test"), caller, channel) as RuntimeCore.ConnectResult.Connected).connection
 
-    fun send(operation: Operation, session: String? = null, timeoutMillis: Long = 5_000, fields: String): String {
+    /** [onDecode] runs when the Runtime starts to read the request. */
+    fun send(operation: Operation, session: String? = null, timeoutMillis: Long = 5_000, fields: String, onDecode: (() -> Unit)? = null): String {
         val requestId = "req-${COUNTER.incrementAndGet()}"
         val message = buildJsonObject {
             put("requestId", requestId)
@@ -279,7 +281,12 @@ class TestClient(private val harness: Harness, val caller: Caller) {
             session?.let { put("sessionId", it) }
             Json.parseToJsonElement(fields).jsonObject.forEach { (key, value) -> put(key, value) }
         }
-        harness.core.submit(connection, operation, message)
+        harness.core.submit(connection, operation, if (onDecode == null) message else JsonObject(object : Map<String, JsonElement> by message {
+            override fun get(key: String): JsonElement? {
+                if (key == "requestId") onDecode()
+                return message[key]
+            }
+        }))
         return requestId
     }
 

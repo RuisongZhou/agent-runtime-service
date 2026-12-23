@@ -175,6 +175,8 @@ class RuntimeCore(
             router.onConnectionClosed(connection)
             events.closeConnection(connection)
         }
+        // Lets go of requests that wait. One that is still on its way here does so in its own run.
+        connection.lane.execute { handleWaiting(connection) }
     }
 
     /**
@@ -228,7 +230,16 @@ class RuntimeCore(
             return
         }
         connection.lane.execute {
-            connection.waiting.addLast { decoded(connection, decode) { handle(connection, it, permit) } }
+            // Read before the catalog is looked at, because that may become outdated while reading.
+            var waits = false
+            try {
+                decoded(connection, decode) { request ->
+                    connection.waiting.addLast { handle(connection, request, permit) }
+                    waits = true
+                }
+            } finally {
+                if (!waits) connection.unread.decrementAndGet()
+            }
             handleWaiting(connection)
         }
     }
@@ -240,6 +251,11 @@ class RuntimeCore(
     private fun handleWaiting(connection: ClientConnection) {
         while (connection.waiting.isNotEmpty()) {
             if (!recovered || !connection.catalogCurrent || catalog.trustRefreshPending) {
+                if (!connection.open) {
+                    connection.unread.addAndGet(-connection.waiting.size)
+                    connection.waiting.clear()
+                    return
+                }
                 // Nothing is answered from an outdated catalog or before old holds are known.
                 catalog.afterRefresh { connection.lane.execute { handleWaiting(connection) } }
                 return

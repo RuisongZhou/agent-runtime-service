@@ -202,6 +202,87 @@ class RequestOrderTest {
     }
 
     @Test
+    fun aServiceThatLosesItsTrustWhileARequestIsReadIsNotReachedAnyMore() {
+        for ((operation, fields) in listOf(
+            Operation.CANCEL to """{"jobRef":{"serviceId":"svc","jobId":"j1"}}""", Operation.GET_HEALTH to """{"serviceId":"svc"}""",
+        )) Harness(service).use { harness ->
+            val client = harness.ready()
+            client.call("svc", "read").let { service.next().complete(); client.answer(it) }
+            val reading = CountDownLatch(1)
+            val goOn = CountDownLatch(1)
+            val request = client.send(operation, onDecode = { reading.countDown(); goOn.await() }, fields = fields)
+            assertTrue(reading.await(3, TimeUnit.SECONDS))
+            val refresh = harness.Refresh { harness.setTrusted(service, false) }
+            assertTrue(harness.core.catalog.trustRefreshPending)
+            goOn.countDown()
+            client.settle()
+            refresh.resume()
+            val answer = client.answer(request)
+            assertEquals("$operation: $answer", "CAPABILITY_UNAVAILABLE" to "not_started", answer.code() to answer.execution())
+            assertTrue("$operation", service.cancels.isEmpty())
+        }
+    }
+
+    @Test
+    fun unusableRequestsAreRefusedAtOnceAndTakeNoPlaceOfOthers(): Unit =
+        Harness(service, config = RuntimeConfig(maxUnreadPerConnection = 4)).use { harness ->
+            val client = harness.ready()
+            val refresh = harness.Refresh()
+            repeat(6) {
+                assertEquals("INVALID_REQUEST", client.answer(client.send(Operation.CALL, fields = """{"serviceId":"svc"}""")).code())
+                client.send(Operation.CALL, onDecode = { error("a defect") }, fields = "{}")
+                client.settle()
+            }
+            assertEquals(0, client.connection.unread.get())
+            val calls = List(4) { client.call("missing", "read") }
+            client.settle()
+            assertEquals("the others still wait", 4, client.connection.unread.get())
+            refresh.resume()
+            for (call in calls) assertEquals("CAPABILITY_UNAVAILABLE", client.answer(call).code())
+        }
+
+    @Test
+    fun aConnectionThatEndsLetsGoOfItsWaitingRequestsBeforeTheRefreshEnds(): Unit = Harness(service).use { harness ->
+        val client = harness.ready()
+        val refresh = harness.Refresh()
+        val call = client.call("svc", "read")
+        repeat(3) { client.call("svc", "read") }
+        client.cancel(call)
+        client.settle()
+        assertEquals(5, client.connection.unread.get())
+        client.close()
+        client.settle()
+        assertEquals(0 to 0, client.connection.unread.get() to client.connection.waiting.size)
+        refresh.resume()
+    }
+
+    /** The connection was open when the request arrived, and has ended by the time the request is in line. */
+    @Test
+    fun aRequestThatIsQueuedAfterItsConnectionEndedIsLetGo() {
+        for (waits in listOf(true, false)) {
+            var onArrival = {}
+            val policy = object : CallerPolicy by CallerPolicy.ADMITTED {
+                override fun permit(caller: Caller) = super.permit(caller).also { onArrival() }
+            }
+            Harness(service, policy = policy).use { harness ->
+                val client = harness.ready()
+                val refresh = if (waits) harness.Refresh() else null
+                onArrival = { onArrival = {}; client.close(); client.settle() }
+                client.call("svc", "read")
+                client.settle()
+                assertEquals(0 to 0, client.connection.unread.get() to client.connection.waiting.size)
+                refresh?.resume()
+                val other = harness.ready(name = "other")
+                val next = other.call("svc", "read")
+                assertEquals("waits=$waits", next, service.next().also { it.complete() }.request.requestId)
+                other.answer(next)
+                assertTrue(service.invocations.isEmpty())
+                assertTrue(harness.core.dump().contains("connections=1 calls=0"))
+            }
+        }
+    }
+
+    @Test
     fun aRequestThatBreaksDoesNotStopTheOnesBehindIt() {
         val policy = CallerPolicy { _, operation, _, _ -> check(operation != Operation.GET_HEALTH) { "a defect" }; true }
         Harness(service, policy = policy).use { harness ->

@@ -38,7 +38,7 @@ class ClientConnection(
     /** Requests that arrived and were not handled yet. */
     val unread = AtomicInteger()
 
-    /** The unread requests that [lane] has reached, in order. They stay here while the catalog is refreshed. Only touched on [lane]. */
+    /** The usable requests that [lane] has read, in order. They stay here while the catalog is refreshed. Only touched on [lane]. */
     val waiting = ArrayDeque<() -> Unit>()
 
     /** Control operations in progress, counted apart from calls. */
