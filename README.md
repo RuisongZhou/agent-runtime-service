@@ -408,6 +408,8 @@ guest-bridge --accept vsock:any:7100    # 等待宿主连接，AVF 使用这种�
 
 工具名由 `serviceId` 和 `capabilityId` 组成，例如 `demo_greeter__text_greet`。每个 Agent 的 `--session` 必须不同。
 
+对声明为 `safe` 的能力，调用方应在首次调用前保存幂等键，通过 `tools/call` 的 `params._meta["dev.moss.runtime/idempotencyKey"]` 传入。遇到结果不明时，保留原会话、项目、参数和幂等键重试。省略时适配器会生成键并在结果的 `_meta` 中返回，丢失整个响应后调用方就无法取回这个键。
+
 需要用其他语言接入时，按[协议文档](contract/wire/README.md)实现即可。
 
 ## 返回结果与重试
@@ -534,6 +536,10 @@ adb shell settings delete global agent_runtime_trusted_signers         # 撤销�
 ### 接入虚拟机
 
 管理虚拟机的系统组件负责建立 vsock 连接，再通过 [`IGuestChannels.attach(guestId, channel)`](contract/src/main/aidl/dev/moss/runtime/api/IGuestChannels.aidl) 交给 Runtime。虚拟机运行期间要保持绑定。Runtime 不创建虚拟机，也不自己打开 vsock。
+
+在禁止启动子进程的 Microdroid 载荷中，可把 `runtime-mcp` 作为 Rust 库链接进载荷。每个会话用一个独立线程运行 `runtime_mcp::serve(input, output, endpoint, context, timeout)`，传入两条单向管道的读端和写端、Bridge 地址、含会话和项目 ID 的 `Context` 及调用超时。请求和响应均为每行一条 JSON-RPC 消息，与命令行的标准输入输出共用实现。关闭输入结束会话，已派发的请求仍可完成。
+
+没有可写目录时，Linux 和 Android 客体中的 Bridge 可用 `unix-abstract:agent-runtime` 监听本机客户端。抽象套接字没有文件权限保护，仅用于同一信任域内的进程。Bridge 与宿主之间仍走 vsock。
 
 `host-gateway` 只用于开发。它依赖的本地套接字在正式版中是关闭的，由 `guest_gateway_socket` 控制。
 

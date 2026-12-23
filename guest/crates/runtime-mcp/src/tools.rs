@@ -110,14 +110,13 @@ fn description(service: &Value, capability: &Value) -> String {
     if let Some(resource) = capability["exclusiveResource"].as_str() {
         parts.push(format!("Uses {resource} exclusively."));
     }
-    parts.push(
-        match capability["retryPolicy"].as_str() {
-            Some("read_only") => "If the result is unknown, it can be repeated.",
-            Some("safe") => "If the result is unknown, repeat it with the same arguments and idempotency key.",
-            _ => "If the result is unknown, check the current state before trying again.",
-        }
-        .to_owned(),
-    );
+    parts.push(match capability["retryPolicy"].as_str() {
+        Some("read_only") => "If the result is unknown, it can be repeated.".to_owned(),
+        Some("safe") => format!(
+            r#"For retries, set params._meta["{KEY_META}"] before the first call. If the result is unknown, reuse that key and the same arguments."#
+        ),
+        _ => "If the result is unknown, check the current state before trying again.".to_owned(),
+    });
     parts.join(" ")
 }
 
@@ -163,6 +162,7 @@ mod tests {
         assert_eq!(catalog.targets["svc__text_read_v1"].version, "1.0");
         assert_eq!(catalog.targets["svc__text_read_2"].capability, "text_read");
         assert!(catalog.targets["svc__text_read_2"].keyed);
+        assert!(catalog.tools[2]["description"].as_str().unwrap().contains(KEY_META));
         assert_eq!(catalog.tools[0]["inputSchema"]["required"], json!(["a"]));
         assert_eq!(catalog.tools[0]["annotations"]["readOnlyHint"], true);
     }
