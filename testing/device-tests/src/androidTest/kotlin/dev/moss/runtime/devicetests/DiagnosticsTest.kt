@@ -13,39 +13,44 @@ import dev.moss.runtime.contract.ContractNames
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class DiagnosticsTest {
-    private val context = Device.context
-    private val intent = Intent().setClassName(RUNTIME, ContractNames.DIAGNOSTICS_COMPONENT)
-
-    private fun observe(block: (CompletableFuture<IRuntimeDiagnostics>) -> Unit) {
-        val result = CompletableFuture<IRuntimeDiagnostics>()
-        val connection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName, service: IBinder) {
-                result.complete(IRuntimeDiagnostics.Stub.asInterface(service))
-            }
-            override fun onServiceDisconnected(name: ComponentName) = Unit
+internal fun observeDiagnostics(block: (CompletableFuture<IRuntimeDiagnostics>) -> Unit) {
+    val context = Device.context
+    val intent = Intent().setClassName(RUNTIME, ContractNames.DIAGNOSTICS_COMPONENT)
+    val result = CompletableFuture<IRuntimeDiagnostics>()
+    val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            result.complete(IRuntimeDiagnostics.Stub.asInterface(service))
         }
-        try {
-            context.bindService(intent, connection, Context.BIND_WAIVE_PRIORITY or Context.BIND_NOT_FOREGROUND)
-            block(result)
-        } finally {
-            context.unbindService(connection)
-        }
+        override fun onServiceDisconnected(name: ComponentName) = Unit
     }
+    try {
+        context.bindService(intent, connection, Context.BIND_WAIVE_PRIORITY or Context.BIND_NOT_FOREGROUND)
+        block(result)
+    } finally {
+        context.unbindService(connection)
+    }
+}
 
+class DiagnosticsTest {
     @Test
     fun observationDoesNotStartRuntime() {
         Device.shell("am force-stop $RUNTIME")
-        observe { result ->
+        observeDiagnostics { result ->
             Thread.sleep(1500)
             assertFalse(result.isDone)
             assertNull(Device.pid(RUNTIME))
+            TestApp().use { app ->
+                val reader = result.get(5, TimeUnit.SECONDS)
+                val snapshot = json(checkNotNull(reader.getSnapshot(1)))
+                assertEquals(app.welcome.instanceId, snapshot.text("instanceId"))
+            }
         }
     }
 
@@ -54,7 +59,7 @@ class DiagnosticsTest {
         CleanDevice.prepare("alpha", "broken")
         TestApp().use { app ->
             app.services(refresh = true)
-            observe { future ->
+            observeDiagnostics { future ->
                 val reader = future.get(5, TimeUnit.SECONDS)
                 assertNull(reader.getSnapshot(999))
                 fun snapshot() = checkNotNull(reader.getSnapshot(1))
@@ -73,8 +78,10 @@ class DiagnosticsTest {
                     val millis = InstrumentationRegistry.getArguments().getString("consoleCallMillis")?.toLong() ?: 1500L
                     val pending = guest.start("alpha", "session.act", """{"millis":$millis}""", session = "private-session", timeout = 60000)
                     eventually("active call with a confirmed hold") {
-                        val status = snapshot()
-                        status.contains("confirmed") && status.contains("dispatched")
+                        val status = json(snapshot())
+                        val holds = status.getValue("systemUi").jsonObject.getValue("holds").jsonArray
+                        holds.any { it.jsonObject.text("confirmed") == "true" } &&
+                            status.getValue("calls").jsonArray.any { it.jsonObject.text("phase") == "dispatched" }
                     }
                     val active = snapshot()
                     assertTrue(active.contains("dispatched"))
