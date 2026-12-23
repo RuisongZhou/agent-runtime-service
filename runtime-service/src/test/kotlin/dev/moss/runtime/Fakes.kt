@@ -49,6 +49,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.Json
@@ -408,6 +409,23 @@ class Harness(
             publish()
             end.countDown()
         }
+    }
+
+    private val threads = RuntimeCore::class.java.getDeclaredField("threads").apply { isAccessible = true }.get(core) as RuntimeThreads
+
+    private val requestThreads = threads.calls as ThreadPoolExecutor
+    private val timerThread = RuntimeThreads::class.java.getDeclaredField("timers").apply { isAccessible = true }.get(threads) as ThreadPoolExecutor
+
+    /** Tasks that a timer starts later. */
+    fun timers(): Int = timerThread.queue.size
+
+    /** How many more connections can queue for a request thread. */
+    fun requestPlaces(): Int = requestThreads.queue.remainingCapacity()
+
+    /** The part of the end of the Runtime that a refresh can still run into. */
+    fun stopRequestsAndTimers() {
+        requestThreads.shutdownNow()
+        timerThread.shutdownNow()
     }
 
     override fun close() = core.close()
