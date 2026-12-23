@@ -210,7 +210,7 @@ class RuntimeCore(
     }
 
     private fun handle(connection: ClientConnection, request: RuntimeRequest) {
-        if (!recovered || !connection.catalogCurrent) {
+        if (!recovered || !connection.catalogCurrent || catalog.trustRefreshPending) {
             // Nothing is answered from an outdated catalog or before old holds are known.
             catalog.afterRefresh { connection.lane.execute { handle(connection, request) } }
             return
@@ -379,8 +379,8 @@ class RuntimeCore(
 
     /** The binding of an entry that is still in the catalog. An outdated entry has none. */
     private fun bindingOf(entry: CatalogEntry): ServiceBinding? = synchronized(bindings) {
-        bindings[entry.serviceId]?.takeIf { it.entry == entry }?.let { return it }
         if (catalog.snapshot.entries[entry.serviceId] != entry) return null
+        bindings[entry.serviceId]?.takeIf { it.entry == entry }?.let { return it }
         ServiceBinding(entry, platform.binder, threads, config, telemetry, generations, processes, { platform.scanner.isCurrent(it.identity) }, bindingEvents)
             .also { bindings[entry.serviceId] = it }
     }

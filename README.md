@@ -506,7 +506,7 @@ Runtime 按系统应用设计，预装到系统镜像后 `android:persistent` �
 | 只读状态页 | 只申请 `dev.moss.runtime.permission.DIAGNOSTICS`，需要同签名或系统特权授权 |
 | 管理虚拟机的系统组件 | 权限 `dev.moss.runtime.permission.MANAGE_GUESTS`，要求同上 |
 
-要信任其他证书签名的 Service，把证书的 SHA-256 加到 [`config.xml`](runtime-service/src/main/res/values/config.xml)，然后重新构建 Runtime：
+Runtime 始终信任与自身同签名的 Service。要固定信任其他发布者，把签名证书的 SHA-256 写入 [`config.xml`](runtime-service/src/main/res/values/config.xml) 的静态列表，然后重新构建 Runtime。
 
 ```xml
 <string-array name="trusted_service_signers">
@@ -515,8 +515,21 @@ Runtime 按系统应用设计，预装到系统镜像后 `android:persistent` �
 ```
 
 ```sh
-apksigner verify --print-certs my-service.apk    # 查看证书的 SHA-256
+apksigner verify --print-certs my-service.apk    # 取 certificate SHA-256 digest，不要用公钥摘要
 ```
+
+调试版还会读取 `Settings.Global` 中的 `agent_runtime_trusted_signers`。正式版默认关闭 `dynamic_service_signers`，不读取也不监听这一项。只有具备 `WRITE_SECURE_SETTINGS` 权限的 shell 或系统组件才能修改。信任按证书生效，同一证书签名的所有 Service 都会通过签名检查。
+
+先查看已有设置。每次 `put` 都会替换整个动态列表，多个摘要用英文逗号分隔。下面用 `CERT_A` 和 `CERT_B` 表示已核实的证书摘要，每个摘要为 64 位十六进制数，也可用冒号分隔各字节。格式错误的项会被忽略并记入日志。
+
+```sh
+adb shell settings get global agent_runtime_trusted_signers
+adb shell settings put global agent_runtime_trusted_signers "$CERT_A,$CERT_B"
+adb shell settings put global agent_runtime_trusted_signers "$CERT_A"  # 仅撤销 B
+adb shell settings delete global agent_runtime_trusted_signers         # 撤销全部动态信任
+```
+
+设置变化后 Runtime 自动重扫，无需重装或重启。仍与 Runtime 同签名或在静态列表中的 Service 不受撤销影响。失去信任的 Service 会从目录移除并解绑，新调用被拒绝。已发出且尚未收到答复的调用返回 `SERVICE_DISCONNECTED`，执行结果未知。解绑不会终止对方进程。若它仍可能占用 `system.ui`，Runtime 保留未确认的占用，拒绝冲突请求，直到重新授信后核对占用，或确认进程结束后按原有规则释放。
 
 ### 接入虚拟机
 
@@ -547,7 +560,7 @@ adb install -r runtime-console/build/outputs/apk/debug/runtime-console-debug.apk
 adb shell am start -n dev.moss.runtime.console/.ConsoleActivity
 ```
 
-只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=4` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=5` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建并按上表签名授权。
+只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=4` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=6` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建并按上表签名授权。
 
 窗口可见时每秒读取一次。运行时长从当前核心实例创建算起，前台服务状态单独显示。页面列出已发现的 Service、能力版本、接入失败原因、进行中的调用、`system.ui` 占用及虚拟机通道。健康状态取自当前绑定上最近一次业务客户端的健康查询，断开后清空。尚未检查的服务不会因查看页面而被唤醒。虚拟机连接按 Guest 通道统计，无法据此判断虚拟机是否开机。
 

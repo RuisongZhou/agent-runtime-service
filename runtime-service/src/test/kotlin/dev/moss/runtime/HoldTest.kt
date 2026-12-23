@@ -316,6 +316,22 @@ class HoldTest {
     private val impatient = patient.copy(holdReleaseMillis = 400)
 
     @Test
+    fun aRevokedLiveServiceKeepsItsUnconfirmedHoldUntilTrustedAgain(): Unit = Harness(first, second).use { harness ->
+        val client = harness.guest()
+        harness.occupy(client, first)
+        val oldControl = first.control!!
+        harness.setTrusted(first, false)
+        eventually("revoked Service is suspended") { harness.core.dump().contains("suspended first") }
+        oldControl.onResourceReleased(harness.store.saved.single().holdId)
+        eventually("old release was ignored") { harness.core.dump().contains("hold_release_ignored") }
+        assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+        assertEquals(1, first.binds.get())
+        harness.setTrusted(first, true)
+        eventually("a new binding confirmed the empty snapshot") { harness.store.saved.isEmpty() }
+        assertTrue(obtains(client, second))
+    }
+
+    @Test
     fun anUninstalledServiceLosesItsHoldAsSoonAsItsProcessEnded(): Unit = Harness(first, second, config = patient).use { harness ->
         val client = harness.guest()
         harness.occupy(client, first)

@@ -3,6 +3,7 @@ package dev.moss.runtime
 import dev.moss.runtime.catalog.CatalogIssue
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.contract.toSpi
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -47,6 +48,47 @@ class CatalogTest {
             harness.uninstall(newer)
             assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("svc", "read")).code())
             assertTrue(client.discover().serviceIds().isEmpty())
+        }
+    }
+
+    @Test
+    fun revocationClosesOnlyTheAffectedBindingAndBlocksNewCallsDuringRefresh() {
+        val changing = FakeService("changing", capability("read"))
+        val stable = FakeService("stable", capability("read"))
+        Harness(changing, stable).use { harness ->
+            val client = harness.local()
+            val other = client.call("stable", "read")
+            val unaffected = stable.next()
+            val request = client.call("changing", "read")
+            val late = changing.next()
+            val gate = CountDownLatch(1)
+            harness.core.catalog.afterRefresh { gate.await(3, TimeUnit.SECONDS) }
+            val blocked = try {
+                harness.setTrusted(changing, false)
+                val pending = client.call("changing", "read")
+                val drained = CountDownLatch(1)
+                client.connection.lane.execute { drained.countDown() }
+                assertTrue(drained.await(2, TimeUnit.SECONDS))
+                assertEquals(1, changing.invokeCount.get())
+                pending
+            } finally {
+                gate.countDown()
+            }
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(blocked).code())
+            assertEquals("SERVICE_DISCONNECTED", client.answer(request).code())
+            assertEquals(listOf("stable"), client.discover().serviceIds())
+            assertEquals("CAPABILITY_UNAVAILABLE", client.health("changing").code())
+            assertEquals(1, changing.unbinds.get())
+            assertEquals(0, stable.unbinds.get())
+            late.complete()
+            unaffected.complete()
+            assertEquals("ok", client.answer(other).status())
+
+            harness.setTrusted(changing, true)
+            val again = client.call("changing", "read")
+            changing.next().complete()
+            assertEquals("ok", client.answer(again).status())
+            assertEquals(2, changing.binds.get())
         }
     }
 

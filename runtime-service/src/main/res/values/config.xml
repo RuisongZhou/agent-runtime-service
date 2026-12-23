@@ -5,6 +5,7 @@
     <!-- SHA-256 of additional certificates whose Services are trusted. Services signed like the
          Runtime are always trusted. A deployment overlays this list. -->
     <string-array name="trusted_service_signers" />
+    <bool name="dynamic_service_signers">false</bool>
 
     <!-- Abstract local socket for root or system gateways that relay guest streams. Deployments that
          hand over streams through GuestChannelService leave it off. -->

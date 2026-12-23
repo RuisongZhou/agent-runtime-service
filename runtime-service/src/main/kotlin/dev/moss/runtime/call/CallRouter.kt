@@ -168,9 +168,6 @@ class CallRouter(
         bound.missing[capability.id to capability.version]?.let {
             return refuse(invocation, ErrorCodes.CAPABILITY_UNAVAILABLE, it)
         }
-        if (catalog.snapshot.entries[entry.serviceId] != entry || catalog.isSuspended(entry.identity.packageName)) {
-            return route(invocation, rebindsLeft = 0)
-        }
         val resource = capability.exclusiveResource
         val holder = if (resource != null) holderOf(invocation) else null
         synchronized(invocation) {
@@ -189,6 +186,11 @@ class CallRouter(
                     is AcquireResult.Refused -> return refuseResource(invocation, resource, acquired)
                     is AcquireResult.Granted -> invocation.holdId = acquired.holdId
                 }
+            }
+            if (catalog.isSuspended(entry.identity.packageName) || bindingOf(entry)?.boundOrNull() !== bound) {
+                invocation.holdId?.let(holds::withdraw)
+                invocation.holdId = null
+                return route(invocation, rebindsLeft = 0)
             }
             invocation.phase = Invocation.Phase.DISPATCHED
             invocation.bound = bound
@@ -515,8 +517,10 @@ class CallRouter(
     }
 
     private fun sendCancel(bound: BoundService, request: CancelRequest, callback: ICancelCallback): Boolean = try {
-        bound.service.cancel(request, callback)
-        true
+        if (bindingOf(bound.entry)?.boundOrNull() !== bound) false else {
+            bound.service.cancel(request, callback)
+            true
+        }
     } catch (e: RemoteException) {
         telemetry.event("cancel_not_delivered", "service" to bound.entry.serviceId, "request" to request.requestId)
         false

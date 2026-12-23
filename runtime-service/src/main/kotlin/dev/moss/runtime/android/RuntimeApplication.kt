@@ -4,7 +4,9 @@ import android.app.Application
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
+import android.database.ContentObserver
 import android.os.Binder
+import android.os.Handler
 import android.os.IBinder
 import android.provider.Settings
 import android.util.Log
@@ -36,7 +38,8 @@ open class RuntimeApplication : Application() {
         super.onCreate()
         val telemetry = Telemetry { line, error -> if (error == null) Log.i(TAG, line) else Log.e(TAG, line, error) }
         val config = RuntimeConfig()
-        val trust = SignerTrust(this, resources.getStringArray(R.array.trusted_service_signers).asList())
+        val dynamic = if (resources.getBoolean(R.bool.dynamic_service_signers)) observeSigners(telemetry) else null
+        val trust = SignerTrust(resources.getStringArray(R.array.trusted_service_signers).asList(), dynamic, telemetry)
         val bindCallbacks = Executors.newSingleThreadExecutor { Thread(it, "runtime-bind").apply { isDaemon = true } }
         core = RuntimeCore(
             RuntimePlatform(
@@ -58,10 +61,24 @@ open class RuntimeApplication : Application() {
 
     protected open fun onPackageChanged(packageName: String) = core.catalog.refreshPackage(packageName)
 
+    private fun observeSigners(telemetry: Telemetry): (() -> String?)? {
+        val observer = object : ContentObserver(Handler(mainLooper)) {
+            override fun onChange(selfChange: Boolean) = core.catalog.refreshAll(trustChanged = true)
+        }
+        try {
+            contentResolver.registerContentObserver(Settings.Global.getUriFor(TRUSTED_SIGNERS), false, observer)
+        } catch (error: SecurityException) {
+            telemetry.failure("signer_setting_observe", error)
+            return null
+        }
+        return { Settings.Global.getString(contentResolver, TRUSTED_SIGNERS) }
+    }
+
     /** Changes with every boot, which is what invalidates holds of the previous one. */
     private fun bootMarker(): String = "boot-${Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, 0)}"
 
     private companion object {
+        const val TRUSTED_SIGNERS = "agent_runtime_trusted_signers"
         const val TAG = "AgentRuntime"
         const val GUEST_SOCKET = "dev.moss.runtime.guest"
     }

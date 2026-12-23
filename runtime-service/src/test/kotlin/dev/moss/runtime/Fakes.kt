@@ -81,6 +81,7 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
 
     var versionCode = 1L
     val binds = AtomicInteger()
+    val unbinds = AtomicInteger()
     val invocations: BlockingQueue<Received> = LinkedBlockingQueue()
     val invokeCount = AtomicInteger()
 
@@ -310,12 +311,13 @@ class Harness(
     private val scanner = object : PackageScanner {
         override fun scanAll() = (installed.keys + rejected.keys).flatMap(::scanPackage)
         override fun scanPackage(packageName: String): List<Candidate> =
-            listOfNotNull(installed[packageName]?.let { Candidate.Valid(it.entry()) }, rejected[packageName]?.let { Candidate.Rejected(it) })
+            listOfNotNull(rejected[packageName]?.let { Candidate.Rejected(it) } ?: installed[packageName]?.let { Candidate.Valid(it.entry()) })
 
         override fun isInstalled(packageName: String) = 
             installed.containsKey(packageName) || rejected.containsKey(packageName) || packageName in disabled
 
-        override fun isCurrent(identity: ComponentIdentity) = installed[identity.packageName]?.entry()?.identity == identity
+        override fun isCurrent(identity: ComponentIdentity) =
+            !rejected.containsKey(identity.packageName) && installed[identity.packageName]?.entry()?.identity == identity
     }
 
     private val binder = object : ServiceBinder {
@@ -325,7 +327,7 @@ class Harness(
             if (service.dead) return null
             service.listener = listener
             Thread { service.connectGate?.await(); service.runningProcess().let { listener.onConnected(service.connect(it), it) } }.start()
-            return AutoCloseable { }
+            return AutoCloseable { service.unbinds.incrementAndGet() }
         }
     }
 
@@ -339,6 +341,13 @@ class Harness(
     fun install(service: FakeService) {
         installed[service.packageName] = service
         core.catalog.refreshPackage(service.packageName)
+    }
+
+    fun setTrusted(service: FakeService, trusted: Boolean) {
+        val name = service.packageName
+        if (trusted) rejected.remove(name)
+        else rejected[name] = CatalogIssue(name, "Service", null, null, CatalogIssue.Code.UNTRUSTED, "the signer is not trusted")
+        core.catalog.refreshAll(trustChanged = true)
     }
 
     /** The system ends the process, but possibly after the package change became visible. */

@@ -33,6 +33,10 @@ class Catalog(
     private val queued = HashSet<String>()
     private var fullRefreshQueued = false
 
+    @Volatile
+    var trustRefreshPending = false
+        private set
+
     /** Entries whose running Service contradicted the static declaration, until the package changes or a full rescan. */
     private val conflicts = HashMap<ComponentIdentity, String>()
 
@@ -46,7 +50,7 @@ class Catalog(
     /** Invoked on [executor] after a new snapshot was published. */
     var onChange: (Change) -> Unit = {}
 
-    fun isSuspended(packageName: String): Boolean = synchronized(lock) { packageName in suspended }
+    fun isSuspended(packageName: String): Boolean = synchronized(lock) { trustRefreshPending || packageName in suspended }
 
     fun ageMillis(): Long = refreshedAt?.let { (nanoTime() - it) / 1_000_000 } ?: Long.MAX_VALUE
 
@@ -76,19 +80,33 @@ class Catalog(
         }
     }
 
-    fun refreshAll() {
+    fun refreshAll(trustChanged: Boolean = false) {
         synchronized(lock) {
+            if (trustChanged) trustRefreshPending = true
             if (fullRefreshQueued) return
             fullRefreshQueued = true
         }
         executor.execute {
             synchronized(lock) { fullRefreshQueued = false }
-            timed("catalog_refresh_all") {
-                candidates.clear()
-                scanner.scanAll().groupByTo(LinkedHashMap()) { it.packageName }.let(candidates::putAll)
-                clearConflicts { true }
-                publish()
-                refreshedAt = nanoTime()
+            try {
+                timed("catalog_refresh_all") {
+                    val found = try {
+                        scanner.scanAll()
+                    } catch (error: RuntimeException) {
+                        if (!trustRefreshPending) throw error
+                        telemetry.failure("trust_rescan", error)
+                        snapshot.entries.values.filter { entry ->
+                            runCatching { scanner.isCurrent(entry.identity) }.getOrDefault(false)
+                        }.map { Candidate.Valid(it) }
+                    }
+                    candidates.clear()
+                    found.groupByTo(LinkedHashMap()) { it.packageName }.let(candidates::putAll)
+                    clearConflicts { true }
+                    publish()
+                    refreshedAt = nanoTime()
+                }
+            } finally {
+                synchronized(lock) { if (!fullRefreshQueued) trustRefreshPending = false }
             }
         }
     }
