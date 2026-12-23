@@ -14,11 +14,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ["alpha", "alphaNext", "beta", "raw", "duplicate", "broken", "futureSpi", "untrusted", "exposed", "liar"]
 RUNTIME = "dev.moss.runtime"
-RUNNER = "dev.moss.runtime.devicetests.test/androidx.test.runner.AndroidJUnitRunner"
+TEST_APP = "dev.moss.runtime.devicetests.test"
+RUNNER = f"{TEST_APP}/androidx.test.runner.AndroidJUnitRunner"
 REMOTE = "/data/local/tmp/ars"
 # Package prefixes the Runtime APK may contain: itself, the contract and general-purpose libraries.
 ALLOWED_CLASSES = ("dev.moss.runtime.", "kotlin.", "kotlinx.serialization.", "org.intellij.lang.annotations.", "org.jetbrains.annotations.")
@@ -86,7 +88,12 @@ def install():
     report = [check_runtime_apk(output("runtime-service") / "release/runtime-service-release-unsigned.apk")]
     # The Runtime defines the permissions, so it goes first.
     adb("install", "-r", "-d", runtime)
-    adb("install", "-r", "-d", output("testing/device-tests") / "androidTest/debug/device-tests-debug-androidTest.apk")
+    tests = output("testing/device-tests") / "androidTest/debug/device-tests-debug-androidTest.apk"
+    adb("install", "-r", "-d", tests)
+    with zipfile.ZipFile(tests) as apk:
+        if "lib/arm64-v8a/libavf_payload.so" in apk.namelist():
+            for permission in ("MANAGE_VIRTUAL_MACHINE", "USE_CUSTOM_VIRTUAL_MACHINE"):
+                adb("shell", "pm", "grant", TEST_APP, f"android.permission.{permission}", check=False)
     adb("shell", f"rm -rf {REMOTE} && mkdir -p {REMOTE}")
     with tempfile.TemporaryDirectory() as directory:
         for name in FIXTURES:
@@ -201,7 +208,7 @@ def main():
     measurements = None
     if options.measure:
         report += instrument("-e", "class", f"{package}.PerformanceTest")
-        measurements = json.loads(adb("shell", "run-as", f"{package}.test", "cat", "files/performance.json", check=False) or "{}")
+        measurements = json.loads(adb("shell", "run-as", TEST_APP, "cat", "files/performance.json", check=False) or "{}")
     elif options.filter:
         report += instrument("-e", "class", f"{package}.{options.filter}")
     else:
