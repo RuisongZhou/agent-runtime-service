@@ -135,7 +135,10 @@ class HoldReconciler(
     }
 
     private fun takeSnapshot(serviceId: String, binding: ServiceBinding, bound: BoundService, since: Long, last: Boolean) {
-        binding.lane.submit({ bound.service.resourceHolds }) { answer ->
+        binding.lane.submit({
+            check(binding.isCurrent(bound.generation))
+            bound.service.resourceHolds
+        }) { answer ->
             when {
                 answer is SyncLane.Outcome.Failed -> retry(serviceId, answer.reason, last)
                 !binding.isCurrent(bound.generation) -> retry(serviceId, "the binding was replaced", last)

@@ -182,14 +182,15 @@ class ServiceBinding(
         val eventLane = threads.serial(threads.events)
         val (control, eventCallback) = events.callbacks(entry, current, eventLane)
         lane.submit({
-            if (!isInstalled(entry)) {
+            if (!isCurrent(current) || !isInstalled(entry)) {
                 null
             } else {
                 val check = entry.declaration.compareWith(service.describe())
-                if (check is DescriptorCheck.Match) service.setRuntimeCallbacks(control, eventCallback)
+                if (check is DescriptorCheck.Match && isCurrent(current)) service.setRuntimeCallbacks(control, eventCallback)
                 check
             }
         }) { outcome ->
+            if (!isCurrent(current)) return@submit
             when (outcome) {
                 is SyncLane.Outcome.Failed -> fail(current, outcome.reason)
                 is SyncLane.Outcome.Done -> when (val check = outcome.value) {
@@ -276,7 +277,10 @@ class ServiceBinding(
     fun health(callback: (SyncLane.Outcome<ServiceHealth>) -> Unit) {
         val current = boundOrNull()
         if (current == null) callback(SyncLane.Outcome.Failed("the Service is not bound"))
-        else lane.submit({ current.service.health }) { outcome ->
+        else lane.submit({
+            check(isCurrent(current.generation))
+            current.service.health
+        }) { outcome ->
             synchronized(lock) {
                 if (bound === current) {
                     lastHealth = (outcome as? SyncLane.Outcome.Done)?.value

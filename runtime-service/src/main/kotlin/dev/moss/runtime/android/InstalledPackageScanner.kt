@@ -29,6 +29,7 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
     private var known = emptyMap<ComponentIdentity, Candidate>()
 
     override fun scanAll(): List<Candidate> {
+        if (trust.reload()) known = emptyMap()
         val fresh = LinkedHashMap<ComponentIdentity, Candidate>()
         val result = query(null).mapNotNull { scan(it, fresh) }
         known = fresh
@@ -40,7 +41,7 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
     override fun isCurrent(identity: ComponentIdentity): Boolean = try {
         // Fails when the component is disabled or gone.
         packages.getServiceInfo(ComponentName(identity.packageName, identity.className), PackageManager.ComponentInfoFlags.of(0))
-        identity == identityOf(packageInfo(identity.packageName), identity.className)
+        identity == identityOf(packageInfo(identity.packageName), identity.className) && isTrusted(identity.packageName)
     } catch (e: PackageManager.NameNotFoundException) {
         false
     }
@@ -71,11 +72,15 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
         return candidate
     }
 
+    private fun isTrusted(packageName: String): Boolean =
+        packages.checkSignatures(context.packageName, packageName) == PackageManager.SIGNATURE_MATCH ||
+            trust.matches { packages.hasSigningCertificate(packageName, it, PackageManager.CERT_INPUT_SHA256) }
+
     private fun validate(service: ServiceInfo, identity: ComponentIdentity): Candidate {
         fun reject(code: CatalogIssue.Code, reason: String, serviceId: String? = null) =
             Candidate.Rejected(CatalogIssue(identity.packageName, identity.className, serviceId, null, code, reason))
 
-        if (!trust.isTrusted(identity.packageName)) {
+        if (!isTrusted(identity.packageName)) {
             return reject(CatalogIssue.Code.UNTRUSTED, "the signer is not trusted")
         }
         if (!service.exported || service.permission != ContractNames.PERMISSION_BIND_AGENT_SERVICE) {
@@ -124,21 +129,5 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
         } catch (e: IOException) {
             throw DescriptorException("$path is not readable")
         }
-    }
-}
-
-/**
- * Trust by publisher, never by package name: the signer of the Runtime itself, or a certificate the
- * deployment manages. New Services from a trusted publisher need no change here.
- */
-class SignerTrust(private val context: Context, managedDigests: Collection<String>) {
-    private val managed = managedDigests.map { digest ->
-        digest.replace(":", "").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-    }
-
-    fun isTrusted(packageName: String): Boolean {
-        val packages = context.packageManager
-        return packages.checkSignatures(context.packageName, packageName) == PackageManager.SIGNATURE_MATCH ||
-            managed.any { packages.hasSigningCertificate(packageName, it, PackageManager.CERT_INPUT_SHA256) }
     }
 }
