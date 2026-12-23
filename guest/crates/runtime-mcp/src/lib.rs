@@ -27,13 +27,51 @@ struct Server {
     /// Set when the user has to allow this agent first. It then owns all attempts to connect.
     gate: Option<Arc<Gate>>,
     client: Mutex<Option<Client>>,
-    catalog: RwLock<Option<Catalog>>,
+    catalog: RwLock<Listing>,
     /// Whether the client knows tools of Services, which end with the access.
     listed: AtomicBool,
     /// Tool calls by JSON-RPC ID, for cancellation.
     running: Mutex<HashMap<String, Running>>,
     /// Progress tokens by request ID.
     progress: Mutex<HashMap<String, Value>>,
+}
+
+/// The catalog that calls are looked up in. Reading one takes several questions, so refreshes of the client
+/// and of the worker can overlap and end in any order.
+#[derive(Default)]
+struct Listing {
+    catalog: Option<Catalog>,
+    /// Refreshes are numbered as they begin. This is the latest one.
+    begun: u64,
+    /// The one `catalog` is from.
+    kept: u64,
+    /// This one and all before it may have seen what is no longer true. The revision of the catalog cannot
+    /// tell, because it stays the same when only the access of this agent changes.
+    outdated: u64,
+}
+
+impl Listing {
+    fn begin(&mut self) -> u64 {
+        self.begun += 1;
+        self.begun
+    }
+
+    /// The Services changed or belong to another connection.
+    fn discard(&mut self) {
+        self.catalog = None;
+        self.outdated = self.begun;
+    }
+
+    /// Returns what counts now, which is a later result if there is one. A later refresh that is still under
+    /// way changes nothing yet: it can fail, and the client may call at once what it was just given.
+    fn keep(&mut self, refresh: u64, catalog: Catalog) -> Catalog {
+        if refresh > self.kept && refresh > self.outdated {
+            self.kept = refresh;
+            self.catalog = Some(catalog.clone());
+            return catalog;
+        }
+        self.catalog.clone().unwrap_or(catalog)
+    }
 }
 
 /// A cancellation can arrive while the call is still being prepared on its own thread.
@@ -195,7 +233,7 @@ impl Server {
 
     fn handshake(self: &Arc<Self>, stream: Stream) -> Result<Client, ConnectError> {
         let (client, notices) = Client::open(stream, "runtime-mcp")?;
-        self.catalog.write().unwrap().take();
+        self.catalog.write().unwrap().discard();
         let server = Arc::downgrade(self);
         let source = client.clone();
         std::thread::spawn(move || {
@@ -208,7 +246,7 @@ impl Server {
     }
 
     fn tools_changed(&self) {
-        self.catalog.write().unwrap().take();
+        self.catalog.write().unwrap().discard();
         self.announce_tools();
     }
 
@@ -218,7 +256,7 @@ impl Server {
 
     /// The access ended. Without tools to take back, the client need not list them again.
     fn withdraw_tools(&self) {
-        self.catalog.write().unwrap().take();
+        self.catalog.write().unwrap().discard();
         if self.listed.swap(false, Ordering::Relaxed) {
             self.announce_tools();
         }
@@ -229,7 +267,7 @@ impl Server {
     fn available(self: &Arc<Self>, gate: &Arc<Gate>) -> Vec<Value> {
         gate.start(self);
         gate.wait_for_start();
-        let known = self.catalog.read().unwrap().clone();
+        let known = self.catalog.read().unwrap().catalog.clone();
         let services = self.refresh().ok().or(known.filter(|_| !gate.is_refused()));
         self.listed.store(services.is_some(), Ordering::Relaxed);
         if self.connected().is_some() {
@@ -280,6 +318,7 @@ impl Server {
     /// Reads the catalog service by service, because all schemas together can exceed one message.
     fn refresh(self: &Arc<Self>) -> Result<Catalog, (i32, String)> {
         let client = self.client()?;
+        let refresh = self.catalog.write().unwrap().begin();
         let list = |fields: Value| {
             let response = client.discover(fields, LIST_TIMEOUT);
             match response.result().and_then(|result| result["services"].as_array()) {
@@ -297,14 +336,13 @@ impl Server {
             )?);
         }
         let catalog = Catalog::from_services(&services);
-        *self.catalog.write().unwrap() = Some(catalog.clone());
-        Ok(catalog)
+        Ok(self.catalog.write().unwrap().keep(refresh, catalog))
     }
 
     fn target(self: &Arc<Self>, name: &str) -> Result<Target, (i32, String)> {
         // Reconnecting also drops a catalog that belongs to the previous connection.
         self.client()?;
-        let cached = self.catalog.read().unwrap().clone();
+        let cached = self.catalog.read().unwrap().catalog.clone();
         let catalog = match cached {
             Some(catalog) => catalog,
             None => self.refresh()?,

@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 
 const SOON: Duration = Duration::from_secs(8);
 
-#[derive(Default)]
 struct Script {
     /// Body of the next `pairResult`.
     answer: Value,
@@ -25,9 +24,32 @@ struct Script {
     /// How many of the next discoveries fail, and how many there were.
     failing_discoveries: u32,
     discoveries: u32,
+    /// Installed and allowed Services, each with the capability `add`.
+    services: Vec<&'static str>,
+    /// The details of this Service are not answered before [`Runtime::release`].
+    held: Option<&'static str>,
+    waiting: Vec<(TcpStream, Value)>,
     /// Ends the stream after the next call instead of answering it.
     drop_call: bool,
     streams: Vec<TcpStream>,
+}
+
+impl Script {
+    fn new(answer: Value) -> Self {
+        Self {
+            answer,
+            renewed: None,
+            presented: Vec::new(),
+            calls: 0,
+            failing_discoveries: 0,
+            discoveries: 0,
+            services: vec!["memory"],
+            held: None,
+            waiting: Vec::new(),
+            drop_call: false,
+            streams: Vec::new(),
+        }
+    }
 }
 
 struct Runtime {
@@ -39,10 +61,7 @@ impl Runtime {
     fn new(answer: Value) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let endpoint = Endpoint::Tcp(listener.local_addr().unwrap().to_string());
-        let script = Arc::new(Mutex::new(Script {
-            answer,
-            ..Script::default()
-        }));
+        let script = Arc::new(Mutex::new(Script::new(answer)));
         let shared = Arc::clone(&script);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -61,6 +80,35 @@ impl Runtime {
         for stream in self.script.lock().unwrap().streams.drain(..) {
             let _ = stream.shutdown(Shutdown::Both);
         }
+    }
+
+    /// What the Runtime sends when the user changes the Services or an app is updated. The revision stays the
+    /// same when only the access changed.
+    fn announce_change(&self) {
+        let mut script = self.script.lock().unwrap();
+        let stream = script.streams.last_mut().unwrap();
+        Frame::new(frame::CATALOG_CHANGED, json!({"catalogRevision": "r-1"}))
+            .write(stream)
+            .unwrap();
+    }
+
+    fn wait_until_held(&self, count: usize) {
+        let end = Instant::now() + SOON;
+        while self.script.lock().unwrap().waiting.len() < count {
+            assert!(Instant::now() < end, "nobody asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Gives the answers that were held back, and the agent the time to do something with them.
+    fn release(&self) {
+        let mut script = self.script.lock().unwrap();
+        script.held = None;
+        for (mut stream, body) in script.waiting.drain(..) {
+            Frame::new(frame::RESPONSE, body).write(&mut stream).unwrap();
+        }
+        drop(script);
+        std::thread::sleep(Duration::from_millis(300));
     }
 
     fn presented(&self) -> Vec<Value> {
@@ -102,9 +150,16 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
                     Frame::new(frame::RESPONSE, body).write(&mut stream).unwrap();
                     continue;
                 }
-                json!({"services": [{"serviceId": "memory", "name": "记忆", "capabilities": [
-                    {"capabilityId": "add", "capabilityVersion": "1.0", "name": "add", "retryPolicy": "unsafe", "mode": "unary"},
-                ]}]})
+                let only = request.body.get("filter").and_then(|filter| filter["serviceId"].as_str());
+                let services = script.services.iter().filter(|id| only.is_none_or(|only| only == **id));
+                let result = json!({"services": services.map(|id| service(id)).collect::<Vec<_>>()});
+                if only.is_some() && only == script.held {
+                    // As it was when the Runtime got the question.
+                    let body = json!({"requestId": request.text("requestId"), "status": "ok", "result": result});
+                    script.waiting.push((stream.try_clone().unwrap(), body));
+                    continue;
+                }
+                result
             }
             frame::CALL => {
                 let mut script = script.lock().unwrap();
@@ -122,6 +177,12 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
             return;
         }
     }
+}
+
+fn service(id: &str) -> Value {
+    json!({"serviceId": id, "name": id, "capabilities": [
+        {"capabilityId": "add", "capabilityVersion": "1.0", "name": "add", "retryPolicy": "unsafe", "mode": "unary"},
+    ]})
 }
 
 struct Agent {
@@ -302,6 +363,77 @@ fn services_that_stay_unreadable_are_asked_for_less_and_less_often() {
     runtime.script.lock().unwrap().failing_discoveries = 0;
     assert_eq!(agent.tools(), ["memory__add"]);
     agent.assert_quiet(Duration::from_millis(3500));
+}
+
+/// The worker of the agent has read `memory` and still waits for the details of `old`, because the client got no
+/// services at first. Meanwhile only `current` is left.
+fn with_an_outdated_retry_under_way(announce: bool) -> (Runtime, Agent) {
+    let runtime = Runtime::new(json!({"status": "allowed"}));
+    {
+        let mut script = runtime.script.lock().unwrap();
+        script.failing_discoveries = 1;
+        script.services = vec!["memory", "old"];
+        script.held = Some("old");
+    }
+    let mut agent = Agent::new(&runtime);
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    runtime.wait_until_held(1);
+    runtime.script.lock().unwrap().services = vec!["current"];
+    if announce {
+        runtime.announce_change();
+        agent.wait_for_change();
+    }
+    (runtime, agent)
+}
+
+#[test]
+fn a_retry_that_ends_late_does_not_take_back_what_the_client_listed_meanwhile() {
+    for announce in [true, false] {
+        let (runtime, mut agent) = with_an_outdated_retry_under_way(announce);
+        assert_eq!(agent.tools(), ["current__add"]);
+        runtime.release();
+        // Without listing again, which would hide that the tool is gone.
+        let (message, error) = agent.call("current__add", json!({}));
+        assert!(message.contains("stored") && !error, "{message}");
+        assert_eq!(runtime.script.lock().unwrap().calls, 1);
+    }
+}
+
+#[test]
+fn a_retry_from_before_a_change_is_not_kept() {
+    let (runtime, mut agent) = with_an_outdated_retry_under_way(true);
+    runtime.release();
+    let (message, error) = agent.call("current__add", json!({}));
+    assert!(message.contains("stored") && !error, "{message}");
+    assert_eq!(agent.tools(), ["current__add"]);
+}
+
+#[test]
+fn a_tool_can_be_called_as_soon_as_it_is_listed_while_a_retry_is_still_under_way() {
+    let runtime = Runtime::new(json!({"status": "allowed"}));
+    {
+        let mut script = runtime.script.lock().unwrap();
+        script.failing_discoveries = 1;
+        script.held = Some("memory");
+    }
+    let mut agent = Agent::new(&runtime);
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    agent.send(&json!({"jsonrpc": "2.0", "id": "list", "method": "tools/list"}));
+    // The client asks first, the worker after a second.
+    runtime.wait_until_held(2);
+    let (mut stream, body) = runtime.script.lock().unwrap().waiting.remove(0);
+    Frame::new(frame::RESPONSE, body).write(&mut stream).unwrap();
+    let list = agent.lines.recv_timeout(SOON).unwrap();
+    assert_eq!(
+        (&list["id"], &list["result"]["tools"][0]["name"]),
+        (&json!("list"), &json!("memory__add"))
+    );
+    assert!(!agent.call("memory__add", json!({})).1);
+    runtime.release();
+    assert!(!agent.call("memory__add", json!({})).1);
+    agent.assert_quiet(Duration::from_millis(100));
 }
 
 #[test]
