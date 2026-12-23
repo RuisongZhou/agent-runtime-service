@@ -75,6 +75,7 @@ class RuntimeCore(
     private val config: RuntimeConfig = RuntimeConfig(),
 ) : AutoCloseable {
     val instanceId: String = UUID.randomUUID().toString()
+    private val startedNanos = System.nanoTime()
 
     private val threads = RuntimeThreads { telemetry.failure("task", it) }
     private val generations = AtomicLong()
@@ -463,6 +464,16 @@ class RuntimeCore(
         }
         for (entry in change.added) threads.control.execute { reconciler.onUpdate(entry.serviceId) }
         connections.values.forEach { it.channel.catalogChanged(change.snapshot.revision) }
+    }
+
+    fun diagnostics(guests: Map<String, Int>, foreground: Boolean = false): String {
+        val snapshot = catalog.snapshot
+        val knownBindings = synchronized(bindings) { bindings.toMap() }
+        return statusSnapshot(
+            platform.buildId, instanceId, (System.nanoTime() - startedNanos) / 1_000_000,
+            snapshot, catalog.ageMillis() != Long.MAX_VALUE, knownBindings, router.table.snapshot(),
+            holds.status(), recovered, guests, telemetry.diagnostics(), foreground,
+        ).toString()
     }
 
     fun dump(): String = buildString {

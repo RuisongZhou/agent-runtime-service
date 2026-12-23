@@ -487,7 +487,9 @@ private fun closePage(call: AgentCall, id: String) {
 
 ### 安装方式
 
-Runtime 按系统应用设计，应预装到系统镜像，这样 `android:persistent` 才会生效。普通安装也能使用，开机后会自动启动前台服务。
+Runtime 按系统应用设计，预装到系统镜像后 `android:persistent` 才会生效。普通安装也能使用。收到开机广播 `BOOT_COMPLETED` 或自身覆盖更新广播 `MY_PACKAGE_REPLACED` 时，Runtime 会请求启动前台服务。首次安装不触发更新广播。强停、后台启动限制和厂商广播策略都可能阻止恢复。
+
+麒麟100 的 GreatWall pd2508 测试固件上，系统日志记录了 `asController` 拦截这两种广播，另有 `com.kylinos.powerful:guard` 强停前台进程。可用 `adb shell dumpsys activity services dev.moss.runtime` 核实 `isForeground=true`，结合 `adb shell dumpsys activity broadcasts` 和 logcat 检查是否投递。状态页不会代为启动 Runtime。
 
 正式构建的 APK 没有签名，需要用你自己的证书签名：
 
@@ -501,6 +503,7 @@ Runtime 按系统应用设计，应预装到系统镜像，这样 `android:persi
 |---|---|
 | Service | 与 Runtime 签名相同，或证书已加入信任列表 |
 | 调用能力的 Android 应用 | 权限 `dev.moss.runtime.permission.ACCESS_RUNTIME`，需要签名相同或为系统特权应用 |
+| 只读状态页 | 只申请 `dev.moss.runtime.permission.DIAGNOSTICS`，需要同签名或系统特权授权 |
 | 管理虚拟机的系统组件 | 权限 `dev.moss.runtime.permission.MANAGE_GUESTS`，要求同上 |
 
 要信任其他证书签名的 Service，把证书的 SHA-256 加到 [`config.xml`](runtime-service/src/main/res/values/config.xml)，然后重新构建 Runtime：
@@ -532,6 +535,31 @@ apksigner verify --print-certs my-service.apk    # 查看证书的 SHA-256
 | 单次调用时长 | 10 分钟 |
 
 更大的数据请传引用，不要放进请求里。完整配置见 [`RuntimeConfig`](runtime-service/src/main/kotlin/dev/moss/runtime/RuntimeConfig.kt) 和 [`ContractLimits`](contract/src/main/kotlin/dev/moss/runtime/contract/ContractNames.kt)。
+
+## 只读状态页
+
+先装 Runtime，再安装独立的「Runtime 状态」APK。两者可分别构建、签名和升级。调试版示例：
+
+```sh
+./gradlew :runtime-service:assembleDebug :runtime-console:assembleDebug
+adb install -r runtime-service/build/outputs/apk/debug/runtime-service-debug.apk
+adb install -r runtime-console/build/outputs/apk/debug/runtime-console-debug.apk
+adb shell am start -n dev.moss.runtime.console/.ConsoleActivity
+```
+
+只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=4` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=5` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建并按上表签名授权。
+
+窗口可见时每秒读取一次。运行时长从当前核心实例创建算起，前台服务状态单独显示。页面列出已发现的 Service、能力版本、接入失败原因、进行中的调用、`system.ui` 占用及虚拟机通道。健康状态取自当前绑定上最近一次业务客户端的健康查询，断开后清空。尚未检查的服务不会因查看页面而被唤醒。虚拟机连接按 Guest 通道统计，无法据此判断虚拟机是否开机。
+
+「复制诊断信息」把当前快照放入系统剪贴板。快照含包名、调用方和虚拟机标识，转发前请核对。最近事件仅保存在本次进程内，最多 64 条，包含错误、超时、断连和占用变化。
+
+### 接口与兼容性
+
+状态页显式绑定 `dev.moss.runtime/.android.RuntimeDiagnosticsService`，**不使用 `BIND_AUTO_CREATE`**。Runtime 初始化核心后自行在进程内绑定这个组件。组件和每次 Binder 调用均检查诊断权限。读取不发起业务连接、不刷新目录、不探测健康，也不会启动未运行的 Runtime。未安装、未运行、断连、无权限和版本不兼容分别提示，窗口可见时自动重试。
+
+独立的 [IRuntimeDiagnostics](contract/src/main/aidl/dev/moss/runtime/api/IRuntimeDiagnostics.aidl) 提供 `getSnapshot(1)`，返回 JSON 字符串，不支持的版本返回 `null`。版本 1 要求 `schemaVersion` 和 `instanceId`，允许增加可选字段，读取端忽略未知字段。破坏性变更需新增版本并保留原版本实现。旧 Runtime 缺少该组件时显示不兼容，不回退到业务接口。
+
+快照中的 `services`、`issues`、`calls`、`systemUi`、`guests` 和 `events` 分别从内存读取。各部分可能相差一个状态变化。数组超出 Binder 预算时按整条省略，用同名加 `Omitted` 的字段给出省略数。接口不包含请求和结果正文、会话内容、幂等键或异常堆栈。此接口只用于 Android Binder，不改变 Guest 线协议。
 
 ## 排查问题
 
@@ -566,6 +594,7 @@ adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
 ```sh
 python3 scripts/device_tests.py --reboot      # 功能测试，包含一次重启
 python3 scripts/device_tests.py --measure     # 性能测量
+python3 scripts/device_tests.py --filter DiagnosticsTest  # 被动观察、权限和真实调用快照
 ```
 
 脚本使用 `PATH` 中的 `adb`，有多台设备时用 `ANDROID_SERIAL` 指定。
@@ -593,7 +622,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 
 ### 验证情况
 
-功能测试已在 Android 16 模拟器上通过。AVF 虚拟机和真机还没有验证，详见[验证报告](docs/验证报告.md)。
+原有模拟器验证见[验证报告](docs/验证报告.md)。麒麟100 真机已验证只读快照、独立升级界面和 Runtime 恢复运行后的自动重连。该固件的前台自启限制见[部署](#部署)。
 
 ## 项目结构
 
@@ -603,6 +632,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 | `service-sdk/` | 开发 Service 用的 SDK |
 | `client-sdk/` | Android 应用调用能力用的 SDK |
 | `runtime-service/` | Runtime 本体 |
+| `runtime-console/` | 独立的 Android 只读状态页，仅依赖共享契约 |
 | `guest/crates/` | 虚拟机侧的 Rust 程序：`guest-bridge`、`runtime-cli`、`runtime-mcp`、`runtime-client`，以及开发用的 `host-gateway` |
 | `testing/` | 测试 Service 和设备测试 |
 | `scripts/` | 设备测试和虚拟机测试脚本 |

@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.util.Log
 import dev.moss.runtime.R
 import java.io.FileDescriptor
 import java.io.PrintWriter
@@ -27,7 +28,13 @@ class AgentRuntimeService : Service() {
             .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        runtime.foreground = true
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        runtime.foreground = false
+        super.onDestroy()
     }
 
     override fun dump(fd: FileDescriptor, writer: PrintWriter, args: Array<out String>?) {
@@ -46,8 +53,15 @@ class GuestChannelService : Service() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+        val action = intent.action
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        try {
             context.startForegroundService(Intent(context, AgentRuntimeService::class.java))
+            Log.i("AgentRuntime", "foreground start requested by $action")
+        } catch (error: IllegalStateException) {
+            Log.e("AgentRuntime", "foreground start rejected after $action", error)
+        } catch (error: SecurityException) {
+            Log.e("AgentRuntime", "foreground start denied after $action", error)
         }
     }
 }

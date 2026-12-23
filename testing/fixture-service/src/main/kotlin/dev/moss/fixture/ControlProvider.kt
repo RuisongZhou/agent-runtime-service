@@ -5,6 +5,8 @@ import android.content.ContentValues
 import android.net.Uri
 import android.os.Bundle
 import android.os.Process
+import dev.moss.runtime.api.IRuntimeDiagnostics
+import dev.moss.runtime.contract.ContractNames
 import dev.moss.runtime.contract.HealthStatus
 import dev.moss.runtime.contract.wireValueOrNull
 import dev.moss.runtime.spi.ResourceHold
@@ -38,6 +40,15 @@ class ControlProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val result = Bundle()
         when (method) {
+            "readDiagnostics" -> {
+                val remote = IRuntimeDiagnostics.Stub.asInterface(extras!!.getBinder("remote"))
+                try {
+                    remote.getSnapshot(ContractNames.DIAGNOSTICS_SCHEMA)
+                    result.putBoolean("denied", false)
+                } catch (_: SecurityException) {
+                    result.putBoolean("denied", true)
+                }
+            }
             "stats" -> {
                 result.putInt("pid", Process.myPid())
                 result.putInt("invocations", FixtureControl.invocations.get())

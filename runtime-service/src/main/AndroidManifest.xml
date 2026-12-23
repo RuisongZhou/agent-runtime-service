@@ -56,11 +56,17 @@
             </intent-filter>
         </service>
 
+        <service
+            android:name=".android.RuntimeDiagnosticsService"
+            android:exported="true"
+            android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+
         <receiver
             android:name=".android.BootReceiver"
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
     </application>

@@ -23,7 +23,10 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
@@ -87,8 +90,13 @@ class AvfTest {
             channels.attach(GUEST, machine.connect(BRIDGE_PORT))
             eventually("the Bridge is connected again") { Harness(machine.connect(HARNESS_PORT)).use { it.call("echo").summary() == "ok" } }
 
-            machine.stop()
-            eventually("the Runtime noticed that the machine stopped") { Device.dumpRuntime().contains("connections=0 ") }
+            observeDiagnostics { future ->
+                val reader = future.get(5, TimeUnit.SECONDS)
+                fun guests() = json(checkNotNull(reader.getSnapshot(1))).getValue("guests").jsonArray
+                assertTrue(guests().any { it.jsonObject.text("id") == GUEST })
+                machine.stop()
+                eventually("the Runtime noticed that the machine stopped") { guests().isEmpty() }
+            }
             TestGuest(GUEST).use {
                 assertAnswer("error RESOURCE_BUSY not_started", it.call("beta", "session.act", session = "B"))
                 assertOk(it.call("alpha", "session.act", session = "A"))
