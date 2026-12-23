@@ -13,12 +13,18 @@ object ContractNames {
     const val RUNTIME_PACKAGE = "dev.moss.runtime"
     const val DIAGNOSTICS_COMPONENT = "dev.moss.runtime.android.RuntimeDiagnosticsService"
     const val DIAGNOSTICS_SCHEMA = 1
+    const val AGENT_ACCESS_COMPONENT = "dev.moss.runtime.android.AgentAccessService"
+    const val AGENT_ACCESS_SCHEMA = 1
 
     /** Held by the Runtime only. Services require it on their component. */
     const val PERMISSION_BIND_AGENT_SERVICE = "dev.moss.runtime.permission.BIND_AGENT_SERVICE"
     const val PERMISSION_ACCESS_RUNTIME = "dev.moss.runtime.permission.ACCESS_RUNTIME"
     const val PERMISSION_DIAGNOSTICS = "dev.moss.runtime.permission.DIAGNOSTICS"
     const val PERMISSION_MANAGE_GUESTS = "dev.moss.runtime.permission.MANAGE_GUESTS"
+    const val PERMISSION_MANAGE_AGENTS = "dev.moss.runtime.permission.MANAGE_AGENTS"
+
+    /** Prefix of the caller ID of an agent the user allowed. */
+    const val AGENT_CALLER_PREFIX = "agent:"
 
     const val RESOURCE_SYSTEM_UI = "system.ui"
     val KNOWN_RESOURCES = setOf(RESOURCE_SYSTEM_UI)

@@ -94,12 +94,13 @@ class CallRouter(
     /** Resolves the target against the current catalog and waits for its binding. */
     private fun route(invocation: Invocation, rebindsLeft: Int) {
         val call = invocation.call
-        val entry = catalog.snapshot.entries[call.serviceId]
+        val caller = invocation.connection.caller
+        // A withheld Service gets the same answer as one that is not installed, whatever else is wrong with the call.
+        val entry = catalog.snapshot.entries[call.serviceId]?.takeIf { policy.allows(caller, Operation.CALL, it, null) }
         if (entry != null && catalog.isSuspended(entry.identity.packageName)) {
             catalog.afterRefresh { threads.control.execute { route(invocation, rebindsLeft) } }
             return
         }
-        val caller = invocation.connection.caller
         val versions = entry?.declaration?.capabilities.orEmpty().filter { it.id == call.capabilityId }
         if (entry == null || versions.isEmpty()) {
             return refuse(invocation, ErrorCodes.CAPABILITY_UNAVAILABLE, "${call.serviceId}/${call.capabilityId} is not available")
@@ -174,6 +175,10 @@ class CallRouter(
             if (invocation.phase != Invocation.Phase.PENDING) return
             if (invocation.isExpired) {
                 return refuse(invocation, ErrorCodes.DEADLINE_EXCEEDED, "the deadline passed before dispatch")
+            }
+            // The access may have ended while the call was waiting for the binding.
+            if (!policy.allows(invocation.connection.caller, Operation.CALL, entry, capability)) {
+                return refuse(invocation, ErrorCodes.PERMISSION_DENIED, "the caller may not use this capability")
             }
             if (resource != null && holder != null) {
                 val acquired = try {
@@ -342,6 +347,11 @@ class CallRouter(
                 settle(invocation, RuntimeResponse(requestId, CallStatus.ERROR, error = RuntimeError(ErrorCodes.RESOURCE_EXHAUSTED, refused, Execution.EXECUTED)))
                 return
             }
+            // The call may finish after the access ended, its subscription may not start. Checked once it is
+            // registered, so that it is found either here or by RuntimeCore.policyChanged.
+            if (!policy.allows(invocation.connection.caller, Operation.CALL, bound.entry, invocation.capability)) {
+                events.closeKey(owner.key, ErrorCodes.PERMISSION_DENIED)
+            }
         }
         val told = settle(invocation, response)
         if (owner == null || response.status == CallStatus.UNKNOWN) return
@@ -419,6 +429,7 @@ class CallRouter(
             "call_settled", "request" to invocation.request.requestId, "invocation" to invocation.id,
             "service" to invocation.call.serviceId, "capability" to invocation.call.capabilityId,
             "status" to response.status.wire, "code" to response.error?.code, "execution" to response.error?.execution?.wire,
+            "caller" to invocation.connection.caller.callerId,
         )
         invocation.connection.respond(response)
         return true
@@ -465,6 +476,7 @@ class CallRouter(
     fun cancelCall(connection: ClientConnection, request: RuntimeRequest, targetRequestId: String, finish: (Boolean, String?) -> Unit) {
         val target = table.find(connection, targetRequestId)
             ?.takeIf { it.request.sessionId == request.sessionId && it.request.projectId == request.projectId }
+            ?.takeIf { mayCancel(connection.caller, it) }
             ?: return finish(false, "NOT_IN_FLIGHT")
         val withdrawn = settle(
             target,
@@ -477,6 +489,11 @@ class CallRouter(
             ?: return finish(false, "NOT_IN_FLIGHT")
         if (target.capability?.cancellable != true) return finish(false, "NOT_CANCELLABLE")
         forwardCancel(bound, cancelRequest(connection, request) { invocationId = target.id }, finish)
+    }
+
+    /** Without an entry nothing was sent yet, and withdrawing the call concerns no Service. */
+    private fun mayCancel(caller: Caller, target: Invocation): Boolean = synchronized(target) {
+        target.entry?.let { policy.allows(caller, Operation.CANCEL, it, target.capability) } != false
     }
 
     fun forwardCancel(bound: BoundService, request: CancelRequest, finish: (Boolean, String?) -> Unit) {

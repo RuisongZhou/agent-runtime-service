@@ -14,6 +14,10 @@
     <permission
         android:name="dev.moss.runtime.permission.MANAGE_GUESTS"
         android:protectionLevel="signature|privileged" />
+    <!-- For the app in which the user decides about agents. System apps do not get it by themselves. -->
+    <permission
+        android:name="dev.moss.runtime.permission.MANAGE_AGENTS"
+        android:protectionLevel="signature" />
 
     <uses-permission android:name="dev.moss.runtime.permission.BIND_AGENT_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -60,6 +64,11 @@
             android:name=".android.RuntimeDiagnosticsService"
             android:exported="true"
             android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+
+        <service
+            android:name=".android.AgentAccessService"
+            android:exported="true"
+            android:permission="dev.moss.runtime.permission.MANAGE_AGENTS" />
 
         <receiver
             android:name=".android.BootReceiver"

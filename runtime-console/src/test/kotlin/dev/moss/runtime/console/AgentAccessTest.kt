@@ -1,0 +1,93 @@
+package dev.moss.runtime.console
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AgentAccessTest {
+    private fun access(requests: String = "", agents: String = "", names: String = "") = parseAccess("""{
+        "schemaVersion":1,"enabled":true,"extra":7,
+        "services":[{"id":"memory","name":"记忆","description":"保存和查找"},{"id":"screen","name":"屏幕"}],
+        "requests":[$requests],"agents":[$agents],"names":{$names}
+    }""")!!
+
+    private val request = """{"id":"agent:aa-1111","name":"DSH GO","uid":10127,"code":"012345"}"""
+    private val agent = """{"id":"agent:bb-2222","name":"DSH GO","uid":10127,"streams":1,"services":["memory","gone"]}"""
+
+    @Test
+    fun readsRequestsAndAgentsAndRejectsWhatItDoesNotUnderstand() {
+        val state = access(request, agent, """"agent:aa-1111":"DSH GO"""")
+        assertEquals(AgentRequest("agent:aa-1111", 10127, "012345"), state.requests.single())
+        assertEquals(listOf("记忆", "gone（未安装）"), state.agents.single().services.map(state::serviceName))
+        assertEquals("012 345", readableCode(state.requests.single().code))
+        for (text in listOf(null, "", "{}", """{"schemaVersion":2}""", """{"schemaVersion":1,"services":[]}""")) assertNull(parseAccess(text))
+    }
+
+    @Test
+    fun agentsWithTheSameNameStayDistinguishable() {
+        val names = access(names = """"agent:aa-1111":"DSH GO","agent:bb-2222":"DSH GO","agent:cc-3333":"Other","agent:dd-4444":"","agent:ee-5555":" """")
+        assertEquals("DSH GO（1111）", names.label("agent:aa-1111"))
+        assertEquals("DSH GO（2222）", names.label("agent:bb-2222"))
+        assertEquals("Other", names.label("agent:cc-3333"))
+        assertEquals("未命名智能体（4444）", names.label("agent:dd-4444"))
+        assertNotEquals(names.label("agent:dd-4444"), names.label("agent:ee-5555"))
+        assertEquals("未命名智能体（9999）", names.label("agent:zz-9999"))
+    }
+
+    @Test
+    fun agentsAreShownByNameAndNeverAsVirtualMachines() {
+        val state = access(names = """"agent:aa-1111":"DSH GO"""")
+        val snapshot = parseSnapshot("""{"schemaVersion":1,"instanceId":"i",
+            "calls":[{"serviceId":"memory","capabilityId":"add","callerId":"agent:aa-1111","phase":"dispatched"},
+                {"serviceId":"memory","capabilityId":"add","callerId":"guest:vm-1","phase":"dispatched"}],
+            "events":[{"kind":"agent_requested","fields":{"caller":"agent:aa-1111"}},{"kind":"agent_revoked","fields":{"caller":"agent:aa-1111"}},
+                {"kind":"guest_refused","fields":{"reason":"too many sessions"}}]
+        }""")!!
+        val caller = { id: String -> callerLabel(id, state) }
+        val calls = activityRows(snapshot, caller)
+        assertTrue(calls[0].detail.startsWith("DSH GO"))
+        assertTrue(calls[1].detail.startsWith("guest:vm-1"))
+        val events = eventRows(snapshot, caller)
+        assertEquals(listOf("DSH GO", "DSH GO", "too many sessions"), events.map { it.detail })
+        assertTrue(events[0].title.contains("申请接入") && events[1].title.contains("撤销"))
+        assertFalse((events.take(2).map { it.title } + calls[0].title).any { "虚拟机" in it })
+        assertEquals("智能体（1111）", callerLabel("agent:aa-1111", null))
+    }
+
+    @Test
+    fun nothingIsSelectedAtFirstAndAtLeastOneServiceIsNeeded() {
+        val state = access(request, agent)
+        var decision = Decision(Decision.Kind.ALLOW, "agent:aa-1111", "012345")
+        assertFalse(decision.isReady(state))
+        decision = decision.toggle("memory", true)
+        assertTrue(decision.isReady(state))
+        assertFalse("not while the Runtime is away", decision.isReady(null))
+        assertFalse(decision.toggle("memory", false).isReady(state))
+        assertTrue(Decision(Decision.Kind.REVOKE, "agent:bb-2222").isReady(state))
+        assertFalse(Decision(Decision.Kind.CHANGE, "agent:bb-2222").isReady(state))
+    }
+
+    @Test
+    fun anOpenDialogDoesNotMoveOnToAnotherRequest() {
+        val open = Decision(Decision.Kind.ALLOW, "agent:aa-1111", "012345", setOf("memory"))
+        assertTrue(open.isReady(access(request)))
+        assertFalse("expired", open.isReady(access()))
+        assertFalse("another code", open.isReady(access(request.replace("012345", "999999"))))
+        assertFalse("another request", open.isReady(access(request.replace("1111", "7777"))))
+        assertFalse("already allowed", open.isReady(access(agents = agent.replace("bb-2222", "aa-1111"))))
+        assertEquals(open, decodeDecision(open.encode()))
+        assertNull(decodeDecision("{}"))
+    }
+
+    @Test
+    fun theCopiedDiagnosticsKnowNothingAboutPairing() {
+        val snapshot = parseSnapshot("""{"schemaVersion":1,"instanceId":"i","events":[{"kind":"agent_requested","fields":{"caller":"agent:aa-1111"}}]}""")
+        val text = diagnosticText(ConsoleState(Availability.RUNNING, "0.3.0 (6)", snapshot), "0.2.0 (4)")
+        assertTrue(text.startsWith("Runtime 管理 0.2.0 (4)"))
+        assertTrue(text.contains("agent:aa-1111"))
+        assertFalse(text.contains("012345") || text.contains("DSH GO"))
+    }
+}

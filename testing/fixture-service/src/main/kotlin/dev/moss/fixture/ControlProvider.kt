@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.net.Uri
 import android.os.Bundle
 import android.os.Process
+import dev.moss.runtime.api.IAgentAccess
 import dev.moss.runtime.api.IRuntimeDiagnostics
 import dev.moss.runtime.contract.ContractNames
 import dev.moss.runtime.contract.HealthStatus
@@ -48,6 +49,18 @@ class ControlProvider : ContentProvider() {
                 } catch (_: SecurityException) {
                     result.putBoolean("denied", true)
                 }
+            }
+            "readAgentAccess" -> {
+                val remote = IAgentAccess.Stub.asInterface(extras!!.getBinder("remote"))
+                val attempts = listOf({ remote.snapshot }, { remote.revoke(arg) }, { remote.allow(arg, "", arrayOf("memory")) })
+                result.putBoolean("denied", attempts.all { attempt ->
+                    try {
+                        attempt()
+                        false
+                    } catch (_: SecurityException) {
+                        true
+                    }
+                })
             }
             "stats" -> {
                 result.putInt("pid", Process.myPid())

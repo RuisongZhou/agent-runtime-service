@@ -7,7 +7,8 @@
     <string-array name="trusted_service_signers" />
     <bool name="dynamic_service_signers">false</bool>
 
-    <!-- Abstract local socket for root or system gateways that relay guest streams. Deployments that
-         hand over streams through GuestChannelService leave it off. -->
+    <!-- Abstract local socket for root or system gateways that relay guest streams, and for agents in
+         other apps that the user allows one by one. Another app can take the name while the Runtime does
+         not run, and agents cannot tell the difference yet. Release builds leave it off. -->
     <bool name="guest_gateway_socket">false</bool>
 </resources>

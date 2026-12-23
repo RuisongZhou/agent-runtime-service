@@ -35,6 +35,7 @@ class GuestSession(
     private val frames: FrameReader,
     output: OutputStream,
     private val stream: Closeable,
+    private val caller: Caller = Caller("guest:$guestId", Caller.Kind.GUEST, diagnostics = false),
 ) {
     private val writer = FrameWriter(output)
 
@@ -50,7 +51,7 @@ class GuestSession(
     /** Blocks until the stream ends. The caller provides the thread. */
     fun run() {
         var connection: ClientConnection? = null
-        var reason = "the guest disconnected"
+        var reason = "the peer disconnected"
         try {
             val writerThread = Thread(writer::run, "guest-writer-$guestId").apply { isDaemon = true }
             writerThread.start()
@@ -82,7 +83,6 @@ class GuestSession(
         } catch (e: MalformedJsonException) {
             throw FrameException(e.message!!)
         }
-        val caller = Caller("guest:$guestId", Caller.Kind.GUEST, diagnostics = false)
         return when (val result = core.connect(hello, caller, channel)) {
             is RuntimeCore.ConnectResult.Connected -> {
                 writer.control(Frames.WELCOME, result.welcome.toJson())

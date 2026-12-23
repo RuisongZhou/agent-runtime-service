@@ -6,12 +6,19 @@ import dev.moss.runtime.contract.Operation
 
 /** Identity confirmed by the host. Requests cannot change it. */
 data class Caller(val callerId: String, val kind: Kind, val diagnostics: Boolean) {
-    enum class Kind { LOCAL, GUEST }
+    /** An AGENT runs in another app and may use only what the user allowed. */
+    enum class Kind { LOCAL, GUEST, AGENT }
 }
 
-/** Decides what a caller may see and use. Applied to discovery, details, calls and cancellation separately. */
+/**
+ * Decides what a caller may see and use. Applied to discovery, details, calls and cancellation separately.
+ * Without a capability the question is whether the caller may use the Service at all.
+ */
 fun interface CallerPolicy {
     fun allows(caller: Caller, operation: Operation, entry: CatalogEntry, capability: CapabilityDeclaration?): Boolean
+
+    /** Whether the caller may stay connected. */
+    fun admits(caller: Caller): Boolean = true
 
     companion object {
         /**

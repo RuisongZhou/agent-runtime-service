@@ -1,0 +1,309 @@
+package dev.moss.runtime
+
+import dev.moss.runtime.contract.sha256
+import dev.moss.runtime.contract.string
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Pairings
+import dev.moss.runtime.policy.Pairings.Outcome
+import dev.moss.runtime.policy.Pairings.Status
+import java.io.Closeable
+import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import kotlin.concurrent.thread
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+private const val APP = 10_127
+private const val OTHER_APP = 10_128
+private const val MINUTE = 60_000L
+
+internal fun secret(n: Int) = n.toString(16).padStart(64, '0')
+
+/** The entries the user would see. */
+internal fun Pairings.requests() = snapshot().getValue("requests").jsonArray.map { it.jsonObject }
+internal fun Pairings.agents() = snapshot().getValue("agents").jsonArray.map { it.jsonObject }
+internal fun JsonObject.id() = string("id")!!
+
+class PairingsTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    private val lines = CopyOnWriteArrayList<String>()
+    private val telemetry = Telemetry { line, _ -> lines += line }
+    private val installed = setOf("memory", "screen")
+    private var time = 0L
+
+    private val file: File get() = File(folder.root, "agents.json")
+    private fun open(target: File = file) = Pairings(target, telemetry) { time }
+
+    private class Stream : Closeable {
+        override fun close() = Unit
+    }
+
+    private fun Pairings.ask(n: Int, uid: Int = APP, name: String = "agent", renew: Boolean = false, stream: Closeable = Stream()) =
+        present(uid, secret(n), name, renew, stream)
+
+    private fun Pairings.allowOnly(vararg services: String): String {
+        val request = requests().single()
+        assertEquals(Outcome.DONE, allow(request.id(), request.string("code")!!, services.toSet(), installed))
+        return request.id()
+    }
+
+    @Test
+    fun anUnknownSecretOnlyLeadsToARequestThatKeepsItsCode() {
+        val pairings = open()
+        val first = pairings.ask(1)
+        assertEquals(Status.PENDING, first.status)
+        assertTrue(first.code!!.matches(Regex("[0-9]{6}")))
+        assertEquals(null, first.caller)
+        assertEquals("asking again neither adds a request nor changes the code", first.code, pairings.ask(1, name = "renamed").code)
+        val request = pairings.requests().single()
+        assertEquals(first.code, request.string("code"))
+        assertEquals("agent", request.string("name"))
+        assertTrue(pairings.agents().isEmpty())
+        assertFalse("nothing is stored before a decision", file.exists())
+    }
+
+    @Test
+    fun onlyTheSecretCountsAndNotTheName() {
+        val pairings = open()
+        pairings.ask(1, name = "DSH GO")
+        val id = pairings.allowOnly("memory")
+        assertEquals(id, pairings.ask(1, name = "something else").caller!!.callerId)
+        val forged = pairings.ask(2, uid = OTHER_APP, name = "DSH GO")
+        assertEquals(Status.PENDING, forged.status)
+        assertNotEquals(id, pairings.requests().single().id())
+    }
+
+    @Test
+    fun aSecretIsUselessInAnotherApp() {
+        val pairings = open()
+        pairings.ask(1)
+        assertEquals("not even the code is told", null, pairings.ask(1, uid = OTHER_APP).code)
+        pairings.allowOnly("memory")
+        val copied = pairings.ask(1, uid = OTHER_APP, renew = true)
+        assertEquals(Status.INVALID, copied.status)
+        assertEquals(null, copied.caller)
+        assertEquals(Status.ALLOWED, pairings.ask(1).status)
+    }
+
+    @Test
+    fun malformedSecretsAreRefusedWithoutARequest() {
+        val pairings = open()
+        for (secret in listOf("", "short", "g".repeat(64), "A".repeat(64), "0".repeat(65))) {
+            assertEquals(Status.INVALID, pairings.present(APP, secret, "agent", true) {}.status)
+        }
+        assertTrue(pairings.requests().isEmpty())
+    }
+
+    @Test
+    fun theNameCannotCarryMarkupOrFillTheScreen() {
+        val pairings = open()
+        pairings.ask(1, name = "  <b>记忆</b>\n\u202E" + "x".repeat(500))
+        val name = pairings.requests().single().string("name")!!
+        assertTrue(name, name.startsWith("b记忆b"))
+        assertEquals(48, name.length)
+    }
+
+    @Test
+    fun aDecisionNeedsTheComparedCodeAndInstalledServices() {
+        val pairings = open()
+        val code = pairings.ask(1).code!!
+        val id = pairings.requests().single().id()
+        val wrong = if (code == "000000") "000001" else "000000"
+        assertEquals(Outcome.GONE, pairings.allow(id, wrong, setOf("memory"), installed))
+        assertEquals(Outcome.GONE, pairings.deny(id, wrong))
+        assertEquals(Outcome.GONE, pairings.allow("agent:unknown", code, setOf("memory"), installed))
+        assertEquals(Outcome.INVALID, pairings.allow(id, code, emptySet(), installed))
+        assertEquals(Outcome.INVALID, pairings.allow(id, code, setOf("memory", "unknown"), installed))
+        assertEquals(Status.PENDING, pairings.ask(1).status)
+        assertEquals(Outcome.DONE, pairings.allow(id, code, setOf("memory"), installed))
+        assertEquals("a request is decided once", Outcome.GONE, pairings.deny(id, code))
+        assertEquals(Status.ALLOWED, pairings.ask(1).status)
+    }
+
+    @Test
+    fun anExpiredRequestCannotBeAllowedAndANewOneHasAnotherIdentity() {
+        val pairings = open()
+        val code = pairings.ask(1).code!!
+        val old = pairings.requests().single().id()
+        time += 5 * MINUTE
+        assertTrue(pairings.requests().isEmpty())
+        assertEquals(Outcome.GONE, pairings.allow(old, code, setOf("memory"), installed))
+        assertEquals(Status.EXPIRED, pairings.ask(1).status)
+        assertEquals(Status.PENDING, pairings.ask(1, renew = true).status)
+        assertNotEquals(old, pairings.requests().single().id())
+        assertEquals("the old decision does not reach the new request", Outcome.GONE, pairings.allow(old, code, setOf("memory"), installed))
+    }
+
+    @Test
+    fun deniedAndRevokedAgentsLearnItAndAskAgainOnlyOnPurpose() {
+        val pairings = open()
+        val request = pairings.ask(1).code!!
+        assertEquals(Outcome.DONE, pairings.deny(pairings.requests().single().id(), request))
+        assertEquals(Status.DENIED, pairings.ask(1).status)
+        assertEquals("also after a restart", Status.DENIED, open().ask(1).status)
+        assertTrue(pairings.requests().isEmpty())
+
+        pairings.ask(1, renew = true)
+        val first = pairings.allowOnly("memory")
+        assertEquals(Outcome.DONE, pairings.revoke(first))
+        assertEquals(Outcome.GONE, pairings.revoke(first))
+        assertEquals(Outcome.GONE, pairings.change(first, setOf("memory"), installed))
+        assertEquals(Status.REVOKED, pairings.ask(1).status)
+        assertEquals("also after a restart", Status.REVOKED, open().ask(1).status)
+
+        pairings.ask(1, renew = true)
+        val second = pairings.allowOnly("screen")
+        assertNotEquals(first, second)
+        assertEquals(listOf(second), open().agents().map { it.id() })
+    }
+
+    @Test
+    fun oneAppCanNeitherFillTheListNorKeepAsking() {
+        val pairings = open()
+        assertEquals(listOf(Status.PENDING, Status.PENDING, Status.BUSY), (1..3).map { pairings.ask(it).status })
+        assertEquals("other apps still can", Status.PENDING, pairings.ask(4, uid = OTHER_APP).status)
+
+        var made = 2
+        for (n in 100..200) {
+            time += MINUTE / 60
+            pairings.requests().filter { it.getValue("uid").toString() == "$APP" }.forEach { pairings.deny(it.id(), it.string("code")!!) }
+            if (pairings.ask(n).status == Status.PENDING) made++
+        }
+        assertEquals("denying does not make room for more", 6, made)
+        time += 10 * MINUTE
+        assertEquals(Status.PENDING, pairings.ask(300).status)
+
+        val shared = open(File(folder.root, "other.json"))
+        val answers = (1..40).map { shared.ask(it, uid = 20_000 + it).status }
+        assertEquals("all apps together", 16, answers.count { it == Status.PENDING })
+    }
+
+    @Test
+    fun anAgentHasFewStreams() {
+        val pairings = open()
+        pairings.ask(1)
+        pairings.allowOnly("memory")
+        val streams = List(4) { Stream() }
+        val caller = streams.map { pairings.ask(1, stream = it) }.onEach { assertEquals(Status.ALLOWED, it.status) }.first().caller!!
+        assertEquals(Status.BUSY, pairings.ask(1).status)
+        assertEquals("4", pairings.agents().single().getValue("streams").toString())
+        pairings.release(caller, streams.first())
+        assertEquals(Status.ALLOWED, pairings.ask(1).status)
+    }
+
+    @Test
+    fun grantsSurviveARestartAndOnlyTheDigestIsStored() {
+        val pairings = open()
+        pairings.ask(1)
+        val id = pairings.allowOnly("memory")
+        assertEquals(Outcome.DONE, pairings.change(id, setOf("memory", "screen"), installed))
+        val again = open()
+        assertEquals(pairings.agents(), again.agents())
+        assertEquals(id, again.ask(1).caller!!.callerId)
+        assertFalse(file.readText().contains(secret(1)))
+        assertFalse("requests end with the process", open().also { it.ask(2) }.let { open() }.requests().isNotEmpty())
+    }
+
+    @Test
+    fun aDamagedRecordAllowsNobody() {
+        open().run { ask(1); allowOnly("memory") }
+        val good = file.readText()
+        val damaged = listOf(
+            "", "{}", "[]", good.dropLast(10), good.replace("\"memory\"", "\"screen\""), good.replace("$APP", "$OTHER_APP"), "x".repeat(200_000),
+        )
+        for (content in damaged) {
+            assertNotEquals(good, content)
+            file.writeText(content)
+            val pairings = open()
+            assertTrue(pairings.agents().isEmpty())
+            assertEquals(Status.PENDING, pairings.ask(1).status)
+        }
+        file.writeText(good)
+        assertEquals(1, open().agents().size)
+    }
+
+    @Test
+    fun aGrantThatCannotBeStoredIsNotGivenButARevocationHolds() {
+        val pairings = open()
+        val code = pairings.ask(1).code!!
+        val id = pairings.requests().single().id()
+        val blocker = File(file.path + ".tmp").apply { mkdir() }
+        assertEquals(Outcome.FAILED, pairings.allow(id, code, setOf("memory"), installed))
+        assertEquals(Status.PENDING, pairings.ask(1).status)
+        blocker.delete()
+        assertEquals(Outcome.DONE, pairings.allow(id, code, setOf("memory"), installed))
+        blocker.mkdir()
+        assertEquals(Outcome.FAILED, pairings.change(id, setOf("screen"), installed))
+        assertEquals(Outcome.FAILED, pairings.revoke(id))
+        assertEquals(Status.REVOKED, pairings.ask(1).status)
+        blocker.delete()
+        pairings.snapshot()
+        assertEquals("stored as soon as possible", Status.REVOKED, open().ask(1).status)
+    }
+
+    @Test
+    fun aServiceThatIsGoneMayStaySelectedButNotBeAdded() {
+        val pairings = open()
+        pairings.ask(1)
+        val id = pairings.allowOnly("memory")
+        assertEquals(Outcome.DONE, pairings.change(id, setOf("memory", "screen"), setOf("screen")))
+        assertEquals(Outcome.DONE, pairings.change(id, setOf("screen"), setOf("screen")))
+        assertEquals(Outcome.INVALID, pairings.change(id, setOf("memory", "screen"), setOf("screen")))
+        assertEquals(Outcome.INVALID, pairings.change(id, emptySet(), installed))
+    }
+
+    @Test
+    fun eventsNameTheAgentButNeverTheSecretItsDigestOrTheCode() {
+        val pairings = open()
+        val codes = mutableListOf(pairings.ask(1).code!!)
+        val id = pairings.allowOnly("memory")
+        pairings.change(id, setOf("screen"), installed)
+        pairings.revoke(id)
+        codes += pairings.ask(2).code!!
+        pairings.deny(pairings.requests().single().id(), codes.last())
+        file.writeText("{\"sha256\":\"${secret(1)}\"}")
+        open()
+        val kinds = telemetry.diagnostics().map { it.kind }.reversed()
+        assertEquals(
+            listOf("agent_requested", "agent_allowed", "agent_changed", "agent_revoked", "agent_requested", "agent_denied", "internal_error"), kinds,
+        )
+        val written = lines.joinToString("\n") + telemetry.dump() + telemetry.diagnostics()
+        assertTrue(written.contains(id))
+        val digests = listOf(1, 2).map { sha256(secret(it)) }
+        for (text in digests + secret(1) + secret(2)) assertFalse(written.contains(text))
+        for (code in codes) assertFalse(Regex("(?<![0-9a-f-])$code(?![0-9a-f-])").containsMatchIn(written))
+        assertEquals("agent", pairings.snapshot().getValue("names").jsonObject.string(id))
+    }
+
+    @Test
+    fun manyAgentsAtOnceGetOneRequestEachAndDecisionsHappenOnce() {
+        val pairings = open()
+        val start = CountDownLatch(1)
+        val replies = ConcurrentLinkedQueue<Pairings.Reply>()
+        (0 until 32).map { n -> thread { start.await(); replies += pairings.ask(n % 8, uid = 20_000 + n % 8) } }.also { start.countDown() }.forEach { it.join() }
+        assertTrue(replies.all { it.status == Status.PENDING })
+        assertEquals(8, replies.map { it.code }.toSet().size)
+
+        val request = pairings.requests().first()
+        val outcomes = ConcurrentLinkedQueue<Outcome>()
+        List(8) { n ->
+            thread {
+                val code = request.string("code")!!
+                outcomes += if (n % 2 == 0) pairings.allow(request.id(), code, setOf("memory"), installed) else pairings.deny(request.id(), code)
+            }
+        }.forEach { it.join() }
+        assertEquals(1, outcomes.count { it == Outcome.DONE })
+        assertEquals(7, outcomes.count { it == Outcome.GONE })
+    }
+}

@@ -6,11 +6,13 @@ Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`
 
 每帧是 4 字节大端长度加一个 UTF-8 JSON 对象 `{"type": ..., "body": {...}}`，JSON 最大 260 KiB，单个封套最大 256 KiB。长度非法时关闭连接。长度正确但内容不是合法消息的帧直接跳过，因为一条连接可能由多个调用方共用。未知 `type` 忽略。
 
-JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发 `NaN` 之类其他解析器会拒绝的内容。连接建立后 10 秒内没有 `hello` 时关闭。
+JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发 `NaN` 之类其他解析器会拒绝的内容。连接建立后 10 秒内没有 `hello` 时关闭。其他应用里的 Agent 须先完成[配对](#配对)。
 
 | type | 方向 | body |
 |---|---|---|
 | `guest` | 网关 → Runtime | `guestId`。只在宿主网关接入时作为首帧，由宿主侧组件担保 |
+| `pair` | 其他应用里的 Agent → Runtime | `secret`、`name`、可选 `renew`。只作为首帧，见[配对](#配对) |
+| `pairResult` | Runtime → Agent | `status`，等待用户处理时带 `code` |
 | `hello` | 客户端 → Runtime | `protocolVersions`、`client` |
 | `welcome` | Runtime → 客户端 | `protocolVersion`、`instanceId`、`buildId`、`catalogRevision`、`maxInFlight`、`maxMessageBytes`、`time` |
 | `discover`、`call`、`getHealth`、`cancel` | 客户端 → Runtime | 请求封套 |
@@ -27,6 +29,28 @@ JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发
 Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主重新连接后，会再次向本地客户端发送 `welcome`，客户端据此重置时间基准、目录缓存和订阅。
 
 连接的发起方不影响协议角色。宿主主动连到虚拟机时，仍由虚拟机一侧先发 `hello`。
+
+## 配对
+
+其他应用里的 Agent 连接 `unix-abstract:dev.moss.runtime.guest`，首帧必须是 `pair`。Runtime 从内核取得对方的 UID。UID 为 root 或 system 的连接按宿主网关处理，首帧是 `guest`。
+
+- `secret` 是 Agent 自己生成并保存的随机口令，格式为 64 个小写十六进制字符（32 字节）。每条连接都用同一个口令。
+- `name` 显示给用户。Runtime 只保留文字、数字、空格和 `._-`，最多 48 个字符。
+- `renew` 为 `true` 时，在申请过期、被拒绝或授权被撤销之后重新申请。只应在用户要求时使用。
+
+| `status` | 含义 | Agent 应该 |
+|---|---|---|
+| `allowed` | 已允许。连接保留，接着发 `hello` | 正常使用 |
+| `pending` | 等待用户处理，`code` 是 6 位配对码 | 显示配对码，隔几秒用新连接再问 |
+| `denied`、`revoked`、`expired` | 用户拒绝、撤销，或申请超过 5 分钟没有处理 | 停止询问，用户要求时带 `renew` 重新申请 |
+| `invalid` | 口令格式错误，或属于另一个 UID | 停止询问，换用新口令 |
+| `busy` | 申请或连接太多 | 逐步拉长间隔再试 |
+
+除 `allowed` 外，Runtime 答复后立即关闭连接，等待用户处理期间不占用会话。3 秒内没有首帧、首帧不是 `pair`，或同一 UID 未答复的连接过多时，直接关闭且不答复。
+
+限额如下：同一 UID 最多 2 个待处理申请，10 分钟内最多 6 个新申请；全部 UID 合计最多 16 个待处理申请；每个已允许的 Agent 最多 4 条连接，合计最多 16 条。
+
+未允许的服务在目录中不可见，调用和健康查询的答复与未安装的服务相同。服务范围改变后，Runtime 以 `PERMISSION_DENIED` 结束相关订阅，并发送 `catalogChanged`。撤销后，等正在执行的调用答复完再以 `goodbye` 关闭连接。
 
 ## 时间
 

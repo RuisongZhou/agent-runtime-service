@@ -1,0 +1,348 @@
+//! An agent that the user has to allow, against a scripted Runtime.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use runtime_client::{Context, Endpoint, Frame, frame};
+use runtime_mcp::Pairing;
+use serde_json::{Value, json};
+
+const SOON: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct Script {
+    /// Body of the next `pairResult`.
+    answer: Value,
+    /// Replaces `answer` once the agent asks again on purpose.
+    renewed: Option<Value>,
+    presented: Vec<Value>,
+    calls: u32,
+    streams: Vec<TcpStream>,
+}
+
+struct Runtime {
+    script: Arc<Mutex<Script>>,
+    endpoint: Endpoint,
+}
+
+impl Runtime {
+    fn new(answer: Value) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let endpoint = Endpoint::Tcp(listener.local_addr().unwrap().to_string());
+        let script = Arc::new(Mutex::new(Script {
+            answer,
+            ..Script::default()
+        }));
+        let shared = Arc::clone(&script);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let script = Arc::clone(&shared);
+                std::thread::spawn(move || serve(stream.unwrap(), &script));
+            }
+        });
+        Self { script, endpoint }
+    }
+
+    fn answer(&self, answer: Value) {
+        self.script.lock().unwrap().answer = answer;
+    }
+
+    fn hang_up(&self) {
+        for stream in self.script.lock().unwrap().streams.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn presented(&self) -> Vec<Value> {
+        self.script.lock().unwrap().presented.clone()
+    }
+}
+
+fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
+    let Ok(Some(first)) = Frame::read(&mut stream) else { return };
+    assert_eq!(first.kind, frame::PAIR);
+    let answer = {
+        let mut script = script.lock().unwrap();
+        if first.body["renew"] == true
+            && let Some(renewed) = script.renewed.take()
+        {
+            script.answer = renewed;
+        }
+        script.presented.push(Value::Object(first.body));
+        script.answer.clone()
+    };
+    Frame::new(frame::PAIR_RESULT, answer.clone()).write(&mut stream).unwrap();
+    if answer["status"] != "allowed" {
+        return;
+    }
+    script.lock().unwrap().streams.push(stream.try_clone().unwrap());
+    while let Ok(Some(request)) = Frame::read(&mut stream) {
+        let result = match request.kind.as_str() {
+            frame::HELLO => {
+                let _ = Frame::new(frame::WELCOME, json!({"time": "2026-01-01T00:00:00Z"})).write(&mut stream);
+                continue;
+            }
+            frame::DISCOVER => json!({"services": [{"serviceId": "memory", "name": "记忆", "capabilities": [
+                {"capabilityId": "add", "capabilityVersion": "1.0", "name": "add", "retryPolicy": "unsafe", "mode": "unary"},
+            ]}]}),
+            frame::CALL => {
+                script.lock().unwrap().calls += 1;
+                json!({"stored": true})
+            }
+            _ => continue,
+        };
+        let body = json!({"requestId": request.text("requestId"), "status": "ok", "result": result});
+        if Frame::new(frame::RESPONSE, body).write(&mut stream).is_err() {
+            return;
+        }
+    }
+}
+
+struct Agent {
+    input: UnixStream,
+    lines: Receiver<Value>,
+    folder: PathBuf,
+    /// Notifications that arrived while waiting for an answer.
+    changes: u32,
+    requests: u32,
+}
+
+impl Agent {
+    fn new(runtime: &Runtime) -> Self {
+        Self::with(&runtime.endpoint, None)
+    }
+
+    fn with(endpoint: &Endpoint, name: Option<&str>) -> Self {
+        let folder = std::env::temp_dir().join(format!("runtime-mcp-{}", runtime_client::new_id()));
+        let pairing = Pairing {
+            credential: folder.join("credential"),
+            name: name.map(str::to_owned),
+        };
+        let (input, server) = UnixStream::pair().unwrap();
+        let endpoint = endpoint.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(server.try_clone().unwrap());
+            runtime_mcp::serve_paired(reader, server, endpoint, Context::default(), SOON, pairing);
+        });
+        let (sender, lines) = channel();
+        let output = BufReader::new(input.try_clone().unwrap());
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                let _ = sender.send(serde_json::from_str(&line).unwrap());
+            }
+        });
+        let mut agent = Self {
+            input,
+            lines,
+            folder,
+            changes: 0,
+            requests: 0,
+        };
+        let hello = agent.request("initialize", json!({"clientInfo": {"name": "test-client", "version": "1"}}));
+        assert_eq!(hello["capabilities"]["tools"]["listChanged"], true);
+        agent.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        agent
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.input, "{message}").unwrap();
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.requests += 1;
+        let id = self.requests;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        loop {
+            let line = self.lines.recv_timeout(SOON).unwrap();
+            if line["id"] == id {
+                assert!(line["error"].is_null(), "{line}");
+                return line["result"].clone();
+            }
+            self.count(&line);
+        }
+    }
+
+    fn count(&mut self, line: &Value) {
+        assert_eq!(line["method"], "notifications/tools/list_changed");
+        self.changes += 1;
+    }
+
+    fn wait_for_change(&mut self) {
+        while self.changes == 0 {
+            let line = self.lines.recv_timeout(SOON).unwrap();
+            self.count(&line);
+        }
+        self.changes = 0;
+    }
+
+    fn assert_quiet(&mut self, time: Duration) {
+        assert_eq!(self.lines.recv_timeout(time), Err(RecvTimeoutError::Timeout));
+        assert_eq!(self.changes, 0);
+    }
+
+    fn tools(&mut self) -> Vec<String> {
+        let list = self.request("tools/list", json!({}));
+        let tools = list["tools"].as_array().unwrap();
+        tools.iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect()
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> (String, bool) {
+        let result = self.request("tools/call", json!({"name": tool, "arguments": arguments}));
+        (
+            result["content"][0]["text"].as_str().unwrap().to_owned(),
+            result["isError"].as_bool().unwrap(),
+        )
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.input.shutdown(Shutdown::Both);
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn pending(code: &str) -> Value {
+    json!({"status": "pending", "code": code})
+}
+
+#[test]
+fn a_new_agent_shows_the_code_and_connects_once_it_is_allowed() {
+    let runtime = Runtime::new(pending("012345"));
+    let mut agent = Agent::new(&runtime);
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    let (message, error) = agent.call("runtime_access", json!({}));
+    assert!(message.contains("012 345") && message.contains("Runtime 管理"), "{message}");
+    assert!(!error);
+    let (message, error) = agent.call("memory__add", json!({}));
+    assert!(message.contains("012 345") && error, "{message}");
+    agent.assert_quiet(Duration::from_millis(100));
+
+    runtime.answer(json!({"status": "allowed"}));
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["memory__add"]);
+    let (message, error) = agent.call("memory__add", json!({"text": "x"}));
+    assert!(message.contains("stored") && !error, "{message}");
+    assert!(agent.call("runtime_access", json!({})).0.contains("已经连接"));
+
+    let presented = runtime.presented();
+    let secret = presented[0]["secret"].as_str().unwrap();
+    assert_eq!(secret.len(), 64);
+    assert!(
+        presented
+            .iter()
+            .all(|pair| pair["secret"] == secret && pair["renew"] == false)
+    );
+    assert_eq!(presented[0]["name"], "test-client");
+}
+
+#[test]
+fn an_allowed_agent_has_its_tools_from_the_start_and_may_carry_a_configured_name() {
+    let runtime = Runtime::new(json!({"status": "allowed"}));
+    let mut agent = Agent::with(&runtime.endpoint, Some("My Agent"));
+    assert_eq!(agent.tools(), ["memory__add"]);
+    assert_eq!(runtime.presented()[0]["name"], "My Agent");
+}
+
+#[test]
+fn a_refusal_is_final_until_the_user_wants_to_ask_again() {
+    for (status, word) in [("denied", "拒绝"), ("revoked", "撤销")] {
+        let runtime = Runtime::new(json!({"status": status}));
+        runtime.script.lock().unwrap().renewed = Some(pending("777888"));
+        let mut agent = Agent::new(&runtime);
+        assert_eq!(agent.tools(), ["runtime_access"]);
+        let (message, _) = agent.call("runtime_access", json!({}));
+        assert!(message.contains(word) && message.contains("retry"), "{message}");
+        assert!(agent.call("memory__add", json!({})).0.contains(word));
+        let before = runtime.presented().len();
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(runtime.presented().len(), before, "it does not keep asking");
+        assert!(runtime.presented().iter().all(|pair| pair["renew"] == false));
+
+        let (message, _) = agent.call("runtime_access", json!({"retry": true}));
+        assert!(message.contains("777 888"), "{message}");
+    }
+}
+
+#[test]
+fn an_expired_request_is_renewed_only_when_the_agent_is_used() {
+    let runtime = Runtime::new(pending("111222"));
+    let mut agent = Agent::new(&runtime);
+    assert!(agent.call("runtime_access", json!({})).0.contains("111 222"));
+    {
+        let mut script = runtime.script.lock().unwrap();
+        script.answer = json!({"status": "expired"});
+        script.renewed = Some(pending("333444"));
+    }
+    let end = Instant::now() + SOON;
+    while !agent.call("memory__add", json!({})).0.contains("失效") {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(runtime.presented().iter().all(|pair| pair["renew"] == false));
+    assert!(agent.call("runtime_access", json!({})).0.contains("333 444"));
+}
+
+#[test]
+fn a_revocation_takes_the_tools_back() {
+    let runtime = Runtime::new(json!({"status": "allowed"}));
+    let mut agent = Agent::new(&runtime);
+    assert_eq!(agent.tools(), ["memory__add"]);
+    agent.changes = 0;
+    while agent.lines.recv_timeout(Duration::from_millis(200)).is_ok() {}
+
+    runtime.answer(json!({"status": "revoked"}));
+    runtime.hang_up();
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    let (message, error) = agent.call("memory__add", json!({}));
+    assert!(message.contains("撤销") && error, "{message}");
+    assert_eq!(runtime.script.lock().unwrap().calls, 0);
+}
+
+#[test]
+fn a_restarted_runtime_is_found_again_without_repeating_a_call() {
+    let runtime = Runtime::new(json!({"status": "allowed"}));
+    let mut agent = Agent::new(&runtime);
+    assert_eq!(agent.tools(), ["memory__add"]);
+    assert!(!agent.call("memory__add", json!({})).1);
+    runtime.hang_up();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        agent.tools(),
+        ["memory__add"],
+        "the tools stay while the connection comes back"
+    );
+    assert!(!agent.call("memory__add", json!({})).1);
+    assert_eq!(runtime.script.lock().unwrap().calls, 2);
+}
+
+#[test]
+fn problems_on_the_way_are_explained_and_attempts_get_rarer() {
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap();
+    let mut agent = Agent::with(&Endpoint::Tcp(closed.to_string()), None);
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    assert!(agent.call("runtime_access", json!({})).0.contains("连不上"));
+
+    let runtime = Runtime::new(json!({"status": "busy"}));
+    let mut agent = Agent::new(&runtime);
+    assert!(agent.call("runtime_access", json!({})).0.contains("太多"));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(runtime.presented().len() <= 5, "{}", runtime.presented().len());
+
+    let runtime = Runtime::new(json!({"status": "invalid"}));
+    let mut agent = Agent::new(&runtime);
+    let credential = agent.folder.join("credential");
+    let (message, _) = agent.call("runtime_access", json!({}));
+    assert!(message.contains(credential.to_str().unwrap()), "{message}");
+    std::fs::write(&credential, "something else").unwrap();
+    assert!(agent.call("runtime_access", json!({})).0.contains("口令文件"));
+    std::fs::remove_file(&credential).unwrap();
+    runtime.answer(pending("555666"));
+    assert!(agent.call("runtime_access", json!({})).0.contains("555 666"));
+}

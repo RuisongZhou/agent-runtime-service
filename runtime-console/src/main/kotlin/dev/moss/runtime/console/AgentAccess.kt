@@ -1,0 +1,93 @@
+package dev.moss.runtime.console
+
+import dev.moss.runtime.contract.ContractNames
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+internal data class ServiceChoice(val id: String, val name: String, val description: String?)
+
+/** Names are what agents call themselves. Only the code tells the user which one is asking. */
+internal data class AgentRequest(val id: String, val uid: Int, val code: String)
+internal data class AllowedAgent(val id: String, val uid: Int, val streams: Int, val services: List<String>)
+
+/** What the user can decide about, as the Runtime reported it last. */
+internal data class AgentAccess(
+    val enabled: Boolean,
+    val services: List<ServiceChoice>,
+    val requests: List<AgentRequest>,
+    val agents: List<AllowedAgent>,
+    private val names: Map<String, String>,
+) {
+    /** Names are not unique, so equal ones get a part of their ID. */
+    fun label(id: String): String {
+        val name = names[id]?.ifBlank { null } ?: UNNAMED
+        val unique = names.none { (other, theirs) -> other != id && (theirs.ifBlank { null } ?: UNNAMED) == name }
+        return if (id in names && unique) name else "$name（${id.takeLast(4)}）"
+    }
+
+    fun serviceName(id: String) = services.find { it.id == id }?.name ?: "$id（未安装）"
+
+    /** Whether the user can still decide, and about the same request as when the dialog was opened. */
+    fun accepts(decision: Decision) = when (decision.kind) {
+        Decision.Kind.ALLOW -> requests.any { it.id == decision.id && it.code == decision.code }
+        Decision.Kind.CHANGE, Decision.Kind.REVOKE -> agents.any { it.id == decision.id }
+    }
+
+    private companion object {
+        const val UNNAMED = "未命名智能体"
+    }
+}
+
+/** An open dialog. The code is the one the user sees, so a later request cannot take its place. */
+internal data class Decision(val kind: Kind, val id: String, val code: String = "", val selected: Set<String> = emptySet()) {
+    enum class Kind { ALLOW, CHANGE, REVOKE }
+
+    fun toggle(service: String, on: Boolean) = copy(selected = if (on) selected + service else selected - service)
+
+    fun encode() = buildJsonObject {
+        put("kind", kind.name)
+        put("id", id)
+        put("code", code)
+        put("selected", JsonArray(selected.map(::JsonPrimitive)))
+    }.toString()
+
+    fun isReady(access: AgentAccess?) = access?.accepts(this) == true && (kind == Kind.REVOKE || selected.isNotEmpty())
+}
+
+internal fun decodeDecision(text: String): Decision? = runCatching {
+    val json = Json.parseToJsonElement(text) as JsonObject
+    val selected = (json.getValue("selected") as JsonArray).map { (it as JsonPrimitive).content }.toSet()
+    Decision(Decision.Kind.valueOf(json.value("kind")!!), json.value("id")!!, json.value("code")!!, selected)
+}.getOrNull()
+
+internal fun parseAccess(text: String?): AgentAccess? = runCatching {
+    val json = Json.parseToJsonElement(text!!) as JsonObject
+    require(json.number("schemaVersion") == ContractNames.AGENT_ACCESS_SCHEMA.toLong())
+    fun rows(key: String) = (json.getValue(key) as JsonArray).map { it as JsonObject }
+    fun JsonObject.id() = value("id")!!
+    fun JsonObject.uid() = number("uid")!!.toInt()
+    AgentAccess(
+        enabled = json.value("enabled") == "true",
+        services = rows("services").map { ServiceChoice(it.id(), it.value("name") ?: it.id(), it.value("description")) },
+        requests = rows("requests").map { AgentRequest(it.id(), it.uid(), it.value("code")!!) },
+        agents = rows("agents").map { agent ->
+            val services = (agent.getValue("services") as JsonArray).map { (it as JsonPrimitive).content }
+            AllowedAgent(agent.id(), agent.uid(), agent.number("streams")!!.toInt(), services)
+        },
+        names = (json.getValue("names") as JsonObject).mapValues { (it.value as JsonPrimitive).content },
+    )
+}.getOrNull()
+
+/** Agents by name, everybody else by ID. */
+internal fun callerLabel(id: String, access: AgentAccess?) = when {
+    !id.startsWith(ContractNames.AGENT_CALLER_PREFIX) -> id
+    access == null -> "智能体（${id.takeLast(4)}）"
+    else -> access.label(id)
+}
+
+/** Two groups are easier to compare. */
+internal fun readableCode(code: String) = if (code.length == 6) "${code.take(3)} ${code.drop(3)}" else code

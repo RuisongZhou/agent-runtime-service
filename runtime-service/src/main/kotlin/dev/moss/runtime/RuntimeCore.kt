@@ -153,6 +153,11 @@ class RuntimeCore(
             catalog.afterRefresh { connection.catalogCurrent = true }
         }
         connections[connection.generation] = connection
+        // Checked once it is listed: access that ends right now is noticed here or by policyChanged.
+        if (!platform.policy.admits(caller)) {
+            connections.remove(connection.generation)
+            return ConnectResult.Refused(ErrorCodes.PERMISSION_DENIED, "the access was withdrawn")
+        }
         telemetry.event("connected", "caller" to caller.callerId, "connection" to connection.generation)
         val welcome = Welcome(
             ContractVersion.PROTOCOL, instanceId, platform.buildId, catalog.snapshot.revision,
@@ -171,6 +176,30 @@ class RuntimeCore(
             events.closeConnection(connection)
         }
     }
+
+    /**
+     * Makes the open connections of a caller follow a policy that just changed. Requests already do.
+     * Calls that were dispatched may finish, but nothing else of a withheld Service is delivered.
+     */
+    fun policyChanged(callerId: String) {
+        for (connection in connections.values.filter { it.caller.callerId == callerId }) {
+            events.closeServices(connection, ErrorCodes.PERMISSION_DENIED) { visible(connection.caller, Operation.CALL, it) == null }
+            if (platform.policy.admits(connection.caller)) connection.channel.catalogChanged(catalog.snapshot.revision)
+            else closeWhenIdle(connection)
+        }
+    }
+
+    /** Idle twice in a row, because a call leaves the table shortly before its answer is on the way. */
+    private fun closeWhenIdle(connection: ClientConnection, wasIdle: Boolean = false) {
+        if (!connection.open) return
+        val idle = router.table.of(connection).isEmpty()
+        if (idle && wasIdle) disconnect(connection, "the access was withdrawn")
+        else threads.after(IDLE_CHECK_MILLIS) { closeWhenIdle(connection, idle) }
+    }
+
+    /** The Service, unless the caller may not use it. A withheld one looks like one that is not installed. */
+    private fun visible(caller: Caller, operation: Operation, serviceId: String): CatalogEntry? =
+        catalog.snapshot.entries[serviceId]?.takeIf { platform.policy.allows(caller, operation, it, null) }
 
     // Requests. These methods only hand over to a pool and are safe to call from Binder threads.
 
@@ -304,11 +333,10 @@ class RuntimeCore(
     // Health
 
     private fun health(caller: Caller, request: RuntimeRequest, body: RequestBody.GetHealth, reply: (RuntimeResponse) -> Unit) {
-        val entry = catalog.snapshot.entries[body.serviceId]?.takeIf { platform.policy.allows(caller, Operation.GET_HEALTH, it, null) }
-        val binding = entry?.let(::bindingOf)
-        if (binding == null) {
-            return reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.CAPABILITY_UNAVAILABLE, "${body.serviceId} is not available"))
-        }
+        fun unavailable() =
+            reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.CAPABILITY_UNAVAILABLE, "${body.serviceId} is not available"))
+        val entry = visible(caller, Operation.GET_HEALTH, body.serviceId)
+        val binding = entry?.let(::bindingOf) ?: return unavailable()
         fun answer(fill: JsonObjectBuilder.() -> Unit) = reply(RuntimeResponse.ok(request.requestId, buildJsonObject {
             put("serviceId", body.serviceId)
             put("bindingState", binding.state().wire)
@@ -318,6 +346,8 @@ class RuntimeCore(
             reconciler.suspension(body.serviceId)?.let { put("exclusiveSuspended", it) }
         }))
         binding.whenBound { outcome ->
+            // The access may have ended while the Service was starting.
+            if (!platform.policy.allows(caller, Operation.GET_HEALTH, entry, null)) return@whenBound unavailable()
             when (outcome) {
                 is BindOutcome.Failed -> answer {
                     put("serviceHealth", "unknown")
@@ -352,11 +382,12 @@ class RuntimeCore(
         when (val target = body.target) {
             is CancelTarget.Request -> router.cancelCall(connection, request, target.requestId, finish)
             is CancelTarget.Job -> {
-                val entry = catalog.snapshot.entries[target.job.serviceId]
-                    ?.takeIf { platform.policy.allows(connection.caller, Operation.CANCEL, it, null) }
-                val binding = entry?.let(::bindingOf)
-                    ?: return reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.CAPABILITY_UNAVAILABLE, "${target.job.serviceId} is not available"))
+                fun unavailable() =
+                    reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.CAPABILITY_UNAVAILABLE, "${target.job.serviceId} is not available"))
+                val entry = visible(connection.caller, Operation.CANCEL, target.job.serviceId)
+                val binding = entry?.let(::bindingOf) ?: return unavailable()
                 binding.whenBound { outcome ->
+                    if (!platform.policy.allows(connection.caller, Operation.CANCEL, entry, null)) return@whenBound unavailable()
                     when (outcome) {
                         is BindOutcome.Failed -> reply(RuntimeResponse.notStarted(request.requestId, outcome.code, outcome.message))
                         // Ownership of the job is checked by the Service.
@@ -499,5 +530,6 @@ class RuntimeCore(
     private companion object {
         const val MAX_CREDIT_ATTEMPTS = 20
         const val CREDIT_RETRY_MILLIS = 20L
+        const val IDLE_CHECK_MILLIS = 100L
     }
 }

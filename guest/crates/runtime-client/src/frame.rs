@@ -24,6 +24,8 @@ pub const GOODBYE: &str = "goodbye";
 pub const PING: &str = "ping";
 pub const PONG: &str = "pong";
 pub const GUEST: &str = "guest";
+pub const PAIR: &str = "pair";
+pub const PAIR_RESULT: &str = "pairResult";
 
 /// Kind of a frame whose content is not a valid message. Its length was fine, so the stream goes on.
 pub const MALFORMED: &str = "malformed";
