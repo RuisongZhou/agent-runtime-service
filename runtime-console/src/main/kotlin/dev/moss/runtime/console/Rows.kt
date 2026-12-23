@@ -10,7 +10,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.longOrNull
 
-internal data class Row(val title: String, val detail: String = "", val warning: Boolean = false)
+/** The [key] stays the same while the text of a row changes. */
+internal data class Row(val title: String, val detail: String = "", val warning: Boolean = false, val key: String = title)
+
 internal fun JsonObject.value(key: String) = (get(key) as? JsonPrimitive)?.content
 internal fun JsonObject.number(key: String) = (get(key) as? JsonPrimitive)?.longOrNull
 private fun JsonObject.flag(key: String) = (get(key) as? JsonPrimitive)?.booleanOrNull
@@ -38,7 +40,7 @@ internal fun duration(millis: Long): String {
 }
 
 private fun MutableList<Row>.omitted(snapshot: JsonObject, key: String, label: String) {
-    snapshot.number("${key}Omitted")?.let { add(Row("另有 $it 项$label 超出快照容量", warning = true)) }
+    snapshot.number("${key}Omitted")?.let { add(Row("另有 $it 项$label 超出快照容量", warning = true, key = "omitted:$key")) }
 }
 
 private val issueTitles = mapOf(
@@ -77,14 +79,15 @@ internal fun catalogRows(snapshot: JsonObject) = buildList {
             }
         }
         add(Row("${entry.value("serviceId")}   ${entry.value("version").orEmpty()}", details.joinToString(System.lineSeparator()),
-            entry.value("reason") != null || health == "故障" || capabilities.any { "reason" in it }))
+            entry.value("reason") != null || health == "故障" || capabilities.any { "reason" in it }, "service:${entry.value("serviceId")}"))
     }
     for (issue in snapshot.rows("issues")) {
         val code = issue.value("code")
         val label = issue.value("serviceId") ?: issue.value("packageName")
         val details = listOfNotNull(issue.value("packageName")?.takeUnless { it == label }, issue.value("capabilityId"),
             issueTitles[code] ?: code, issue.value("reason")).joinToString(" · ")
-        add(Row("未接入  $label", details, true))
+        val key = listOf("packageName", "serviceId", "capabilityId", "code").joinToString(":") { issue.value(it).orEmpty() }
+        add(Row("未接入  $label", details, true, "issue:$key"))
     }
     omitted(snapshot, "services", "服务")
     omitted(snapshot, "issues", "接入问题")
@@ -96,27 +99,29 @@ internal fun activityRows(snapshot: JsonObject, caller: (String) -> String = { i
     for (call in snapshot.rows("calls")) {
         val phase = if (call.value("phase") == "pending") "等待派发" else "执行中"
         val elapsed = duration(call.number("elapsedMillis") ?: 0)
-        add(Row("$phase    ${call.value("serviceId")} / ${call.value("capabilityId")}", "${call.value("callerId")?.let(caller)} · $elapsed"))
+        add(Row("$phase    ${call.value("serviceId")} / ${call.value("capabilityId")}", "${call.value("callerId")?.let(caller)} · $elapsed",
+            key = "call:${call.value("invocationId")}"))
     }
     omitted(snapshot, "calls", "调用")
     if (isEmpty()) add(Row("当前无调用"))
     val ui = snapshot["systemUi"] as? JsonObject
-    if (ui == null) add(Row("system.ui    状态未知")) else {
+    if (ui == null) add(Row("system.ui    状态未知", key = "system.ui")) else {
         val holds = ui.rows("holds")
         val pending = ui.rows("awaitingReports").mapNotNull { it.value("serviceId") }
         for (hold in holds) {
             val title = if (hold.flag("confirmed") == true) "已占用" else "占用待核对"
-            add(Row("system.ui    $title", listOfNotNull(hold.value("serviceId"), hold.value("callerId")?.let(caller)).joinToString(" · ")))
+            add(Row("system.ui    $title", listOfNotNull(hold.value("serviceId"), hold.value("callerId")?.let(caller)).joinToString(" · "),
+                key = "hold:${hold.value("serviceId")}:${hold.value("callerId")}"))
         }
         if (ui.flag("recovering") == true || pending.isNotEmpty()) {
-            add(Row("system.ui    正在核对占用", pending.joinToString(" · ")))
-        } else if (holds.isEmpty() && "holdsOmitted" !in ui) add(Row("system.ui    空闲"))
+            add(Row("system.ui    正在核对占用", pending.joinToString(" · "), key = "system.ui"))
+        } else if (holds.isEmpty() && "holdsOmitted" !in ui) add(Row("system.ui    空闲", key = "system.ui"))
         omitted(ui, "holds", "占用记录")
         omitted(ui, "awaitingReports", "待核对服务")
     }
     val guests = snapshot.rows("guests")
     if (guests.isEmpty()) add(Row("虚拟机    无连接"))
-    for (guest in guests) add(Row("虚拟机    ${guest.value("id")}    ${guest.number("streams")} 路连接"))
+    for (guest in guests) add(Row("虚拟机    ${guest.value("id")}    ${guest.number("streams")} 路连接", key = "guest:${guest.value("id")}"))
     omitted(snapshot, "guests", "虚拟机连接")
 }
 
@@ -146,7 +151,7 @@ internal fun eventRows(snapshot: JsonObject, caller: (String) -> String = { it }
         val detail = listOfNotNull(code, fields?.value("service"), fields?.value("capability"), fields?.value("caller")?.let(caller),
             fields?.value("reason"), fields?.value("where"), fields?.value("suspended")).joinToString(" · ")
         add(Row("$title     ${event.value("time")?.let(::localTime).orEmpty()}", detail,
-            kind !in routineEvents))
+            kind !in routineEvents, "event:${event.value("time")}:$kind:$fields"))
     }
     omitted(snapshot, "events", "事件")
     if (isEmpty()) add(Row("暂无诊断事件"))

@@ -38,6 +38,26 @@ class AgentAccessTest {
     }
 
     @Test
+    fun theSuffixGrowsUntilItTellsAgentsWithTheSameNameApart() {
+        val names = access(names = """"agent:1-aaaa1111":"X","agent:2-bbbb1111":"X","agent:3-cccc2222":"X","agent:4-bbbb1111":"X","agent:1111":"X"""")
+        assertEquals("X（aaaa1111）", names.label("agent:1-aaaa1111"))
+        assertEquals("X（2-bbbb1111）", names.label("agent:2-bbbb1111"))
+        assertEquals("X（4-bbbb1111）", names.label("agent:4-bbbb1111"))
+        assertEquals("X（2222）", names.label("agent:3-cccc2222"))
+        assertEquals("the whole ID", "X（1111）", names.label("agent:1111"))
+        val ids = listOf("agent:1-aaaa1111", "agent:2-bbbb1111", "agent:3-cccc2222", "agent:4-bbbb1111", "agent:1111")
+        assertEquals(5, ids.map(names::label).toSet().size)
+    }
+
+    @Test
+    fun anUnsavedRevocationIsReportedByNewerRuntimesOnly() {
+        assertNull(access().unsaved)
+        fun reported(value: Boolean) = parseAccess("""{"schemaVersion":1,"enabled":true,"unsaved":$value,"services":[],"requests":[],"agents":[],"names":{}}""")!!.unsaved
+        assertEquals(true, reported(true))
+        assertEquals(false, reported(false))
+    }
+
+    @Test
     fun agentsAreShownByNameAndNeverAsVirtualMachines() {
         val state = access(names = """"agent:aa-1111":"DSH GO"""")
         val snapshot = parseSnapshot("""{"schemaVersion":1,"instanceId":"i",

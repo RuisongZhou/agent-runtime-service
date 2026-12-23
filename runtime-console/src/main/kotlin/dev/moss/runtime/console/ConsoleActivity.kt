@@ -16,7 +16,6 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.LinearLayout.LayoutParams
-import android.widget.ScrollView
 import android.widget.TextView
 
 class ConsoleActivity : Activity() {
@@ -26,17 +25,17 @@ class ConsoleActivity : Activity() {
     private var agentAccess = AccessState(null, "正在读取接入状态。")
     private var dialog: DecisionDialog? = null
 
-    /** A dialog that was open before the window changed its size. */
-    private var restored: Decision? = null
+    /** From a dialog that was open before the window was made again. */
+    private var restored: OpenDecision? = null
     private val status by lazy { label("", 30, PAPER, true) }
     private val detail by lazy { label("", 16, PALE) }
     private val version by lazy { label("", 19, PAPER, true) }
     private val uptime by lazy { label("", 19, PAPER, true) }
-    private val requests by lazy { ActionList("等待允许的智能体") }
-    private val agents by lazy { ActionList("智能体接入") }
-    private val services by lazy { Panel("Service 目录") }
-    private val activity by lazy { Panel("当前活动") }
-    private val events by lazy { Panel("最近事件") }
+    private val requests by lazy { ItemList("等待允许的智能体") }
+    private val agents by lazy { ItemList("智能体接入") }
+    private val services by lazy { ItemList("Service 目录") }
+    private val activity by lazy { ItemList("当前活动") }
+    private val events by lazy { ItemList("最近事件") }
     private val wide get() = resources.configuration.screenWidthDp >= 870
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -49,7 +48,7 @@ class ConsoleActivity : Activity() {
         }
         root.addView(toolbar())
         // With an ID, the position survives a change of the window size.
-        val scroll = ScrollView(this).apply { id = R.id.page; isFillViewport = true }
+        val scroll = SteadyScrollView(this).apply { id = R.id.page; isFillViewport = true }
         val page = FrameLayout(this)
         val content = column().apply {
             val margin = dp(if (wide) 28 else 12)
@@ -95,21 +94,24 @@ class ConsoleActivity : Activity() {
             agentAccess = it
             render()
         }
-        (lastNonConfigurationInstance as? Pair<*, *>)?.let { (status, agents) ->
-            current = status as ConsoleState
-            agentAccess = agents as AccessState
+        val previous = lastNonConfigurationInstance as? Retained
+        if (previous != null) {
+            current = previous.status
+            agentAccess = previous.access
         }
-        restored = savedInstanceState?.getString(DECISION)?.let(::decodeDecision)
+        restored = if (previous != null) previous.open else savedInstanceState?.getString(DECISION)?.let(OpenDecision::decode)
         render()
     }
 
-    /** Shown at once in the next window, so that the page has its height when the position is restored. */
+    /** The content is shown at once in the next window, so that the page has its height when the position is restored. */
+    private class Retained(val status: ConsoleState, val access: AccessState, val open: OpenDecision?)
+
     @Deprecated("The framework has no other way to hand over an object")
-    override fun onRetainNonConfigurationInstance(): Any = current to agentAccess
+    override fun onRetainNonConfigurationInstance(): Any = Retained(current, agentAccess, dialog?.open ?: restored)
 
     override fun onSaveInstanceState(state: Bundle) {
         super.onSaveInstanceState(state)
-        (dialog?.decision ?: restored)?.let { state.putString(DECISION, it.encode()) }
+        (dialog?.open ?: restored)?.let { state.putString(DECISION, it.encode()) }
     }
 
     override fun onStart() {
@@ -120,6 +122,8 @@ class ConsoleActivity : Activity() {
     override fun onStop() {
         connection.stop()
         access.close()
+        // Until the state is read again after coming back.
+        dialog?.update(null)
         super.onStop()
     }
 
@@ -195,16 +199,16 @@ class ConsoleActivity : Activity() {
         uptime.text = snapshot?.number("uptimeMillis")?.let(::duration) ?: "—"
         val unavailable = listOf(Row("状态暂不可用"))
         val caller = { id: String -> callerLabel(id, agentAccess.access) }
-        services.update(snapshot?.let(::catalogRows) ?: unavailable)
-        activity.update(snapshot?.let { activityRows(it, caller) } ?: unavailable)
-        events.update(snapshot?.let { eventRows(it, caller) } ?: unavailable)
+        services.update((snapshot?.let(::catalogRows) ?: unavailable).map(::Item))
+        activity.update((snapshot?.let { activityRows(it, caller) } ?: unavailable).map(::Item))
+        events.update((snapshot?.let { eventRows(it, caller) } ?: unavailable).map(::Item))
         renderAgents(agentAccess.access)
     }
 
     private fun renderAgents(access: AgentAccess?) {
         val waiting = access?.requests.orEmpty().map { request ->
             val source = "配对码  ${readableCode(request.code)}    ·    来源应用  ${sourceApp(request.uid)}"
-            Item(request.id + request.code, "${access!!.label(request.id)}  申请接入", source, true, listOf(Action("处理申请", true) {
+            Item(Row("${access!!.label(request.id)}  申请接入", source, true, request.id + request.code), listOf(Action("处理申请", true) {
                 open(Decision(Decision.Kind.ALLOW, request.id, request.code))
             }))
         }
@@ -213,7 +217,7 @@ class ConsoleActivity : Activity() {
         val allowed = access?.agents.orEmpty().map { agent ->
             val state = if (agent.streams > 0) "已连接" else "未连接"
             val detail = "可用服务  ${agent.services.joinToString("、", transform = access!!::serviceName)}\n来源应用  ${sourceApp(agent.uid)}"
-            Item(agent.id, "${access.label(agent.id)}    $state", detail, false, listOf(
+            Item(Row("${access.label(agent.id)}    $state", detail, key = agent.id), listOf(
                 Action("修改服务", true) { open(Decision(Decision.Kind.CHANGE, agent.id, selected = agent.services.toSet())) },
                 Action("撤销接入", false) { open(Decision(Decision.Kind.REVOKE, agent.id)) },
             ))
@@ -223,16 +227,22 @@ class ConsoleActivity : Activity() {
             !access.enabled -> "当前 Runtime 没有开放智能体接入。"
             else -> "还没有允许任何智能体。智能体首次连接时会提交申请，并显示在这里。"
         }
-        agents.update(allowed.ifEmpty { listOf(Item(empty, "", empty, false, emptyList())) })
+        val unsaved = Item(Row(
+            "撤销还没有保存", "撤销已经生效，但 Runtime 没能写入存储，正在自动重试。保存成功后这条提示会消失，在此之前请不要重启设备。", true, "unsaved",
+        ))
+        agents.update(listOfNotNull(unsaved.takeIf { access?.unsaved == true }) + allowed.ifEmpty { listOf(Item(Row("", empty, key = "empty"))) })
         dialog?.update(access)
         // Only with the current state, because the request may have ended meanwhile.
-        if (access != null && dialog == null) restored?.let { open(it) }
+        if (access != null && dialog == null) restored?.let(::open)
     }
 
-    private fun open(decision: Decision) {
+    private fun open(decision: Decision) = open(OpenDecision(decision))
+
+    private fun open(decision: OpenDecision) {
         val access = agentAccess.access ?: return
         restored = null
-        if (dialog != null || isFinishing) return
+        // The answer may have arrived while there was no window.
+        if (dialog != null || isFinishing || decision.done) return
         dialog = DecisionDialog(this, this.access, decision, access) { dialog = null }
     }
 
@@ -250,37 +260,36 @@ class ConsoleActivity : Activity() {
     }
 
     private class Action(val label: String, val primary: Boolean, val run: () -> Unit)
-    private class Item(val key: String, val title: String, val detail: String, val warning: Boolean, val actions: List<Action>)
+    private class Item(val row: Row, val actions: List<Action> = emptyList())
 
-    /** Rows with buttons. A row stays in place while its text changes, so the focus survives a refresh. */
-    private inner class ActionList(title: String) : LinearLayout(this@ConsoleActivity) {
-        private val rows = LinkedHashMap<String, ItemView>()
+    /** A row stays in place while its text changes, so neither the focus nor a screen reader loses it. */
+    private inner class ItemList(title: String) : LinearLayout(this@ConsoleActivity) {
+        private val rows = KeyedChildren<Item, ItemView>(
+            key = { it.row.key },
+            create = { ItemView(it.actions) },
+            update = { view, item -> view.update(item) },
+            insert = { view, index -> addView(view, index + 1) },
+            remove = ::removeView,
+        )
 
         init {
             orientation = VERTICAL
             background = surface(PAPER, 16)
             val margin = dp(if (wide) 24 else 16)
-            setPadding(margin, dp(18), margin, dp(14))
+            setPadding(margin, dp(18), margin, dp(12))
             addView(label(title, 22, INK, true))
         }
 
-        fun update(items: List<Item>) {
-            val keys = items.map { it.key }.toSet()
-            rows.keys.filter { it !in keys }.forEach { removeView(rows.remove(it)) }
-            items.forEachIndexed { index, item ->
-                val row = rows.getOrPut(item.key) { ItemView(item).also { addView(it, index + 1) } }
-                row.update(item)
-            }
-        }
+        fun update(items: List<Item>) = rows.show(items)
     }
 
-    private inner class ItemView(item: Item) : LinearLayout(this@ConsoleActivity) {
-        private val title = label("", 18, if (item.warning) AMBER else GREEN, true)
+    private inner class ItemView(actions: List<Action>) : LinearLayout(this@ConsoleActivity) {
+        private val title = label("", 18, GREEN, true)
         private val detail = label("", 16, MUTED).apply {
             setLineSpacing(dp(5).toFloat(), 1f)
             setPadding(0, dp(5), 0, dp(6))
         }
-        private val buttons = item.actions.map { button(it.label, it.primary) }
+        private val buttons = actions.map { button(it.label, it.primary) }
 
         init {
             orientation = VERTICAL
@@ -293,41 +302,16 @@ class ConsoleActivity : Activity() {
         }
 
         fun update(item: Item) {
-            title.replace(item.title)
-            title.visibility = if (item.title.isEmpty()) View.GONE else View.VISIBLE
-            detail.replace(item.detail)
+            title.replace(item.row.title)
+            title.setTextColor(if (item.row.warning) AMBER else GREEN)
+            detail.replace(item.row.detail)
             buttons.zip(item.actions) { button, action -> button.setOnClickListener { action.run() } }
         }
 
         /** Setting the same text would still lay out the page and interrupt a screen reader. */
         private fun TextView.replace(value: String) {
             if (text.toString() != value) text = value
-        }
-    }
-
-    private inner class Panel(title: String) : LinearLayout(this@ConsoleActivity) {
-        private var previous = emptyList<Row>()
-
-        init {
-            orientation = VERTICAL
-            background = surface(PAPER, 16)
-            val margin = dp(if (wide) 24 else 16)
-            setPadding(margin, dp(18), margin, dp(8))
-            addView(label(title, 22, INK, true))
-        }
-
-        fun update(rows: List<Row>) {
-            if (rows == previous) return
-            previous = rows
-            removeViews(1, childCount - 1)
-            for (row in rows) {
-                addView(View(context).apply { setBackgroundColor(LINE) }, LayoutParams(-1, dp(1)).apply { topMargin = dp(14) })
-                addView(label(row.title, 18, if (row.warning) AMBER else GREEN, true), spaced())
-                if (row.detail.isNotBlank()) addView(label(row.detail, 16, MUTED).apply {
-                    setLineSpacing(dp(5).toFloat(), 1f)
-                    setPadding(0, dp(5), 0, dp(6))
-                })
-            }
+            visibility = if (value.isBlank()) View.GONE else View.VISIBLE
         }
     }
 

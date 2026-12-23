@@ -25,6 +25,9 @@ internal class AccessConnection(private val context: Context, private val publis
     private var remote: IAgentAccess? = null
     private var reading = false
 
+    /** Whether a decision could be sent now. */
+    val ready get() = remote != null
+
     /** Called with every status, so both follow the same rhythm. */
     fun follow(availability: Availability) {
         if (availability != Availability.RUNNING) {
@@ -92,17 +95,20 @@ internal class AccessConnection(private val context: Context, private val publis
         }
     }
 
-    /** [done] gets the answer of the Runtime, or `lost` when nobody knows whether it was carried out. */
+    /**
+     * [done] gets the answer of the Runtime, or `lost` when nobody knows whether it was carried out. It is
+     * also told after this window is gone.
+     */
     fun decide(action: (IAgentAccess) -> String, done: (String) -> Unit) {
-        val target = remote ?: return done(LOST)
+        val target = remote ?: return done(OpenDecision.LOST)
         try {
             worker.execute {
                 val outcome = try {
                     action(target)
                 } catch (_: RemoteException) {
-                    LOST
+                    OpenDecision.LOST
                 } catch (_: RuntimeException) {
-                    LOST
+                    OpenDecision.LOST
                 }
                 handler.post {
                     done(outcome)
@@ -110,12 +116,11 @@ internal class AccessConnection(private val context: Context, private val publis
                 }
             }
         } catch (_: RejectedExecutionException) {
-            // The page is gone.
+            done(OpenDecision.LOST)
         }
     }
 
     private companion object {
         const val UNAVAILABLE = "接入管理暂不可用"
-        const val LOST = "lost"
     }
 }

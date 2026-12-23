@@ -20,16 +20,33 @@ internal data class AgentAccess(
     val services: List<ServiceChoice>,
     val requests: List<AgentRequest>,
     val agents: List<AllowedAgent>,
+    /** A revocation is in effect, but would not survive a restart yet. Null when the Runtime does not tell. */
+    val unsaved: Boolean?,
     private val names: Map<String, String>,
 ) {
-    /** Names are not unique, so equal ones get a part of their ID. */
+    /** Names are not unique, so equal ones get as much of the end of their ID as it takes to tell them apart. */
     fun label(id: String): String {
-        val name = names[id]?.ifBlank { null } ?: UNNAMED
-        val unique = names.none { (other, theirs) -> other != id && (theirs.ifBlank { null } ?: UNNAMED) == name }
-        return if (id in names && unique) name else "$name（${id.takeLast(4)}）"
+        val name = nameOf(id)
+        val others = names.keys.filter { it != id && nameOf(it) == name }
+        if (id in names && others.isEmpty()) return name
+        val length = generateSequence(SUFFIX) { it + SUFFIX }
+            .first { length -> length >= id.length || others.none { it.ending(length) == id.ending(length) } }
+        return "$name（${id.ending(length)}）"
     }
 
+    private fun nameOf(id: String) = names[id]?.ifBlank { null } ?: UNNAMED
+
     fun serviceName(id: String) = services.find { it.id == id }?.name ?: "$id（未安装）"
+
+    /**
+     * What the dialog offers, always in the same order. A Service the agent already has stays in the list
+     * while it is not installed, or saving would silently drop it.
+     */
+    fun offered(decision: Decision): List<ServiceChoice> {
+        val held = agents.find { it.id == decision.id }?.services.orEmpty()
+        val missing = held.filter { id -> services.none { it.id == id } }.map { ServiceChoice(it, serviceName(it), null) }
+        return (services + missing).sortedBy { it.id }
+    }
 
     /** Whether the user can still decide, and about the same request as when the dialog was opened. */
     fun accepts(decision: Decision) = when (decision.kind) {
@@ -42,7 +59,10 @@ internal data class AgentAccess(
     }
 }
 
-/** An open dialog. The code is the one the user sees, so a later request cannot take its place. */
+private const val SUFFIX = 4
+private fun String.ending(length: Int) = removePrefix(ContractNames.AGENT_CALLER_PREFIX).takeLast(length)
+
+/** What the user is about to decide. The code is the one the user sees, so a later request cannot take its place. */
 internal data class Decision(val kind: Kind, val id: String, val code: String = "", val selected: Set<String> = emptySet()) {
     enum class Kind { ALLOW, CHANGE, REVOKE }
 
@@ -78,6 +98,7 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
             val services = (agent.getValue("services") as JsonArray).map { (it as JsonPrimitive).content }
             AllowedAgent(agent.id(), agent.uid(), agent.number("streams")!!.toInt(), services)
         },
+        unsaved = json.value("unsaved")?.toBooleanStrictOrNull(),
         names = (json.getValue("names") as JsonObject).mapValues { (it.value as JsonPrimitive).content },
     )
 }.getOrNull()
@@ -85,7 +106,7 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
 /** Agents by name, everybody else by ID. */
 internal fun callerLabel(id: String, access: AgentAccess?) = when {
     !id.startsWith(ContractNames.AGENT_CALLER_PREFIX) -> id
-    access == null -> "智能体（${id.takeLast(4)}）"
+    access == null -> "智能体（${id.ending(SUFFIX)}）"
     else -> access.label(id)
 }
 

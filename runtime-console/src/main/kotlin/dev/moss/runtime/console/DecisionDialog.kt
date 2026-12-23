@@ -10,7 +10,6 @@ import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import dev.moss.runtime.api.IAgentAccess
 
 /**
@@ -20,50 +19,65 @@ import dev.moss.runtime.api.IAgentAccess
 internal class DecisionDialog(
     private val page: ConsoleActivity,
     private val connection: AccessConnection,
-    decision: Decision,
+    val open: OpenDecision,
     private var access: AgentAccess,
     private val closed: () -> Unit,
 ) {
-    var decision = decision
-        private set
+    private val kind = open.decision.kind
 
-    /** Null while the Runtime cannot be reached. */
-    private var current: AgentAccess? = access
-    private val label = access.label(decision.id)
+    /** Null while the Runtime cannot be reached, so that nothing can be decided. */
+    private var current: AgentAccess? = null
+    private val label = access.label(open.decision.id)
     private val choices = LinearLayout(page).apply { orientation = LinearLayout.VERTICAL }
-    private val problem = page.label("", 16, ConsoleActivity.AMBER).apply { visibility = View.GONE }
-    private var shown = emptyList<ServiceChoice>()
-    private var busy = false
-
-    /** The outcome is final and stays on the screen until the user closes the dialog. */
-    private var settled = false
+    private val boxes = mutableMapOf<String, CheckBox>()
+    private val none = page.label("还没有安装任何服务。", 16, ConsoleActivity.MUTED)
+    private val problem = page.label("", 16, ConsoleActivity.AMBER)
+    private val services = KeyedChildren<ServiceChoice, CheckBox>(
+        key = { it.id },
+        create = { service -> CheckBox(page).also { prepare(it, service.id) } },
+        update = { box, service ->
+            val text = describe(service)
+            if (box.text.toString() != text.toString()) box.text = text
+            box.isChecked = service.id in open.decision.selected
+        },
+        insert = choices::addView,
+        remove = { box ->
+            choices.removeView(box)
+            boxes.values.remove(box)
+        },
+    )
     private val dialog: AlertDialog
     private val confirm: Button
+    private val cancel: Button
     private val deny: Button?
+
+    /** Controls lose the focus while they are locked. */
+    private var focused: View? = null
 
     init {
         val body = LinearLayout(page).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(page.dp(24), page.dp(12), page.dp(24), page.dp(4))
         }
-        if (decision.kind == Decision.Kind.ALLOW) {
-            body.addView(page.label("配对码  ${readableCode(decision.code)}", 24, ConsoleActivity.GREEN, true).apply { setPadding(0, 0, 0, page.dp(8)) })
+        if (kind == Decision.Kind.ALLOW) {
+            body.addView(page.label("配对码  ${readableCode(open.decision.code)}", 24, ConsoleActivity.GREEN, true).apply { setPadding(0, 0, 0, page.dp(8)) })
         }
         body.addView(page.label(explanation(), 16, ConsoleActivity.MUTED).apply { setLineSpacing(page.dp(5).toFloat(), 1f) })
-        if (decision.kind != Decision.Kind.REVOKE) {
+        if (kind != Decision.Kind.REVOKE) {
             body.addView(page.label("可以使用的服务", 17, ConsoleActivity.INK, true), page.spaced())
+            body.addView(none, page.spaced())
             body.addView(choices)
         }
         body.addView(problem, page.spaced())
-        val title = when (decision.kind) {
+        val title = when (kind) {
             Decision.Kind.ALLOW -> "允许「$label」接入？"
             Decision.Kind.CHANGE -> "修改「$label」可以使用的服务"
             Decision.Kind.REVOKE -> "撤销「$label」的接入？"
         }
-        dialog = AlertDialog.Builder(page).setTitle(title).setView(ScrollView(page).apply { addView(body) })
-            .setPositiveButton(CONFIRM.getValue(decision.kind), null)
+        dialog = AlertDialog.Builder(page).setTitle(title).setView(SteadyScrollView(page).apply { addView(body) })
+            .setPositiveButton(CONFIRM.getValue(kind), null)
             .setNegativeButton("取消", null)
-            .apply { if (decision.kind == Decision.Kind.ALLOW) setNeutralButton("拒绝", null) }
+            .apply { if (kind == Decision.Kind.ALLOW) setNeutralButton("拒绝", null) }
             .setOnDismissListener { closed() }
             .show()
         // A click next to the dialog must not discard the selection.
@@ -71,65 +85,77 @@ internal class DecisionDialog(
         // Set afterwards, because the listeners of the builder close the dialog whatever the outcome is.
         confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         confirm.setOnClickListener { confirm() }
-        deny = dialog.getButton(AlertDialog.BUTTON_NEUTRAL).takeIf { decision.kind == Decision.Kind.ALLOW }
-        deny?.setOnClickListener { this.decision.let { d -> send { it.deny(d.id, d.code) } } }
+        cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+        deny = dialog.getButton(AlertDialog.BUTTON_NEUTRAL).takeIf { kind == Decision.Kind.ALLOW }
+        deny?.setOnClickListener { open.decision.let { d -> send { it.deny(d.id, d.code) } } }
+        open.changed = ::show
         update(access)
     }
 
-    private fun explanation(): String = when (decision.kind) {
+    private fun explanation(): String = when (kind) {
         Decision.Kind.ALLOW -> listOf(
             "请先确认配对码与智能体里显示的一致，不一致就不要允许。",
             "自报名称  $label",
-            "来源应用  ${access.requests.find { it.id == decision.id }?.let { page.sourceApp(it.uid, detailed = true) } ?: "未知"}",
+            "来源应用  ${access.requests.find { it.id == open.decision.id }?.let { page.sourceApp(it.uid, detailed = true) } ?: "未知"}",
             "名称由对方填写，来源应用由系统识别，都仅供参考。",
         ).joinToString("\n")
         Decision.Kind.CHANGE -> "取消勾选的服务会立即停止提供。"
         Decision.Kind.REVOKE -> "它会立即失去所有服务，正在执行的调用可以完成。以后要重新接入，需要再次申请并核对配对码。"
     }
 
+    private fun prepare(box: CheckBox, service: String) = box.run {
+        boxes[service] = this
+        textSize = 17f
+        typeface = Typeface.DEFAULT
+        setTextColor(ConsoleActivity.INK)
+        setPadding(page.dp(8), page.dp(8), 0, page.dp(8))
+        isChecked = service in open.decision.selected
+        setOnCheckedChangeListener { _, on ->
+            open.select(service, on)
+            show()
+        }
+    }
+
+    private fun describe(service: ServiceChoice) = SpannableStringBuilder(service.name).apply {
+        val start = length
+        append("\n").append(service.description ?: service.id)
+        setSpan(RelativeSizeSpan(0.85f), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        setSpan(ForegroundColorSpan(ConsoleActivity.MUTED), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
     /** [next] is null while the Runtime cannot be reached. */
     fun update(next: AgentAccess?) {
-        current = next
+        // In a new window the last state is shown before the connection is back.
+        current = next?.takeIf { connection.ready }
         if (next != null) access = next
-        // A Service the agent already has stays in the list, or saving would silently drop it.
-        val held = access.agents.find { it.id == decision.id }?.services.orEmpty()
-        val missing = held.filter { id -> access.services.none { it.id == id } }.map { ServiceChoice(it, access.serviceName(it), null) }
-        if (decision.kind != Decision.Kind.REVOKE && access.services + missing != shown) list(access.services + missing)
-        enable()
-        if (next?.accepts(decision) == false && !busy && !settled) tell(PROBLEMS.getValue("gone"))
+        val offered = access.offered(open.decision)
+        open.follow(next, offered)
+        if (kind != Decision.Kind.REVOKE) {
+            services.show(offered)
+            none.visibility = if (offered.isEmpty()) View.VISIBLE else View.GONE
+        }
+        show()
     }
 
-    private fun enable() {
-        confirm.isEnabled = !busy && !settled && decision.isReady(current)
-        deny?.isEnabled = !busy && current?.accepts(decision) == true
-    }
-
-    private fun list(services: List<ServiceChoice>) {
-        shown = services
-        decision = decision.copy(selected = decision.selected.intersect(services.map { it.id }.toSet()))
-        choices.removeAllViews()
-        if (services.isEmpty()) choices.addView(page.label("还没有安装任何服务。", 16, ConsoleActivity.MUTED), page.spaced())
-        for (service in services) choices.addView(CheckBox(page).apply {
-            text = SpannableStringBuilder(service.name).apply {
-                val start = length
-                append("\n").append(service.description ?: service.id)
-                setSpan(RelativeSizeSpan(0.85f), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                setSpan(ForegroundColorSpan(ConsoleActivity.MUTED), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
-            textSize = 17f
-            typeface = Typeface.DEFAULT
-            setTextColor(ConsoleActivity.INK)
-            setPadding(page.dp(8), page.dp(8), 0, page.dp(8))
-            isChecked = service.id in decision.selected
-            setOnCheckedChangeListener { _, on ->
-                decision = decision.toggle(service.id, on)
-                enable()
-            }
-        })
+    private fun show() {
+        if (open.done) return dismiss()
+        // While the answer is under way, leaving would hide it.
+        dialog.setCancelable(!open.sending)
+        confirm.isEnabled = open.canConfirm(current)
+        deny?.isEnabled = open.canDeny(current)
+        cancel.isEnabled = !open.sending
+        boxes.values.forEach { it.isEnabled = !open.sending }
+        val message = open.problem.orEmpty()
+        if (problem.text.toString() != message) problem.text = message
+        problem.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
+        if (!open.sending) {
+            focused?.takeIf { it.isAttachedToWindow && it.isEnabled }?.requestFocus()
+            focused = null
+        }
     }
 
     private fun confirm() {
-        val decision = decision
+        val decision = open.decision
         val services = decision.selected.toTypedArray()
         when (decision.kind) {
             Decision.Kind.ALLOW -> send { it.allow(decision.id, decision.code, services) }
@@ -139,36 +165,19 @@ internal class DecisionDialog(
     }
 
     private fun send(action: (IAgentAccess) -> String) {
-        busy = true
-        enable()
-        connection.decide(action) { outcome ->
-            busy = false
-            enable()
-            when {
-                outcome == "done" -> dismiss()
-                outcome == "failed" && decision.kind == Decision.Kind.REVOKE -> {
-                    settled = true
-                    enable()
-                    tell("已经停止接入，但还没有写入存储。Runtime 会自动重试保存，在此之前请不要重启设备。")
-                }
-                else -> tell(PROBLEMS[outcome] ?: "Runtime 没有保存成功，请重试。")
-            }
-        }
+        focused = dialog.currentFocus
+        open.send()
+        show()
+        // Not told to this window, which may be gone by then.
+        connection.decide(action, open::answer)
     }
 
-    private fun tell(message: String) {
-        problem.text = message
-        problem.visibility = View.VISIBLE
+    fun dismiss() {
+        open.changed = {}
+        dialog.dismiss()
     }
-
-    fun dismiss() = dialog.dismiss()
 
     private companion object {
-        val PROBLEMS = mapOf(
-            "gone" to "这项申请或授权已经失效。请关闭后查看最新状态。",
-            "invalid" to "所选服务已经变化，请重新选择。",
-            "lost" to "与 Runtime 的连接中断。请核对当前状态后再操作。",
-        )
         val CONFIRM = mapOf(Decision.Kind.ALLOW to "允许", Decision.Kind.CHANGE to "保存", Decision.Kind.REVOKE to "撤销接入")
     }
 }
