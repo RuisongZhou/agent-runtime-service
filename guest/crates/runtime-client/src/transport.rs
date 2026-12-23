@@ -167,13 +167,14 @@ impl Endpoint {
                 }
                 UnixListener::bind(path).map(Listener::Unix)
             }
-            Self::UnixAbstract(_) => Err(unsupported("listening on abstract sockets")),
+            Self::UnixAbstract(name) => linux::listen_abstract(name).map(Listener::Unix),
             Self::Tcp(address) => TcpListener::bind(address).map(Listener::Tcp),
             Self::Vsock { cid, port } => linux::listen_vsock(*cid, *port).map(Listener::Vsock),
         }
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn unsupported(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, format!("{what} is not supported here"))
 }
@@ -227,6 +228,10 @@ mod linux {
     #[cfg(target_os = "linux")]
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::SocketAddr;
+
+    pub fn listen_abstract(name: &str) -> io::Result<UnixListener> {
+        UnixListener::bind_addr(&SocketAddr::from_abstract_name(name)?)
+    }
 
     pub fn connect_abstract(name: &str) -> io::Result<Stream> {
         UnixStream::connect_addr(&SocketAddr::from_abstract_name(name)?).map(Stream::from_fd)
@@ -288,6 +293,10 @@ mod linux {
 mod linux {
     use super::*;
 
+    pub fn listen_abstract(_: &str) -> io::Result<UnixListener> {
+        Err(unsupported("abstract sockets"))
+    }
+
     pub fn connect_abstract(_: &str) -> io::Result<Stream> {
         Err(unsupported("abstract sockets"))
     }
@@ -308,6 +317,19 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn abstract_endpoint_needs_no_socket_file() {
+        let endpoint = Endpoint::UnixAbstract(crate::new_id());
+        let listener = endpoint.listen().unwrap();
+        let mut client = endpoint.connect().unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(b"hello").unwrap();
+        let mut bytes = [0; 5];
+        server.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"hello");
+    }
 
     #[test]
     fn endpoints_have_one_textual_form() {
