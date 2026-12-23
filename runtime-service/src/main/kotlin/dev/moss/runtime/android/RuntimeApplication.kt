@@ -1,7 +1,11 @@
 package dev.moss.runtime.android
 
 import android.app.Application
+import android.content.ComponentName
+import android.content.Intent
+import android.content.ServiceConnection
 import android.os.Binder
+import android.os.IBinder
 import android.provider.Settings
 import android.util.Log
 import dev.moss.runtime.BuildConfig
@@ -20,6 +24,13 @@ open class RuntimeApplication : Application() {
         private set
     lateinit var guests: GuestEndpoint
         private set
+    @Volatile var foreground = false
+        internal set
+
+    private val diagnosticsConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, service: IBinder) = Unit
+        override fun onServiceDisconnected(name: ComponentName) = Unit
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -42,6 +53,7 @@ open class RuntimeApplication : Application() {
         core.start()
         guests = GuestEndpoint(core, config, telemetry)
         if (resources.getBoolean(R.bool.guest_gateway_socket)) guests.listen(GUEST_SOCKET)
+        bindService(Intent(this, RuntimeDiagnosticsService::class.java), diagnosticsConnection, BIND_AUTO_CREATE)
     }
 
     protected open fun onPackageChanged(packageName: String) = core.catalog.refreshPackage(packageName)

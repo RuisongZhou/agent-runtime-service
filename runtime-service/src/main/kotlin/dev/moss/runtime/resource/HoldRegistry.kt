@@ -225,6 +225,12 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
             unreported.map { "waiting for a report from $it" }
     }
 
+    data class Status(val holds: List<Pair<Hold, Boolean>>, val awaitingReports: Set<String>)
+
+    fun status(): Status = synchronized(lock) {
+        Status(records.values.map { it.hold to it.confirmed }, unreported.toSet())
+    }
+
     private fun put(hold: Hold, generation: Long?, confirmed: Boolean, dispatched: Boolean = true) {
         records[hold.holdId] = Record(hold, generation, confirmed, dispatched, System.nanoTime(), ++changes)
     }

@@ -30,6 +30,8 @@ class GuestEndpoint(private val core: RuntimeCore, private val config: RuntimeCo
     private val sessions = AtomicInteger()
     private val streams = HashMap<String, ArrayDeque<Closeable>>()
 
+    fun connectedGuests(): Map<String, Int> = synchronized(streams) { streams.mapValues { it.value.size } }
+
     /** Protected by the permission of the exporting component. */
     override fun attach(guestId: String?, channel: ParcelFileDescriptor?) {
         requireNotNull(channel) { "channel is required" }

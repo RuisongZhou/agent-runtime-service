@@ -22,6 +22,7 @@ class Telemetry(private val sink: EventSink) {
     }
 
     private val recent = ArrayDeque<String>()
+    private val recentDiagnostics = ArrayDeque<DiagnosticEvent>()
     private val counters = TreeMap<String, Long>()
     private val timings = TreeMap<String, Timing>()
 
@@ -29,8 +30,18 @@ class Telemetry(private val sink: EventSink) {
     fun event(kind: String, vararg fields: Pair<String, Any?>, error: Throwable? = null) {
         val line = fields.filter { it.second != null }.joinToString(" ", "$kind ") { "${it.first}=${it.second}" }.trim()
         synchronized(this) {
+            val time = Instant.now()
             if (recent.size == MAX_RECENT) recent.removeFirst()
-            recent.addLast("${Instant.now()} $line")
+            recent.addLast("$time $line")
+            if (kind in DIAGNOSTIC_KINDS || (kind == "call_settled" && fields.any { it.first == "code" && it.second != null })) {
+                val details = fields.mapNotNull { (key, value) ->
+                    if (value == null || key !in DIAGNOSTIC_FIELDS) null
+                    else if (key == "reason" && value.toString().startsWith("protocol error:")) key to "protocol error"
+                    else key to value.toString().take(200)
+                }.toMap()
+                if (recentDiagnostics.size == MAX_DIAGNOSTIC_EVENTS) recentDiagnostics.removeFirst()
+                recentDiagnostics.addLast(DiagnosticEvent(time, kind, details))
+            }
             increment(kind)
         }
         sink.write(line, error)
@@ -58,6 +69,10 @@ class Telemetry(private val sink: EventSink) {
 
     fun counter(name: String): Long = synchronized(this) { counters[name] ?: 0 }
 
+    data class DiagnosticEvent(val time: Instant, val kind: String, val fields: Map<String, String>)
+
+    fun diagnostics(): List<DiagnosticEvent> = synchronized(this) { recentDiagnostics.reversed() }
+
     fun dump(): String = synchronized(this) {
         buildString {
             appendLine("counters:")
@@ -74,6 +89,12 @@ class Telemetry(private val sink: EventSink) {
 
     private companion object {
         const val MAX_RECENT = 256
+        const val MAX_DIAGNOSTIC_EVENTS = 64
         const val MAX_COUNTERS = 2_000
+        val DIAGNOSTIC_FIELDS = setOf("where", "code", "service", "capability", "reason", "caller", "status", "execution", "suspended", "cause")
+        val DIAGNOSTIC_KINDS = setOf(
+            "internal_error", "disconnected", "guest_stream_failed", "guest_refused", "binding_lost", "contract_conflict",
+            "call_refused", "cancel_not_delivered", "hold_state_missing", "hold_acquired", "hold_released", "hold_check_finished",
+        )
     }
 }
