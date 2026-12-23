@@ -47,7 +47,8 @@ internal class Pairings(
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
     private val saveRetryMillis: Long = 30_000,
 ) : CallerPolicy {
-    private class Agent(val id: String, val name: String, val uid: Int, val digest: String, val services: Set<String>)
+    /** Each Service has a number that is new whenever the user adds it, also when it was there before. */
+    private class Agent(val id: String, val name: String, val uid: Int, val digest: String, val services: Map<String, Long>)
     private class Request(val agent: Agent, val code: String, val expires: Long)
 
     /** Wire values of `pairResult`. */
@@ -95,6 +96,9 @@ internal class Pairings(
     @Volatile
     private var grants: Map<String, Agent> = emptyMap()
 
+    /** Not stored, because no request outlives the process. */
+    private var additions = 0L
+
     /**
      * Told after the grant of an agent changed, so that open connections follow. [withdrawn] are the
      * Services it lost. The next decision waits for the return: what is allowed again must not find
@@ -108,7 +112,16 @@ internal class Pairings(
     }
 
     override fun allows(caller: Caller, operation: Operation, entry: CatalogEntry, capability: CapabilityDeclaration?): Boolean =
-        caller.kind != Caller.Kind.AGENT || grants[caller.callerId]?.services?.contains(entry.serviceId) == true
+        caller.kind != Caller.Kind.AGENT || grants[caller.callerId]?.services?.containsKey(entry.serviceId) == true
+
+    override fun permit(caller: Caller): Permit {
+        if (caller.kind != Caller.Kind.AGENT) return super.permit(caller)
+        val then = grants[caller.callerId]?.services.orEmpty()
+        return Permit { _, entry, _ ->
+            val addition = then[entry.serviceId]
+            addition != null && addition == grants[caller.callerId]?.services?.get(entry.serviceId)
+        }
+    }
 
     override fun admits(caller: Caller): Boolean = caller.kind != Caller.Kind.AGENT || caller.callerId in grants
 
@@ -130,7 +143,7 @@ internal class Pairings(
         if (request != null) return Reply(Status.PENDING, request.code)
         if (!renew) closed[digest]?.let { return Reply(it) }
         if (!mayAsk(uid)) return Reply(Status.BUSY)
-        val agent = Agent("${ContractNames.AGENT_CALLER_PREFIX}${UUID.randomUUID()}", readable(name), uid, digest, emptySet())
+        val agent = Agent("${ContractNames.AGENT_CALLER_PREFIX}${UUID.randomUUID()}", readable(name), uid, digest, emptyMap())
         val code = generateSequence { random.nextInt(1_000_000).toString().padStart(6, '0') }
             .first { code -> requests.values.none { it.code == code } }
         closed.remove(digest)
@@ -186,7 +199,7 @@ internal class Pairings(
     /** A Service the agent already has may stay selected while it is not installed. */
     fun change(id: String, services: Set<String>, available: Set<String>): Outcome = decide(id) {
         val agent = grants[id] ?: return@decide Outcome.GONE
-        if (services.isEmpty() || !(available + agent.services).containsAll(services)) return@decide Outcome.INVALID
+        if (services.isEmpty() || !(available + agent.services.keys).containsAll(services)) return@decide Outcome.INVALID
         if (!save(grants + (id to agent.with(services)))) return@decide Outcome.FAILED
         report("agent_changed", agent)
         Outcome.DONE
@@ -223,13 +236,13 @@ internal class Pairings(
             action()
         }
         // Without the inner lock, because connections take their own.
-        if (grants !== before) onChange(id, before[id]?.services.orEmpty() - grants[id]?.services.orEmpty())
+        if (grants !== before) onChange(id, before[id]?.services?.keys.orEmpty() - grants[id]?.services?.keys.orEmpty())
         outcome
     }
 
     private fun requestOf(id: String, code: String) = requests.values.find { it.agent.id == id && it.code == code }
 
-    private fun Agent.with(services: Set<String>) = Agent(id, name, uid, digest, services)
+    private fun Agent.with(selected: Set<String>) = Agent(id, name, uid, digest, selected.associateWith { services[it] ?: ++additions })
 
     private fun expire() {
         val time = now()
@@ -268,7 +281,7 @@ internal class Pairings(
             put("agents", JsonArray(grants.values.map {
                 describe(it) {
                     put("streams", streams[it.id].orEmpty().size)
-                    put("services", JsonArray(it.services.sorted().map(::JsonPrimitive)))
+                    put("services", JsonArray(it.services.keys.sorted().map(::JsonPrimitive)))
                 }
             }))
             put("unsaved", unsaved)
@@ -287,7 +300,7 @@ internal class Pairings(
                         put("name", agent.name)
                         put("uid", agent.uid)
                         put("digest", agent.digest)
-                        put("services", JsonArray(agent.services.map(::JsonPrimitive)))
+                        put("services", JsonArray(agent.services.keys.map(::JsonPrimitive)))
                     })
                 }
             })
@@ -347,7 +360,7 @@ internal class Pairings(
         val services = (json["services"] as JsonArray).map { (it as JsonPrimitive).content }.toSet()
         if (services.isEmpty() || !services.all(EnvelopeCodec::isValidId)) throw MalformedJsonException("services are invalid")
         val uid = (json["uid"] as? JsonPrimitive)?.intOrNull ?: throw MalformedJsonException("uid is missing")
-        return Agent(field("id"), field("name"), uid, field("digest"), services)
+        return Agent(field("id"), field("name"), uid, field("digest"), services.associateWith { 0L })
     }
 
     private companion object {

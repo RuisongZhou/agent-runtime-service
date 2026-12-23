@@ -11,6 +11,14 @@ data class Caller(val callerId: String, val kind: Kind, val diagnostics: Boolean
 }
 
 /**
+ * What one request may do. It follows the policy, but only to less: what the caller could not use when the
+ * request arrived, or lost at any time since then, stays out of reach even if the caller has it again.
+ */
+fun interface Permit {
+    fun allows(operation: Operation, entry: CatalogEntry, capability: CapabilityDeclaration?): Boolean
+}
+
+/**
  * Decides what a caller may see and use. Applied to discovery, details, calls and cancellation separately.
  * Without a capability the question is whether the caller may use the Service at all.
  */
@@ -19,6 +27,9 @@ fun interface CallerPolicy {
 
     /** Whether the caller may stay connected. */
     fun admits(caller: Caller): Boolean = true
+
+    /** Taken when a request of the caller arrives, and asked instead of the policy for as long as it is handled. */
+    fun permit(caller: Caller): Permit = Permit { operation, entry, capability -> allows(caller, operation, entry, capability) }
 
     companion object {
         /**

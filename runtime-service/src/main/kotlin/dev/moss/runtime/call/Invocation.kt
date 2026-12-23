@@ -6,6 +6,7 @@ import dev.moss.runtime.connection.ClientConnection
 import dev.moss.runtime.contract.CapabilityDeclaration
 import dev.moss.runtime.contract.RequestBody
 import dev.moss.runtime.contract.RuntimeRequest
+import dev.moss.runtime.policy.Permit
 import java.util.concurrent.ScheduledFuture
 
 /**
@@ -17,6 +18,8 @@ class Invocation(
     val connection: ClientConnection,
     val request: RuntimeRequest,
     val call: RequestBody.Call,
+    /** What the caller could use when the request arrived, and has not lost since. */
+    val permit: Permit,
     /** Monotonic, so a step of the wall clock does not affect calls under way. */
     private val expiresNanos: Long,
 ) {
@@ -34,9 +37,6 @@ class Invocation(
     val isExpired: Boolean get() = System.nanoTime() - expiresNanos >= 0
 
     @Volatile var phase = Phase.PENDING
-
-    /** The caller lost the Service in the meantime. It may have it again, but this call starts nothing new there. */
-    @Volatile var withheld = false
     var entry: CatalogEntry? = null
     var capability: CapabilityDeclaration? = null
     var bound: BoundService? = null

@@ -5,8 +5,10 @@ import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.Frame
 import dev.moss.runtime.contract.FrameReader
 import dev.moss.runtime.contract.Frames
+import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.policy.Pairings
 import java.io.Closeable
 import java.io.File
@@ -476,6 +478,93 @@ class AgentGateTest {
         agent.startCall("memory", "read", "new")
         assertEquals("new", memory.next().request.requestId)
         assertEquals(1, memory.invokeCount.get())
+    }
+
+    /** The two places where a request can wait after the Runtime received it. Each starts a delay and returns how to end it. */
+    private val delays = mapOf<String, (TestClient) -> () -> Unit>(
+        "behind other requests" to { client ->
+            CountDownLatch(1).let { resume -> client.connection.lane.execute(resume::await); resume::countDown }
+        },
+        "for the catalog" to { _ ->
+            val resume = CountDownLatch(1)
+            harness.core.catalog.afterRefresh(resume::await)
+            harness.core.catalog.refreshAll(trustChanged = true)
+            resume::countDown
+        },
+    )
+
+    /** Sends one request of every kind with [delay], and allows both Services again before any of them is looked at. */
+    private fun assertRefusedAfterReturn(delay: String, removedFirst: Boolean) {
+        val what = "waiting $delay, removed ${if (removedFirst) "before" else "after"} the requests"
+        val both = setOf("memory", "screen")
+        val id = pairings.agents().singleOrNull()?.id() ?: run { Agent().present(); allow("memory", "screen") }
+        val agent = TestClient(harness, Caller(id, Caller.Kind.AGENT, diagnostics = false))
+        val others = listOf(harness.local(), harness.guest())
+        agent.discover()
+        memory.invocations.clear()
+        val before = memory.invokeCount.get()
+
+        fun remove() = assertEquals(Pairings.Outcome.DONE, pairings.change(id, setOf("screen"), both))
+        if (removedFirst) remove()
+        val resume = delays.getValue(delay)(agent)
+        val refused = listOf(
+            agent.call("memory", "watch"), agent.call("memory", "read"),
+            agent.send(Operation.GET_HEALTH, fields = """{"serviceId":"memory"}"""),
+            agent.send(Operation.CANCEL, fields = """{"jobRef":{"serviceId":"memory","jobId":"j1"}}"""),
+        )
+        val discovery = agent.send(Operation.DISCOVER, fields = "{}")
+        val kept = agent.call("screen", "tap")
+        val unaffected = others.map { it to it.call("memory", "read") }
+        if (!removedFirst) remove()
+        assertEquals(Pairings.Outcome.DONE, pairings.change(id, both, both))
+        resume()
+
+        screen.next().complete()
+        assertEquals("$what: another Service", "ok", agent.answer(kept).status())
+        for (request in refused) {
+            val answer = agent.answer(request)
+            assertEquals("$what: $answer", "CAPABILITY_UNAVAILABLE" to "not_started", answer.code() to answer.execution())
+        }
+        assertEquals("$what: discovery", listOf("screen"), servicesIn(agent.answer(discovery)))
+        repeat(others.size) { memory.next().complete() }
+        for ((client, request) in unaffected) assertEquals("$what: ${client.caller.kind}", "ok", client.answer(request).status())
+
+        val next = agent.call("memory", "read")
+        assertEquals("$what: only later requests are carried out", next, memory.next().also { it.complete() }.request.requestId)
+        assertEquals("ok", agent.answer(next).status())
+        assertEquals(both, servicesIn(agent.discover()).toSet())
+        assertEquals(what, before + others.size + 1, memory.invokeCount.get())
+        (others + agent).forEach(TestClient::close)
+    }
+
+    private fun servicesIn(answer: JsonObject) = answer["result"]!!.jsonObject.getValue("services").jsonArray.map { it.jsonObject.string("serviceId") }
+
+    @Test
+    fun requestsReceivedWhileAServiceIsRemovedStayRefusedWhenItIsAllowedAgain() =
+        delays.keys.forEach { assertRefusedAfterReturn(it, removedFirst = true) }
+
+    @Test
+    fun requestsReceivedBeforeARemovalAreNotCarriedOutAfterTheServiceIsAllowedAgain() =
+        delays.keys.forEach { assertRefusedAfterReturn(it, removedFirst = false) }
+
+    @Test
+    fun noCallSentWhileAServiceIsRemovedIsCarriedOutHoweverSoonItReturns() {
+        val both = setOf("memory", "screen")
+        Agent().present()
+        val id = allow("memory", "screen")
+        val agent = TestClient(harness, Caller(id, Caller.Kind.AGENT, diagnostics = false))
+        repeat(200) { round ->
+            pairings.change(id, setOf("screen"), both)
+            // Ends before, during or after the next decision.
+            agent.connection.lane.execute { Thread.sleep(round % 20L) }
+            val refused = List(4) { agent.call("memory", "read") }
+            pairings.change(id, both, both)
+            val allowed = agent.call("memory", "read")
+            assertEquals("round $round", allowed, memory.next().also { it.complete() }.request.requestId)
+            for (request in refused) assertEquals("round $round", "CAPABILITY_UNAVAILABLE", agent.answer(request).code())
+            assertEquals("ok", agent.answer(allowed).status())
+        }
+        assertEquals(200, memory.invokeCount.get())
     }
 
     @Test
