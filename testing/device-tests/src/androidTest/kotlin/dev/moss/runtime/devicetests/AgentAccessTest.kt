@@ -4,11 +4,13 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
+import android.util.Log
 import dev.moss.runtime.api.IAgentAccess
 import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.ContractNames
@@ -19,6 +21,9 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -59,6 +64,15 @@ class AgentAccessTest {
             return expect(Frames.RESPONSE)
         }
 
+        /** The start of a frame, one byte at a time, until the Runtime has enough of it. */
+        fun trickle(stop: AtomicBoolean) {
+            for (byte in byteArrayOf(0, 0, 0, 100) + ByteArray(100) { ' '.code.toByte() }) {
+                if (stop.get()) return
+                socket.outputStream.write(byte.toInt())
+                Thread.sleep(100)
+            }
+        }
+
         fun ended(): Boolean = try {
             while (frames.next() != null) Unit
             true
@@ -95,6 +109,69 @@ class AgentAccessTest {
     } catch (e: IOException) {
         assumeFalse("The SELinux policy of this device keeps apps away from the socket", e.message.orEmpty().contains("Permission denied"))
         throw e
+    }
+
+    /** Neither by itself nor with an interface that somebody passed on. */
+    @Test
+    fun anOrdinaryAppCannotReachTheManagement() {
+        Device.install("untrusted")
+        try {
+            assertEquals(
+                "it asks for the permission, but has another signature", PackageManager.PERMISSION_DENIED,
+                Device.context.packageManager.checkPermission(ContractNames.PERMISSION_MANAGE_AGENTS, "dev.moss.fixture.untrusted"),
+            )
+            assertEquals("denied", Device.control("untrusted", "bindAgentAccess").getString("outcome"))
+            manage { access ->
+                assertEquals("this app may", "gone", access.revoke("agent:unknown"))
+                val extras = Bundle().apply { putBinder("remote", access.asBinder()) }
+                assertTrue(Device.control("untrusted", "readAgentAccess", "agent:unknown", extras).getBoolean("denied"))
+            }
+        } finally {
+            Device.uninstall("untrusted")
+        }
+    }
+
+    /** Streams that say nothing, or say it very slowly, only take places of their own app. */
+    @Test
+    fun slowStreamsDoNotHoldUpLocalCallers() {
+        Device.install("alpha")
+        TestApp().use { app ->
+            assumeAppsMayConnect()
+            assertTrue("fixture.alpha" in app.services(refresh = true))
+            assertOk(app.call("alpha", "echo"))
+            val stop = AtomicBoolean()
+            val opened = AtomicInteger()
+            val slow = List(8) { n ->
+                thread {
+                    while (!stop.get()) {
+                        try {
+                            Agent().use { agent ->
+                                opened.incrementAndGet()
+                                if (n % 2 == 0) agent.trickle(stop) else agent.ended()
+                            }
+                        } catch (_: IOException) {
+                            // Refused, because the others already take the places of this app.
+                        }
+                        Thread.sleep(50)
+                    }
+                }
+            }
+            try {
+                eventually("the places are taken") { opened.get() >= 8 }
+                val millis = List(60) {
+                    val start = System.nanoTime()
+                    assertOk(app.call("alpha", "echo", timeout = 3_000))
+                    assertTrue("fixture.alpha" in app.services())
+                    Thread.sleep(100)
+                    (System.nanoTime() - start) / 1_000_000 - 100
+                }.sorted()
+                Log.i("AgentAccessTest", "streams=${opened.get()} call and discovery: median ${millis[30]} ms, longest ${millis.last()} ms")
+                assertTrue("the longest took ${millis.last()} ms", millis.last() < 1_000)
+            } finally {
+                stop.set(true)
+                slow.forEach { it.join(15_000) }
+            }
+        }
     }
 
     @Test

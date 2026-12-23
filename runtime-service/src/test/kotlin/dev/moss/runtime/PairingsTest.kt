@@ -1,5 +1,6 @@
 package dev.moss.runtime
 
+import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.sha256
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.observe.Telemetry
@@ -12,7 +13,10 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import kotlin.concurrent.thread
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
@@ -269,9 +273,99 @@ class PairingsTest {
         assertEquals(Outcome.FAILED, pairings.revoke(id))
         assertEquals(Status.REVOKED, pairings.ask(1).status)
         assertEquals("the record still allows it", 1, open().agents().size)
+        assertTrue(pairings.unsaved())
+        Thread.sleep(200)
+        assertTrue("the user is told until it is stored", pairings.unsaved())
         blocker.delete()
-        eventually("the revocation is stored without another decision") { open().agents().isEmpty() }
+        eventually("the revocation is stored without another decision") { !pairings.unsaved() }
+        assertTrue(open().agents().isEmpty())
         assertEquals(Status.REVOKED, open().ask(1).status)
+    }
+
+    private fun Pairings.unsaved() = snapshot().getValue("unsaved").toString().toBooleanStrict()
+
+    @Test
+    fun aRevocationIsStoredWithTheNextDecisionAndTheNextFailureIsTriedAgainToo() {
+        val pairings = open()
+        val blocker = File(file.path + ".tmp")
+        val ids = (1..3).map {
+            pairings.ask(it, uid = 20_000 + it)
+            pairings.allowOnly("memory", "screen")
+        }
+        assertFalse(pairings.unsaved())
+        blocker.mkdir()
+        assertEquals(Outcome.FAILED, pairings.revoke(ids[0]))
+        assertEquals(Outcome.FAILED, pairings.change(ids[1], setOf("memory"), installed))
+        assertTrue(pairings.unsaved())
+        blocker.delete()
+        assertEquals(Outcome.DONE, pairings.change(ids[1], setOf("memory"), installed))
+        assertFalse(pairings.unsaved())
+        assertEquals(ids.drop(1), open().agents().map { it.id() })
+        blocker.mkdir()
+        assertEquals(Outcome.FAILED, pairings.revoke(ids[2]))
+        blocker.delete()
+        eventually("stored without another decision") { open().agents().map { it.id() } == listOf(ids[1]) }
+    }
+
+    @Test
+    fun changesNameTheServicesThatWereWithdrawn() {
+        val pairings = open()
+        val changes = mutableListOf<Pair<String, Set<String>>>()
+        pairings.onChange = { id, withdrawn -> changes += id to withdrawn }
+        pairings.ask(1)
+        val id = pairings.allowOnly("memory")
+        pairings.change(id, installed, installed)
+        pairings.change(id, setOf("screen"), installed)
+        pairings.change(id, installed, installed)
+        pairings.revoke(id)
+        pairings.revoke(id)
+        assertEquals(listOf(emptySet(), emptySet(), setOf("memory"), emptySet(), installed).map { id to it }, changes)
+    }
+
+    @Test
+    fun theNextDecisionWaitsUntilConnectionsFollowedButNobodyElseDoes() {
+        val pairings = open()
+        pairings.ask(1)
+        val id = pairings.allowOnly("memory", "screen")
+        val following = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val order = CopyOnWriteArrayList<String>()
+        pairings.onChange = { _, withdrawn ->
+            if (withdrawn.isNotEmpty()) {
+                following.countDown()
+                resume.await()
+            }
+            order += withdrawn.toString()
+        }
+        val removal = thread { pairings.change(id, setOf("screen"), installed) }
+        following.await()
+        val restoration = thread { pairings.change(id, installed, installed) }
+        restoration.join(200)
+        assertTrue(restoration.isAlive)
+        val stream = Stream()
+        val caller = pairings.ask(1, stream = stream).caller!!
+        assertEquals("[\"screen\"]", pairings.agents().single().getValue("services").toString())
+        pairings.release(caller, stream)
+        resume.countDown()
+        listOf(removal, restoration).forEach { it.join(3_000) }
+        assertEquals(listOf("[memory]", "[]"), order)
+    }
+
+    @Test
+    fun recordsFromBeforeTheVersionWasNamedStayValidAndLaterVersionsDoNot() {
+        val id = open().run { ask(1); allowOnly("memory") }
+        fun rewrite(change: (JsonObject) -> Map<String, JsonElement>) {
+            val record = JsonObject(change(BoundedJson.parseObject(file.readBytes()).getValue("record").jsonObject))
+            file.writeText(JsonObject(mapOf("sha256" to JsonPrimitive(sha256(BoundedJson.canonical(record))), "record" to record)).toString())
+        }
+        rewrite { it - "version" }
+        assertEquals(id, open().ask(1).caller?.callerId)
+        rewrite { it + ("version" to JsonPrimitive(1)) }
+        assertEquals(id, open().ask(1).caller?.callerId)
+        for (later in listOf(JsonPrimitive(2), JsonPrimitive("1"), JsonNull)) {
+            rewrite { it + ("version" to later) }
+            assertTrue(open().agents().isEmpty())
+        }
     }
 
     @Test

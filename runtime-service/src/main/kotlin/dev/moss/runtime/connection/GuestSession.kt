@@ -2,7 +2,6 @@ package dev.moss.runtime.connection
 
 import dev.moss.runtime.RuntimeConfig
 import dev.moss.runtime.RuntimeCore
-import dev.moss.runtime.contract.ErrorCodes
 import dev.moss.runtime.contract.Frame
 import dev.moss.runtime.contract.FrameException
 import dev.moss.runtime.contract.FrameReader
@@ -56,9 +55,10 @@ class GuestSession(
         try {
             val writerThread = Thread(writer::run, "guest-writer-$guestId").apply { isDaemon = true }
             writerThread.start()
-            core.after(config.handshakeMillis) { if (!established) stream.close() }
+            val timeout = core.after(config.handshakeMillis) { if (!established) stream.close() }
             connection = handshake() ?: return
             established = true
+            timeout.cancel(false)
             keepAlive()
             while (true) {
                 val frame = frames.next() ?: break
@@ -136,11 +136,9 @@ class GuestSession(
     private val channel = object : ClientChannel {
         override fun response(message: JsonObject) = writer.control(Frames.RESPONSE, message)
         override fun progress(message: JsonObject) = writer.droppable(Frames.PROGRESS, message)
-        override fun event(message: JsonObject) = writer.event(Frames.EVENT, message)
-        override fun subscriptionClosed(message: JsonObject) {
-            if (message.string("reason") == ErrorCodes.PERMISSION_DENIED) writer.withdraw(message)
-            writer.event(Frames.SUBSCRIPTION_CLOSED, message)
-        }
+        override fun event(message: JsonObject) = writer.event(Frames.EVENT, message, message.string("serviceId"))
+        override fun subscriptionClosed(message: JsonObject) = writer.event(Frames.SUBSCRIPTION_CLOSED, message)
+        override fun withhold(services: Set<String>) = writer.withhold(services)
         override fun catalogChanged(revision: String) =
             writer.control(Frames.CATALOG_CHANGED, buildJsonObject { put("catalogRevision", revision) })
         override fun close(reason: String) = writer.finish(reason)
@@ -157,17 +155,14 @@ class GuestSession(
         fun control(type: String, body: JsonElement) = enqueue(control, Queued(Frames.encode(type, body)))
 
         /** Bounded by the event window of each subscription. */
-        fun event(type: String, body: JsonObject) = enqueue(events, Queued(Frames.encode(type, body), subscriptionOf(body)))
+        fun event(type: String, body: JsonObject, content: String? = null) = enqueue(events, Queued(Frames.encode(type, body), content))
 
-        /** Events of a subscription the caller may no longer have do not leave the host any more. */
-        fun withdraw(subscription: JsonObject) = synchronized(lock) {
-            val key = subscriptionOf(subscription)
-            events.filter { it.subscription == key }.forEach { queuedBytes -= it.bytes.size }
-            events.removeAll { it.subscription == key }
+        /** Also covers subscriptions that ended before, which nobody else remembers. */
+        fun withhold(services: Set<String>) = synchronized(lock) {
+            events.filter { it.content in services }.forEach { queuedBytes -= it.bytes.size }
+            events.removeAll { it.content in services }
             Unit
         }
-
-        private fun subscriptionOf(body: JsonObject) = body.string("serviceId") to body.string("subscriptionId")
 
         fun droppable(type: String, body: JsonElement) {
             synchronized(lock) { if (control.size > MAX_CONTROL_FRAMES / 4) return }
@@ -217,7 +212,8 @@ class GuestSession(
         }
     }
 
-    private class Queued(val bytes: ByteArray, val subscription: Pair<String?, String?>? = null)
+    /** [content] is the Service whose content it carries. Notices of the platform have none. */
+    private class Queued(val bytes: ByteArray, val content: String? = null)
 
     private companion object {
         val EMPTY = JsonObject(emptyMap())

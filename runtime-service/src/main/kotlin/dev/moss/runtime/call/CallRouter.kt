@@ -349,7 +349,7 @@ class CallRouter(
             }
             // The call may finish after the access ended, its subscription may not start. Checked once it is
             // registered, so that it is found either here or by RuntimeCore.policyChanged.
-            if (!policy.allows(invocation.connection.caller, Operation.CALL, bound.entry, invocation.capability)) {
+            if (invocation.withheld || !policy.allows(invocation.connection.caller, Operation.CALL, bound.entry, invocation.capability)) {
                 events.closeKey(owner.key, ErrorCodes.PERMISSION_DENIED)
             }
         }
@@ -467,6 +467,14 @@ class CallRouter(
     /** Nobody waits for these calls any more. Dispatched ones run on so that their holds are settled. */
     fun onConnectionClosed(connection: ClientConnection) {
         for (invocation in table.of(connection)) refuse(invocation, ErrorCodes.CONNECTION_LOST, "the connection was closed")
+    }
+
+    /** Ends the calls to these Services that have not started. Those that have keep their answer. */
+    fun withhold(connection: ClientConnection, services: Set<String>) {
+        for (invocation in table.of(connection).filter { it.call.serviceId in services }) {
+            invocation.withheld = true
+            refuse(invocation, ErrorCodes.PERMISSION_DENIED, "the caller may not use this capability")
+        }
     }
 
     /**

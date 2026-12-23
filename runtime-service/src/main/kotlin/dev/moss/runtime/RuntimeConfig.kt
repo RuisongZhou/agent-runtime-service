@@ -42,6 +42,8 @@ data class RuntimeConfig(
     val catalogMaxAgeMillis: Long = 5 * 60_000,
     val catalogRescanMillis: Long = 15 * 60_000,
 
+    /** How long another app may take to say who it is and to receive the answer. */
+    val presentMillis: Long = 3_000,
     val handshakeMillis: Long = 10_000,
     val pingMillis: Long = 20_000,
     val silenceMillis: Long = 60_000,

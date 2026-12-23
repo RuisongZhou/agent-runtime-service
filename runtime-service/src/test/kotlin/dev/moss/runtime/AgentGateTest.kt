@@ -17,8 +17,10 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.time.Instant
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -100,18 +102,35 @@ class AgentGateTest {
             expect("welcome")
         }
 
-        fun expect(type: String): Frame {
-            while (true) {
-                val frame = assertPresent(frames.next(), type)
-                if (frame.type == type) return frame
-            }
-        }
+        /** Everything that has arrived, also what a test did not wait for. */
+        val seen = mutableListOf<Frame>()
+        fun seen(type: String) = seen.filter { it.type == type }.map { it.body }
 
-        fun next(): Frame? = frames.next()
+        fun next(): Frame? = frames.next()?.also { seen += it }
+
+        fun expect(type: String): Frame = expectAll(type).getValue(type)
+
+        /** Notices of different kinds have no order among each other. */
+        fun expectAll(vararg types: String): Map<String, Frame> {
+            val found = HashMap<String, Frame>()
+            val end = System.nanoTime() + 5_000_000_000
+            try {
+                while (!found.keys.containsAll(types.asList())) {
+                    client.soTimeout = ((end - System.nanoTime()) / 1_000_000).toInt().coerceAtLeast(1)
+                    val frame = assertPresent(next(), (types.asList() - found.keys).toString())
+                    if (frame.type in types) found.putIfAbsent(frame.type, frame)
+                }
+            } catch (e: SocketTimeoutException) {
+                throw AssertionError("no ${types.asList() - found.keys}, but ${seen.map { it.type }}", e)
+            } finally {
+                client.soTimeout = 5_000
+            }
+            return found
+        }
 
         /** True once the Runtime ended the stream, whatever was still under way. */
         fun ended(): Boolean = try {
-            while (frames.next() != null) Unit
+            while (next() != null) Unit
             true
         } catch (e: SocketTimeoutException) {
             false
@@ -136,6 +155,12 @@ class AgentGateTest {
         fun call(service: String, capability: String): JsonObject {
             val id = startCall(service, capability, "c${++requests}")
             while (true) expect("response").body.let { if (it.string("requestId") == id) return it }
+        }
+
+        fun subscribe(subscriptionId: String) {
+            startCall("memory", "watch", "for-$subscriptionId")
+            memory.next().subscribe(subscriptionId)
+            expect("response")
         }
 
         fun services() = request("discover", """"detail":"full"""")["result"]!!.jsonObject.getValue("services").jsonArray
@@ -259,6 +284,123 @@ class AgentGateTest {
         assertEquals("only the one that was being written", listOf("event", "subscriptionClosed", "goodbye"), types - "catalogChanged")
     }
 
+    /** The Service ended the subscription by itself while its last events were waiting for the agent. */
+    private fun withEventsOfAnEndedSubscription(vararg services: String): Pair<Agent, String> {
+        val guest = harness.guest()
+        val request = guest.call("memory", "watch")
+        memory.next().subscribe("g1")
+        guest.answer(request)
+        val (agent, id) = allowed(*services)
+        agent.subscribe("s1")
+        // The writer gets stuck on something that concerns no Service.
+        agent.valve.shut()
+        agent.send("ping", "{}")
+        assertTrue(agent.valve.stuck.await(3, TimeUnit.SECONDS))
+        memory.event("s1", 1)
+        memory.event("s1", 2)
+        memory.event("s1", 3, endReason = "finished")
+        // Events of one Service keep their order, so the others are waiting by then.
+        memory.event("g1", 1)
+        assertPresent(guest.channel.events.poll(3, TimeUnit.SECONDS), "event")
+        return agent to id
+    }
+
+    @Test
+    fun waitingEventsOfAnEndedSubscriptionAreDroppedWhenTheServiceIsRemoved() {
+        val (agent, id) = withEventsOfAnEndedSubscription("memory", "screen")
+        pairings.change(id, setOf("screen"), setOf("memory", "screen"))
+        agent.valve.close()
+        // Queued after the events.
+        assertEquals("finished", agent.expect("subscriptionClosed").body.string("reason"))
+        assertEquals(emptyList<JsonObject>(), agent.seen("event"))
+        assertEquals(listOf("screen"), agent.services())
+    }
+
+    @Test
+    fun waitingEventsOfAnEndedSubscriptionAreDroppedByARevocation() {
+        val (agent, id) = withEventsOfAnEndedSubscription("memory")
+        pairings.revoke(id)
+        agent.valve.close()
+        assertTrue(agent.ended())
+        assertEquals("finished", agent.seen("subscriptionClosed").single().string("reason"))
+        assertEquals(emptyList<JsonObject>(), agent.seen("event"))
+    }
+
+    @Test
+    fun aServiceThatIsRemovedAndAllowedAgainNeedsANewSubscription() {
+        val both = setOf("memory", "screen")
+        val (agent, id) = allowed("memory", "screen")
+        agent.subscribe("s1")
+        val removed = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        pairings.onChange = { caller, withdrawn ->
+            if (removed.count > 0) {
+                removed.countDown()
+                resume.await()
+            }
+            harness.core.policyChanged(caller, withdrawn)
+        }
+        val outcomes = ConcurrentLinkedQueue<Pairings.Outcome>()
+        val removal = thread { outcomes += pairings.change(id, setOf("screen"), both) }
+        assertTrue(removed.await(3, TimeUnit.SECONDS))
+        assertEquals("already withheld", listOf("screen"), agent.services())
+        val restoration = thread { outcomes += pairings.change(id, both, both) }
+        // Long enough to overtake the connections that still have to follow the removal.
+        restoration.join(300)
+        resume.countDown()
+        listOf(removal, restoration).forEach { it.join(3_000) }
+        assertEquals(List(2) { Pairings.Outcome.DONE }, outcomes.toList())
+        assertEquals(both, agent.services().toSet())
+
+        memory.event("s1", 1)
+        agent.subscribe("s2")
+        memory.event("s2", 1)
+        agent.expect("event")
+        assertEquals("only what was subscribed again", listOf("s2"), agent.seen("event").map { it.string("subscriptionId") })
+        val closed = agent.seen("subscriptionClosed").single()
+        assertEquals("s1" to "PERMISSION_DENIED", closed.string("subscriptionId") to closed.string("reason"))
+    }
+
+    @Test
+    fun aCallFromBeforeARemovalStartsNoSubscriptionAfterwards() {
+        val both = setOf("memory", "screen")
+        val (agent, id) = allowed("memory", "screen")
+        agent.startCall("memory", "watch", "sub")
+        val running = memory.next()
+        pairings.change(id, setOf("screen"), both)
+        pairings.change(id, both, both)
+        running.subscribe("s1")
+        assertEquals("s1", assertPresent(memory.cancels.poll(3, TimeUnit.SECONDS), "cancellation").subscriptionId)
+        memory.event("s1", 1)
+        assertEquals("PERMISSION_DENIED", agent.expect("subscriptionClosed").body.string("reason"))
+        assertEquals("the call itself may finish", "ok", agent.seen("response").single { it.string("requestId") == "sub" }.status())
+        agent.subscribe("s2")
+        memory.event("s2", 1)
+        agent.expect("event")
+        assertEquals(listOf("s2"), agent.seen("event").map { it.string("subscriptionId") })
+    }
+
+    @Test
+    fun noSubscriptionSurvivesARemovalHoweverDecisionsOverlap() {
+        val both = setOf("memory", "screen")
+        val (agent, id) = allowed("memory", "screen")
+        for (round in 1..40) {
+            agent.subscribe("s$round")
+            val start = CountDownLatch(1)
+            List(4) { n ->
+                thread {
+                    start.await()
+                    pairings.change(id, if (n % 2 == 0) setOf("screen") else both, both)
+                    memory.event("s$round", n + 1L)
+                }
+            }.also { start.countDown() }.forEach { it.join() }
+            pairings.change(id, both, both)
+            if (agent.seen("subscriptionClosed").none { it.string("subscriptionId") == "s$round" }) agent.expect("subscriptionClosed")
+            val closed = agent.seen("subscriptionClosed").single { it.string("subscriptionId") == "s$round" }
+            assertEquals("PERMISSION_DENIED", closed.string("reason"))
+        }
+    }
+
     @Test
     fun aRevokedAgentThatDoesNotReadLosesItsStream() {
         gate = AgentGate(harness.core, RuntimeConfig(farewellMillis = 200), harness.telemetry, pairings)
@@ -276,8 +418,10 @@ class AgentGateTest {
         memory.next().subscribe("s1")
         agent.expect("response")
         assertEquals(Pairings.Outcome.DONE, pairings.change(id, setOf("screen"), setOf("memory", "screen")))
-        assertEquals("PERMISSION_DENIED", agent.expect("subscriptionClosed").body.string("reason"))
-        agent.expect("catalogChanged")
+        val notices = agent.expectAll("subscriptionClosed", "catalogChanged")
+        assertEquals("s1", notices.getValue("subscriptionClosed").body.string("subscriptionId"))
+        assertEquals("PERMISSION_DENIED", notices.getValue("subscriptionClosed").body.string("reason"))
+        assertEquals(harness.core.catalog.snapshot.revision, notices.getValue("catalogChanged").body.string("catalogRevision"))
         assertEquals(listOf("screen"), agent.services())
         assertEquals("CAPABILITY_UNAVAILABLE", agent.call("memory", "read").code())
         agent.startCall("screen", "tap", "c-2")
@@ -315,6 +459,23 @@ class AgentGateTest {
         assertEquals("PERMISSION_DENIED", answer.code())
         assertEquals("not_started", answer.execution())
         assertEquals(0, memory.invokeCount.get())
+    }
+
+    @Test
+    fun aCallThatWaitsForItsServiceIsNotSentAfterARemovalEvenIfItIsAllowedAgain() {
+        val both = setOf("memory", "screen")
+        val (agent, id) = allowed("memory", "screen")
+        memory.connectGate = CountDownLatch(1)
+        agent.startCall("memory", "read", "waiting")
+        eventually("the Service is starting") { memory.binds.get() == 1 }
+        pairings.change(id, setOf("screen"), both)
+        pairings.change(id, both, both)
+        val answer = agent.expect("response").body
+        assertEquals("PERMISSION_DENIED" to "not_started", answer.code() to answer.execution())
+        memory.connectGate!!.countDown()
+        agent.startCall("memory", "read", "new")
+        assertEquals("new", memory.next().request.requestId)
+        assertEquals(1, memory.invokeCount.get())
     }
 
     @Test
@@ -360,6 +521,35 @@ class AgentGateTest {
         assertEquals("another app still gets in", "pending", Agent(uid = 10_128).present().string("status"))
         assertTrue(silent.all { it.ended() })
         assertEquals("pending", Agent().present(n = 2).string("status"))
+    }
+
+    @Test
+    fun aStreamCountsAsWaitingUntilItsAnswerIsOut() {
+        val slow = List(4) { Agent() }
+        for (agent in slow) {
+            agent.valve.shut()
+            agent.send("pair", """{"secret":"${secret(1)}","name":"agent"}""")
+            assertTrue(agent.valve.stuck.await(3, TimeUnit.SECONDS))
+        }
+        assertTrue("the fifth of one app", Agent().ended())
+        slow.forEach { it.valve.close() }
+        slow.forEach { assertEquals("pending", it.expect("pairResult").body.string("status")) }
+        assertTrue(slow.all { it.ended() })
+        assertEquals("pending", Agent().present().string("status"))
+    }
+
+    @Test
+    fun anAgentThatDoesNotTakeItsAnswerLosesTheStream() {
+        gate = AgentGate(harness.core, RuntimeConfig(presentMillis = 1_000), harness.telemetry, pairings)
+        val stuck = Agent()
+        stuck.valve.shut()
+        stuck.send("pair", """{"secret":"${secret(1)}","name":"agent"}""")
+        assertTrue(stuck.ended())
+        assertEquals(emptyList<JsonObject>(), stuck.seen("pairResult"))
+
+        val (agent, _) = allowed("memory")
+        Thread.sleep(1_200)
+        assertEquals("the limit only concerns the first exchange", listOf("memory"), agent.services())
     }
 
     @Test

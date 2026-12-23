@@ -34,6 +34,9 @@ class Invocation(
     val isExpired: Boolean get() = System.nanoTime() - expiresNanos >= 0
 
     @Volatile var phase = Phase.PENDING
+
+    /** The caller lost the Service in the meantime. It may have it again, but this call starts nothing new there. */
+    @Volatile var withheld = false
     var entry: CatalogEntry? = null
     var capability: CapabilityDeclaration? = null
     var bound: BoundService? = null

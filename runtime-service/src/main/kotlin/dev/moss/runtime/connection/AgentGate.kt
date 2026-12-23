@@ -6,12 +6,12 @@ import dev.moss.runtime.contract.FrameReader
 import dev.moss.runtime.contract.Frames
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.policy.Pairings
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -27,7 +27,7 @@ internal class AgentGate(
     private val telemetry: Telemetry,
     private val pairings: Pairings,
 ) {
-    /** Streams by UID that have not presented anything yet. */
+    /** Streams by UID that have no answer yet. */
     private val waiting = HashMap<Int, Int>()
 
     /** [uid] is the one the kernel reports for the peer. */
@@ -52,28 +52,28 @@ internal class AgentGate(
     }
 
     private fun serve(uid: Int, frames: FrameReader, output: OutputStream, stream: Closeable) {
-        val reply = try {
-            present(uid, frames, stream)
-        } finally {
-            leave(uid)
-        } ?: return
+        var caller: Caller? = null
         try {
-            Frames.write(output, Frames.PAIR_RESULT, buildJsonObject {
-                put("status", reply.status.name.lowercase())
-                reply.code?.let { put("code", it) }
-            })
-            val caller = reply.caller ?: return
-            GuestSession(core, config, caller.callerId, frames, output, stream, caller).run()
+            val timeout = core.after(config.presentMillis, stream::close)
+            try {
+                val reply = present(uid, frames, stream) ?: return
+                caller = reply.caller
+                Frames.write(output, Frames.PAIR_RESULT, buildJsonObject {
+                    put("status", reply.status.name.lowercase())
+                    reply.code?.let { put("code", it) }
+                })
+            } finally {
+                timeout.cancel(false)
+                leave(uid)
+            }
+            caller?.let { GuestSession(core, config, it.callerId, frames, output, stream, it).run() }
         } finally {
-            reply.caller?.let { pairings.release(it, stream) }
+            caller?.let { pairings.release(it, stream) }
         }
     }
 
     private fun present(uid: Int, frames: FrameReader, stream: Closeable): Pairings.Reply? {
-        val answered = AtomicBoolean()
-        core.after(PRESENT_MILLIS) { if (!answered.get()) stream.close() }
         val frame = frames.next()
-        answered.set(true)
         if (frame?.type != Frames.PAIR) return null
         val renew = (frame.body["renew"] as? JsonPrimitive)?.booleanOrNull == true
         return pairings.present(uid, frame.body.string("secret").orEmpty(), frame.body.string("name").orEmpty(), renew, stream)
@@ -91,7 +91,6 @@ internal class AgentGate(
     }
 
     private companion object {
-        const val PRESENT_MILLIS = 3_000L
         const val MAX_WAITING = 16
         const val MAX_WAITING_PER_UID = 4
     }

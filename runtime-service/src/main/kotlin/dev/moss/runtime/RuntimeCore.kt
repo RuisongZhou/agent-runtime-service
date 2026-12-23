@@ -48,6 +48,7 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -127,9 +128,7 @@ class RuntimeCore(
     }
 
     /** Runs [action] later without blocking the caller. For channels that have to retry a delivery. */
-    fun after(millis: Long, action: () -> Unit) {
-        threads.after(millis, action = action)
-    }
+    fun after(millis: Long, action: () -> Unit): Future<*> = threads.after(millis, action = action)
 
     // Connections
 
@@ -179,11 +178,15 @@ class RuntimeCore(
 
     /**
      * Makes the open connections of a caller follow a policy that just changed. Requests already do.
-     * Calls that were dispatched may finish, but nothing else of a withheld Service is delivered.
+     * Calls that were dispatched may finish, but nothing else of a [withdrawn] Service is delivered, not even
+     * when it is allowed again later. The caller makes sure that this only happens after the return.
      */
-    fun policyChanged(callerId: String) {
+    fun policyChanged(callerId: String, withdrawn: Set<String>) {
         for (connection in connections.values.filter { it.caller.callerId == callerId }) {
-            events.closeServices(connection, ErrorCodes.PERMISSION_DENIED) { visible(connection.caller, Operation.CALL, it) == null }
+            // In this order nothing slips through: calls start subscriptions, and subscriptions queue events.
+            router.withhold(connection, withdrawn)
+            events.closeServices(connection, withdrawn, ErrorCodes.PERMISSION_DENIED)
+            connection.channel.withhold(withdrawn)
             if (platform.policy.admits(connection.caller)) connection.channel.catalogChanged(catalog.snapshot.revision)
             else closeWhenIdle(connection)
         }

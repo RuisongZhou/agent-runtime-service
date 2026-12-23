@@ -400,17 +400,17 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 
 | 选项 | 作用 |
 |---|---|
-| `--pair` | 以配对方式接入本机 Runtime，默认连接 `unix-abstract:dev.moss.runtime.guest` |
+| `--pair` | 以配对方式接入本机 Runtime，默认连接 `unix-abstract:dev.moss.runtime.guest`。口令会发到这个地址，因此这时不读取环境变量 `AGENT_RUNTIME_ENDPOINT`，只能用 `--endpoint` 改 |
 | `--name NAME` | 显示给用户的名称，省略时用 MCP 客户端自报的名称 |
-| `--credential PATH` | 口令文件，默认 `~/.agent-runtime/credential`。首次启动时自动生成，权限 0600 |
+| `--credential PATH` | 口令文件，默认 `~/.agent-runtime/credential`。首次启动时自动生成，权限 0600，被改动后在下次使用时恢复 |
 
-没有连上时，工具列表里只有 `runtime_access`，调用它会返回当前状态和配对码。申请 5 分钟内没有处理就失效，再次调用这个工具会重新申请。用户拒绝或撤销后不会自动重新申请，只有用户明确要求时才用 `{"retry": true}` 再次申请。Runtime 重启或更新后，已允许的 Agent 会自动重连。
+没有连上时，工具列表里只有 `runtime_access`，调用它会返回当前状态和配对码。申请 5 分钟内没有处理就失效，再次调用这个工具会重新申请。用户拒绝或撤销后不会自动重新申请，只有用户明确要求时才用 `{"retry": true}` 再次申请。Runtime 重启或更新后，已允许的 Agent 会自动重连。已经连上但暂时读不到服务列表时，也会自动重试，读到后工具列表随之更新。
 
 **安全边界**
 
 - 授权绑定口令和提交申请的应用 UID，不看名称。口令被复制到另一个应用后不能使用。Runtime 只保存口令的摘要。
 - 同一个应用里的所有程序都能读到口令文件，也就拥有同样的授权。授权的对象实际上是整个应用环境，不是单个 Agent。
-- Agent 只能看到和调用勾选的服务，没有诊断权限。撤销后新请求立即被拒绝，订阅停止，正在执行的调用可以完成。
+- Agent 只能看到和调用勾选的服务，没有诊断权限。撤销或取消勾选后，新请求立即被拒绝，订阅停止，还没有发出的事件不再发送，正在执行的调用可以完成。以后重新允许，也要重新订阅。
 - 一项服务内部的数据是否按调用方隔离，由服务决定。例如记忆服务按项目和范围区分数据，不按 Agent 区分，允许使用记忆就能读到共用的记忆。
 - 每次重新配对都会得到新的 `callerId`。按 `callerId` 识别调用方的服务会把它当成新的调用方。
 - Runtime 没有运行时，其他应用可以抢先占用这个套接字名，冒充 Runtime 骗取请求内容。Agent 目前无法验证对方身份，因此正式版不开放这个入口。要在正式版开放，须先补上反向验证。
@@ -437,7 +437,7 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 | 2 | 参数错误或无法连接 |
 | 3 | 结果未知，不确定是否已执行 |
 
-连接地址依次取 `--endpoint`、环境变量 `AGENT_RUNTIME_ENDPOINT`、`unix:/run/agent-runtime/bridge.sock`。支持 `unix:路径`、`unix-abstract:名称`、`tcp:主机:端口` 和 `vsock:CID:端口`。
+连接地址依次取 `--endpoint`、环境变量 `AGENT_RUNTIME_ENDPOINT`、`unix:/run/agent-runtime/bridge.sock`。支持 `unix:路径`、`unix-abstract:名称`、`tcp:主机:端口` 和 `vsock:CID:端口`。`runtime-mcp --pair` 例外，它不读取这个环境变量。
 
 ### MCP
 
@@ -626,11 +626,11 @@ adb shell am start -n dev.moss.runtime.console/.ConsoleActivity
 
 ### 接入管理
 
-有 Agent 申请接入时，状态卡片下方会出现提醒。处理申请时会显示自报名称、配对码和系统识别的来源应用，默认不勾选任何服务。名称和来源应用仅供参考，应以配对码为准。申请过期后，已打开的对话框不能再确认，也不会改为批准另一个申请。
+有 Agent 申请接入时，状态卡片下方会出现提醒。处理申请时会显示自报名称、配对码和系统识别的来源应用，默认不勾选任何服务。名称和来源应用仅供参考，应以配对码为准。申请过期后，已打开的对话框不能再确认，也不会改为批准另一个申请。提交决定后，对话框锁定到 Runtime 答复为止。
 
-「智能体接入」列出已允许的 Agent、可用服务和连接状态，可以修改或撤销。重名的 Agent 会附上标识的末 4 位。
+「智能体接入」列出已允许的 Agent、可用服务和连接状态，可以修改或撤销。重名的 Agent 会附上标识的末 4 位，仍然相同时显示更多位。撤销总是立即生效。如果当时没能写入存储，Runtime 会自动重试，页面在保存成功前一直提示，这段时间不要重启设备。
 
-界面通过 [IAgentAccess](contract/src/main/aidl/dev/moss/runtime/api/IAgentAccess.aidl) 读取和提交决定，绑定的组件是 `dev.moss.runtime/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。授权保存在 Runtime 的私有目录，重启和更新后仍然有效。文件损坏时按全部未授权处理，需要重新配对。
+界面通过 [IAgentAccess](contract/src/main/aidl/dev/moss/runtime/api/IAgentAccess.aidl) 读取和提交决定，绑定的组件是 `dev.moss.runtime/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。授权保存在 Runtime 的私有目录，重启和更新后仍然有效。文件损坏或版本无法识别时，按全部未授权处理，需要重新配对。快照里的 `unsaved` 表示有撤销还没有写入存储。
 
 ### 诊断接口与兼容性
 

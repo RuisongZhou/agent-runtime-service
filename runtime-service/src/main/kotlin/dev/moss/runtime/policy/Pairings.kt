@@ -83,15 +83,25 @@ internal class Pairings(
 
     /** Names for events about agents that are gone. */
     private val names = LinkedHashMap<String, String>()
+
+    /** A revocation is in effect, but a restart would undo it. */
     private var unsaved = false
+    private var retrying = false
+
+    /** Taken before the lock of this object, and held until the open connections follow a decision. */
+    private val decisions = Any()
 
     /** By agent ID. Replaced as a whole, so the policy reads it without a lock. */
     @Volatile
     private var grants: Map<String, Agent> = emptyMap()
 
-    /** Told after the grant of an agent changed, so that open connections follow. */
+    /**
+     * Told after the grant of an agent changed, so that open connections follow. [withdrawn] are the
+     * Services it lost. The next decision waits for the return: what is allowed again must not find
+     * anything left from before.
+     */
     @Volatile
-    var onChange: (callerId: String) -> Unit = {}
+    var onChange: (callerId: String, withdrawn: Set<String>) -> Unit = { _, _ -> }
 
     init {
         load()
@@ -197,22 +207,24 @@ internal class Pairings(
 
     /** A revocation must not be undone by a restart, so it does not wait for the next decision. */
     private fun saveLater() {
-        if (unsaved) return
         unsaved = true
+        if (retrying) return
+        retrying = true
         Thread({
-            do Thread.sleep(saveRetryMillis) while (synchronized(this) { unsaved = !save(grants); unsaved })
+            // Another decision may have stored it in the meantime.
+            do Thread.sleep(saveRetryMillis) while (synchronized(this) { (unsaved && !save(grants)).also { retrying = it } })
         }, "agent-store").apply { isDaemon = true }.start()
     }
 
-    private inline fun decide(id: String, action: () -> Outcome): Outcome {
+    private inline fun decide(id: String, action: () -> Outcome): Outcome = synchronized(decisions) {
         val before = grants
         val outcome = synchronized(this) {
             expire()
             action()
         }
-        // Without the lock, because connections take their own.
-        if (grants !== before) onChange(id)
-        return outcome
+        // Without the inner lock, because connections take their own.
+        if (grants !== before) onChange(id, before[id]?.services.orEmpty() - grants[id]?.services.orEmpty())
+        outcome
     }
 
     private fun requestOf(id: String, code: String) = requests.values.find { it.agent.id == id && it.code == code }
@@ -259,6 +271,7 @@ internal class Pairings(
                     put("services", JsonArray(it.services.sorted().map(::JsonPrimitive)))
                 }
             }))
+            put("unsaved", unsaved)
             put("names", JsonObject((names + grants.mapValues { it.value.name }).mapValues { JsonPrimitive(it.value) }))
         }
     }
@@ -266,6 +279,7 @@ internal class Pairings(
     /** Synced, because a revocation has to survive a power loss. */
     private fun save(next: Map<String, Agent>): Boolean {
         val record = buildJsonObject {
+            put("version", RECORD_VERSION)
             put("agents", buildJsonArray {
                 next.values.forEach { agent ->
                     add(buildJsonObject {
@@ -303,10 +317,11 @@ internal class Pairings(
             telemetry.failure("agent_store", e)
         }
         grants = next
+        unsaved = false
         return true
     }
 
-    /** Nobody is allowed when the record is damaged. */
+    /** Nobody is allowed when the record is damaged or from a version that may mean something else by it. */
     private fun load() {
         if (!file.exists()) return
         try {
@@ -314,6 +329,9 @@ internal class Pairings(
             val json = BoundedJson.parseObject(file.readBytes(), MAX_BYTES)
             val record = json["record"] as? JsonObject ?: throw MalformedJsonException("no record")
             if (json.string("sha256") != sha256(BoundedJson.canonical(record))) throw MalformedJsonException("wrong digest")
+            // The first records did not name their version.
+            val version = record["version"]
+            if (version != null && version != JsonPrimitive(RECORD_VERSION)) throw MalformedJsonException("unknown version")
             val agents = (record["agents"] as JsonArray).map { decode(it as JsonObject) }.associateBy { it.id }
             (record["closed"] as JsonObject).forEach { (digest, status) -> closed[digest] = Status.valueOf((status as JsonPrimitive).content) }
             grants = agents
@@ -351,5 +369,6 @@ internal class Pairings(
         /** Hangul fillers: letters to Unicode, but nothing on the screen. */
         const val BLANK_LETTERS = "\u115F\u1160\u3164\uFFA0"
         const val MAX_BYTES = 128 * 1024
+        const val RECORD_VERSION = 1
     }
 }

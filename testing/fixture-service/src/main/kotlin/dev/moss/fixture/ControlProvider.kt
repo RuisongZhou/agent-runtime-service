@@ -1,9 +1,14 @@
 package dev.moss.fixture
 
+import android.content.ComponentName
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.net.Uri
 import android.os.Bundle
+import android.os.IBinder
 import android.os.Process
 import dev.moss.runtime.api.IAgentAccess
 import dev.moss.runtime.api.IRuntimeDiagnostics
@@ -60,6 +65,21 @@ class ControlProvider : ContentProvider() {
                     } catch (_: SecurityException) {
                         true
                     }
+                })
+            }
+            "bindAgentAccess" -> {
+                val connection = object : ServiceConnection {
+                    override fun onServiceConnected(name: ComponentName, service: IBinder) = Unit
+                    override fun onServiceDisconnected(name: ComponentName) = Unit
+                }
+                val intent = Intent().setClassName(ContractNames.RUNTIME_PACKAGE, ContractNames.AGENT_ACCESS_COMPONENT)
+                result.putString("outcome", try {
+                    if (context!!.bindService(intent, connection, Context.BIND_AUTO_CREATE)) "bound" else "not found"
+                } catch (_: SecurityException) {
+                    "denied"
+                } finally {
+                    // Also after a refusal, or the system keeps the record.
+                    runCatching { context!!.unbindService(connection) }
                 })
             }
             "stats" -> {
