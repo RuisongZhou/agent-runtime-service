@@ -14,11 +14,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ["alpha", "alphaNext", "beta", "raw", "duplicate", "broken", "futureSpi", "untrusted", "exposed", "liar"]
 RUNTIME = "dev.moss.runtime"
-RUNNER = "dev.moss.runtime.devicetests.test/androidx.test.runner.AndroidJUnitRunner"
+TEST_APP = "dev.moss.runtime.devicetests.test"
+RUNNER = f"{TEST_APP}/androidx.test.runner.AndroidJUnitRunner"
 REMOTE = "/data/local/tmp/ars"
 # Package prefixes the Runtime APK may contain: itself, the contract and general-purpose libraries.
 ALLOWED_CLASSES = ("dev.moss.runtime.", "kotlin.", "kotlinx.serialization.", "org.intellij.lang.annotations.", "org.jetbrains.annotations.")
@@ -31,8 +33,8 @@ def run(*command, check=True, **options):
     return result.stdout
 
 
-def adb(*arguments, check=True):
-    return run("adb", *arguments, check=check)
+def adb(*arguments, check=True, **options):
+    return run("adb", *arguments, check=check, **options)
 
 
 def build_tools():
@@ -86,7 +88,12 @@ def install():
     report = [check_runtime_apk(output("runtime-service") / "release/runtime-service-release-unsigned.apk")]
     # The Runtime defines the permissions, so it goes first.
     adb("install", "-r", "-d", runtime)
-    adb("install", "-r", "-d", output("testing/device-tests") / "androidTest/debug/device-tests-debug-androidTest.apk")
+    tests = output("testing/device-tests") / "androidTest/debug/device-tests-debug-androidTest.apk"
+    adb("install", "-r", "-d", tests)
+    with zipfile.ZipFile(tests) as apk:
+        if "lib/arm64-v8a/libavf_payload.so" in apk.namelist():
+            for permission in ("MANAGE_VIRTUAL_MACHINE", "USE_CUSTOM_VIRTUAL_MACHINE"):
+                adb("shell", "pm", "grant", TEST_APP, f"android.permission.{permission}", check=False)
     adb("shell", f"rm -rf {REMOTE} && mkdir -p {REMOTE}")
     with tempfile.TemporaryDirectory() as directory:
         for name in FIXTURES:
@@ -139,15 +146,38 @@ def print_result(entry):
 
 
 def reboot():
-    adb("reboot")
-    time.sleep(5)
-    adb("wait-for-device")
-    for _ in range(120):
-        if adb("shell", "getprop", "sys.boot_completed", check=False).strip() == "1":
-            break
+    def boot_status():
+        try:
+            return adb("shell", "cat /proc/sys/kernel/random/boot_id; getprop sys.boot_completed",
+                       check=False, timeout=5).split()
+        except subprocess.TimeoutExpired:
+            return []
+
+    before = boot_status()
+    if not before:
+        raise RuntimeError("could not read the device boot ID before reboot")
+    try:
+        adb("reboot", timeout=10)
+    except (SystemExit, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"could not request the reboot: {error}") from error
+
+    serial = os.environ.get("ANDROID_SERIAL", "")
+    tcp_device = re.fullmatch(r"(?:\[[^\]]+\]|[^:\s]+):[0-9]+", serial)
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        status = boot_status()
+        if len(status) == 2 and status[0] != before[0] and status[1] == "1":
+            # The package manager answers before the user is unlocked.
+            time.sleep(10)
+            return
+        if not status and tcp_device:
+            try:
+                adb("disconnect", serial, check=False, timeout=5)
+                adb("connect", serial, check=False, timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         time.sleep(2)
-    # The package manager answers before the user is unlocked.
-    time.sleep(10)
+    raise RuntimeError(f"no completed reboot observed on {serial or 'the selected device'} within 240 seconds")
 
 
 def device_info():
@@ -171,26 +201,35 @@ def main():
     if not options.no_build:
         run(ROOT / "gradlew", "-q", ":runtime-service:assemble", ":testing:fixture-service:assembleDebug",
             ":testing:device-tests:assembleDebugAndroidTest", cwd=ROOT)
+    device = device_info()
     report = install()
     print_result(report[0])
     package = "dev.moss.runtime.devicetests"
     measurements = None
     if options.measure:
         report += instrument("-e", "class", f"{package}.PerformanceTest")
-        measurements = json.loads(adb("shell", "run-as", f"{package}.test", "cat", "files/performance.json", check=False) or "{}")
+        measurements = json.loads(adb("shell", "run-as", TEST_APP, "cat", "files/performance.json", check=False) or "{}")
     elif options.filter:
         report += instrument("-e", "class", f"{package}.{options.filter}")
     else:
         report += instrument("-e", "notClass", f"{package}.RebootTest,{package}.PerformanceTest")
     if options.reboot:
-        report += instrument("-e", "class", f"{package}.RebootTest#phase1_leaveAHoldBehind")
-        reboot()
-        report += instrument("-e", "class", f"{package}.RebootTest#phase2_theRebootClearedIt")
+        phase_one = instrument("-e", "class", f"{package}.RebootTest#phase1_leaveAHoldBehind")
+        report += phase_one
+        try:
+            if not any(entry["test"] == "RebootTest.phase1_leaveAHoldBehind" and entry["status"] == "passed" for entry in phase_one):
+                raise RuntimeError("phase 1 did not leave a hold to check after reboot")
+            reboot()
+        except RuntimeError as error:
+            report.append({"test": "RebootTest.phase2_theRebootClearedIt", "status": "failed", "detail": str(error)})
+            print_result(report[-1])
+        else:
+            report += instrument("-e", "class", f"{package}.RebootTest#phase2_theRebootClearedIt")
 
     commit = run("git", "rev-parse", "HEAD", cwd=ROOT).strip()
     changed = bool(run("git", "status", "--porcelain", "--untracked-files=no", cwd=ROOT).strip())
     options.report.parent.mkdir(parents=True, exist_ok=True)
-    options.report.write_text(json.dumps({"device": device_info(), "commit": commit, "uncommittedChanges": changed, "results": report,
+    options.report.write_text(json.dumps({"device": device, "commit": commit, "uncommittedChanges": changed, "results": report,
                                           **({"measurements": measurements} if measurements is not None else {})}, indent=2, ensure_ascii=False))
     counts = {status: sum(r["status"] == status for r in report) for status in ("passed", "failed", "skipped")}
     print(f"{counts}, report: {options.report}")

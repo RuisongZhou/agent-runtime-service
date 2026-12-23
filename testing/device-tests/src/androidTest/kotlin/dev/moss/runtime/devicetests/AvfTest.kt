@@ -65,11 +65,8 @@ class AvfTest {
     fun s16_guestBridgeInAnAvfMachine() {
         val missing = missingConditions()
         assumeTrue("AVF is not usable here: ${missing.joinToString("; ")}. Also: ${vsockFromAnApp()}", missing.isEmpty())
-        for (permission in listOf("MANAGE_VIRTUAL_MACHINE", "USE_CUSTOM_VIRTUAL_MACHINE")) {
-            Device.shell("pm grant ${context.packageName} android.permission.$permission")
-        }
         assumeTrue(
-            "MANAGE_VIRTUAL_MACHINE could not be granted",
+            "MANAGE_VIRTUAL_MACHINE was not granted before instrumentation",
             context.checkSelfPermission("android.permission.MANAGE_VIRTUAL_MACHINE") == PackageManager.PERMISSION_GRANTED,
         )
 
