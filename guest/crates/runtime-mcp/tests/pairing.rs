@@ -22,6 +22,8 @@ struct Script {
     renewed: Option<Value>,
     presented: Vec<Value>,
     calls: u32,
+    /// Ends the stream after the next call instead of answering it.
+    drop_call: bool,
     streams: Vec<TcpStream>,
 }
 
@@ -91,7 +93,12 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
                 {"capabilityId": "add", "capabilityVersion": "1.0", "name": "add", "retryPolicy": "unsafe", "mode": "unary"},
             ]}]}),
             frame::CALL => {
-                script.lock().unwrap().calls += 1;
+                let mut script = script.lock().unwrap();
+                script.calls += 1;
+                if std::mem::take(&mut script.drop_call) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
                 json!({"stored": true})
             }
             _ => continue,
@@ -320,6 +327,31 @@ fn a_restarted_runtime_is_found_again_without_repeating_a_call() {
     );
     assert!(!agent.call("memory__add", json!({})).1);
     assert_eq!(runtime.script.lock().unwrap().calls, 2);
+
+    runtime.script.lock().unwrap().drop_call = true;
+    let (message, error) = agent.call("memory__add", json!({}));
+    assert!(error, "the agent has to know that the outcome is open: {message}");
+    assert!(!agent.call("runtime_access", json!({})).0.contains("连不上"));
+    assert_eq!(runtime.script.lock().unwrap().calls, 3, "the call may have been executed");
+    assert!(!agent.call("memory__add", json!({})).1);
+    assert_eq!(runtime.script.lock().unwrap().calls, 4);
+}
+
+#[test]
+fn a_lost_connection_is_not_reported_as_one() {
+    let runtime = Runtime::new(json!({"status": "allowed"}));
+    let mut agent = Agent::new(&runtime);
+    assert_eq!(agent.tools(), ["memory__add"]);
+    runtime.answer(json!({"status": "busy"}));
+    runtime.hang_up();
+    let end = Instant::now() + SOON;
+    while agent.call("runtime_access", json!({})).0.contains("已经连接") {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(agent.call("memory__add", json!({})).1);
+    runtime.answer(json!({"status": "allowed"}));
+    assert!(!agent.call("memory__add", json!({})).1);
 }
 
 #[test]

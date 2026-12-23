@@ -83,9 +83,13 @@ class ConsoleActivity : Activity() {
         }
         setContentView(root)
         connection = StatusConnection(this) {
-            current = it
-            render()
-            access.follow(it.availability)
+            // Coming back or in a window of another size, the page keeps its content, height and position
+            // until the first answer.
+            if (it.availability != Availability.CONNECTING || current.snapshot == null) {
+                current = it
+                render()
+                access.follow(it.availability)
+            }
         }
         access = AccessConnection(this) {
             agentAccess = it

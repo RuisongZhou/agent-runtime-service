@@ -43,7 +43,7 @@ class PairingsTest {
     private var time = 0L
 
     private val file: File get() = File(folder.root, "agents.json")
-    private fun open(target: File = file) = Pairings(target, telemetry) { time }
+    private fun open(target: File = file) = Pairings(target, telemetry, { time }, saveRetryMillis = 50)
 
     private class Stream : Closeable {
         override fun close() = Unit
@@ -115,6 +115,14 @@ class PairingsTest {
     }
 
     @Test
+    fun invisibleDifferencesDoNotReachTheUser() {
+        val pairings = open()
+        val names = listOf("DSH GO", "\u3164DSH  GO\uFFA0", "D\u200BSH\u00A0\u115FGO", "\uFF24\uFF33\uFF28 GO")
+        names.forEachIndexed { n, name -> pairings.ask(n + 1, uid = 20_000 + n, name = name) }
+        assertEquals(List(4) { "DSH GO" }, pairings.requests().map { it.string("name") })
+    }
+
+    @Test
     fun aDecisionNeedsTheComparedCodeAndInstalledServices() {
         val pairings = open()
         val code = pairings.ask(1).code!!
@@ -166,6 +174,19 @@ class PairingsTest {
         val second = pairings.allowOnly("screen")
         assertNotEquals(first, second)
         assertEquals(listOf(second), open().agents().map { it.id() })
+    }
+
+    @Test
+    fun expiredRequestsDoNotDisplaceADecision() {
+        val pairings = open()
+        pairings.ask(1)
+        pairings.revoke(pairings.allowOnly("memory"))
+        for (n in 1..200) {
+            assertEquals(Status.PENDING, pairings.ask(1_000 + n, uid = 20_000 + n).status)
+            time += 5 * MINUTE
+        }
+        assertEquals(Status.EXPIRED, pairings.ask(1_200, uid = 20_200).status)
+        assertEquals(Status.REVOKED, pairings.ask(1).status)
     }
 
     @Test
@@ -247,9 +268,10 @@ class PairingsTest {
         assertEquals(Outcome.FAILED, pairings.change(id, setOf("screen"), installed))
         assertEquals(Outcome.FAILED, pairings.revoke(id))
         assertEquals(Status.REVOKED, pairings.ask(1).status)
+        assertEquals("the record still allows it", 1, open().agents().size)
         blocker.delete()
-        pairings.snapshot()
-        assertEquals("stored as soon as possible", Status.REVOKED, open().ask(1).status)
+        eventually("the revocation is stored without another decision") { open().agents().isEmpty() }
+        assertEquals(Status.REVOKED, open().ask(1).status)
     }
 
     @Test

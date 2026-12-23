@@ -14,9 +14,12 @@ import dev.moss.runtime.observe.Telemetry
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.SecureRandom
+import java.text.Normalizer
 import java.util.UUID
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -42,6 +45,7 @@ internal class Pairings(
     private val telemetry: Telemetry,
     /** Monotonic milliseconds. */
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val saveRetryMillis: Long = 30_000,
 ) : CallerPolicy {
     private class Agent(val id: String, val name: String, val uid: Int, val digest: String, val services: Set<String>)
     private class Request(val agent: Agent, val code: String, val expires: Long)
@@ -61,7 +65,7 @@ internal class Pairings(
         /** Nothing or an unknown Service was selected. */
         INVALID,
 
-        /** The decision could not be stored. Only a revocation takes effect anyway, until the next restart. */
+        /** The decision could not be stored. Only a revocation takes effect anyway, and storing it is tried again. */
         FAILED,
     }
 
@@ -116,8 +120,7 @@ internal class Pairings(
         if (request != null) return Reply(Status.PENDING, request.code)
         if (!renew) closed[digest]?.let { return Reply(it) }
         if (!mayAsk(uid)) return Reply(Status.BUSY)
-        val label = name.filter { it.isLetterOrDigit() || it in " ._-" }.trim().take(MAX_NAME_LENGTH)
-        val agent = Agent("${ContractNames.AGENT_CALLER_PREFIX}${UUID.randomUUID()}", label, uid, digest, emptySet())
+        val agent = Agent("${ContractNames.AGENT_CALLER_PREFIX}${UUID.randomUUID()}", readable(name), uid, digest, emptySet())
         val code = generateSequence { random.nextInt(1_000_000).toString().padStart(6, '0') }
             .first { code -> requests.values.none { it.code == code } }
         closed.remove(digest)
@@ -125,6 +128,12 @@ internal class Pairings(
         report("agent_requested", agent)
         return Reply(Status.PENDING, code)
     }
+
+    /** Without markup and without differences the user cannot see. */
+    private fun readable(name: String): String = Normalizer.normalize(name.take(MAX_NAME_INPUT), Normalizer.Form.NFKC)
+        .map { if (it.isWhitespace()) ' ' else it }
+        .filter { (it.isLetterOrDigit() && it !in BLANK_LETTERS) || it in " ._-" }
+        .joinToString("").replace(Regex(" +"), " ").trim().take(MAX_NAME_LENGTH).trim()
 
     /** New requests are what the user sees, so one app cannot fill the list or keep asking. */
     private fun mayAsk(uid: Int): Boolean {
@@ -177,11 +186,22 @@ internal class Pairings(
         val agent = grants[id] ?: return@decide Outcome.GONE
         close(agent, Status.REVOKED)
         val rest = grants - id
-        unsaved = !save(rest)
+        val saved = save(rest)
         // Ends now, whatever the storage does.
         grants = rest
         report("agent_revoked", agent)
-        if (unsaved) Outcome.FAILED else Outcome.DONE
+        if (saved) return@decide Outcome.DONE
+        saveLater()
+        Outcome.FAILED
+    }
+
+    /** A revocation must not be undone by a restart, so it does not wait for the next decision. */
+    private fun saveLater() {
+        if (unsaved) return
+        unsaved = true
+        Thread({
+            do Thread.sleep(saveRetryMillis) while (synchronized(this) { unsaved = !save(grants); unsaved })
+        }, "agent-store").apply { isDaemon = true }.start()
     }
 
     private inline fun decide(id: String, action: () -> Outcome): Outcome {
@@ -210,7 +230,8 @@ internal class Pairings(
     private fun close(agent: Agent, status: Status) {
         closed.remove(agent.digest)
         closed[agent.digest] = status
-        if (closed.size > MAX_CLOSED) closed.remove(closed.keys.first())
+        // Requests expire without the user, so they must not displace what the user decided.
+        if (closed.size > MAX_CLOSED) closed.remove((closed.entries.find { it.value == Status.EXPIRED } ?: closed.entries.first()).key)
     }
 
     private fun report(kind: String, agent: Agent) {
@@ -224,7 +245,6 @@ internal class Pairings(
     @Synchronized
     fun snapshot(): JsonObject {
         expire()
-        if (unsaved) unsaved = !save(grants)
         fun describe(agent: Agent, more: JsonObjectBuilder.() -> Unit) = buildJsonObject {
             put("id", agent.id)
             put("name", agent.name)
@@ -275,6 +295,13 @@ internal class Pairings(
             telemetry.failure("agent_store", e)
             return false
         }
+        try {
+            // Without this, a power failure may bring the previous record back.
+            FileChannel.open(file.absoluteFile.parentFile!!.toPath(), StandardOpenOption.READ).use { it.force(true) }
+        } catch (e: IOException) {
+            // The new record is in place, so the decision counts.
+            telemetry.failure("agent_store", e)
+        }
         grants = next
         return true
     }
@@ -319,6 +346,10 @@ internal class Pairings(
         const val MAX_CLOSED = 128
         const val MAX_NAMES = 128
         const val MAX_NAME_LENGTH = 48
+        const val MAX_NAME_INPUT = 200
+
+        /** Hangul fillers: letters to Unicode, but nothing on the screen. */
+        const val BLANK_LETTERS = "\u115F\u1160\u3164\uFFA0"
         const val MAX_BYTES = 128 * 1024
     }
 }

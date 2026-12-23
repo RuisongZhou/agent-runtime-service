@@ -84,6 +84,8 @@ internal class StatusConnection(private val context: Context, private val publis
 
     fun stop() {
         active = false
+        // The connection ends here on purpose. Coming back is not a reconnection.
+        observedRunning = false
         handler.removeCallbacks(periodic)
         context.unregisterReceiver(packages)
         disconnect()

@@ -11,6 +11,7 @@ import dev.moss.runtime.policy.Pairings
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -58,15 +59,33 @@ class AgentGateTest {
         harness.close()
     }
 
+    /** Holds back what the Runtime writes, like a peer that does not read. */
+    private class Valve(private val target: OutputStream) : OutputStream(), Closeable {
+        @Volatile private var shut: CountDownLatch? = null
+        val stuck = CountDownLatch(1)
+
+        fun shut() { shut = CountDownLatch(1) }
+        override fun close() { shut?.countDown() }
+        override fun write(byte: Int) = write(byteArrayOf(byte.toByte()))
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            shut?.let { stuck.countDown(); it.await() }
+            target.write(bytes, offset, length)
+        }
+        override fun flush() = target.flush()
+    }
+
     private inner class Agent(uid: Int = 10_127) : Closeable {
         private val client = Socket(server.inetAddress, server.localPort)
         private val frames = FrameReader(client.getInputStream())
+        val valve: Valve
 
         init {
             val accepted = server.accept()
             opened += this
             client.soTimeout = 5_000
-            gate.accept(uid, accepted.getInputStream(), accepted.getOutputStream(), accepted)
+            valve = Valve(accepted.getOutputStream())
+            opened += valve
+            gate.accept(uid, accepted.getInputStream(), valve, accepted)
         }
 
         fun send(type: String, body: String) = Frames.write(client.getOutputStream(), type, BoundedJson.parseObject(body.toByteArray()))
@@ -87,6 +106,8 @@ class AgentGateTest {
                 if (frame.type == type) return frame
             }
         }
+
+        fun next(): Frame? = frames.next()
 
         /** True once the Runtime ended the stream, whatever was still under way. */
         fun ended(): Boolean = try {
@@ -213,6 +234,39 @@ class AgentGateTest {
         assertEquals("ok", last.status())
         assertTrue("then the connection ends", agent.ended())
         assertEquals("revoked", Agent().present().string("status"))
+    }
+
+    @Test
+    fun eventsThatWaitForASlowAgentAreDroppedByARevocation() {
+        val guest = harness.guest()
+        val request = guest.call("memory", "watch")
+        memory.next().subscribe("g1")
+        guest.answer(request)
+        val (agent, id) = allowed("memory")
+        agent.startCall("memory", "watch", "sub")
+        memory.next().subscribe("s1")
+        agent.expect("response")
+        agent.valve.shut()
+        for (n in 1..5) memory.event("s1", n.toLong())
+        assertTrue(agent.valve.stuck.await(3, TimeUnit.SECONDS))
+        // Events of one Service keep their order, so the others are waiting by then.
+        memory.event("g1", 1)
+        assertPresent(guest.channel.events.poll(3, TimeUnit.SECONDS), "event")
+        pairings.revoke(id)
+        assertEquals("s1", memory.cancels.poll(3, TimeUnit.SECONDS)!!.subscriptionId)
+        agent.valve.close()
+        val types = generateSequence { agent.next() }.map { it.type }.toList()
+        assertEquals("only the one that was being written", listOf("event", "subscriptionClosed", "goodbye"), types - "catalogChanged")
+    }
+
+    @Test
+    fun aRevokedAgentThatDoesNotReadLosesItsStream() {
+        gate = AgentGate(harness.core, RuntimeConfig(farewellMillis = 200), harness.telemetry, pairings)
+        val (agent, id) = allowed("memory")
+        agent.valve.shut()
+        pairings.revoke(id)
+        assertTrue(agent.valve.stuck.await(3, TimeUnit.SECONDS))
+        assertTrue(agent.ended())
     }
 
     @Test

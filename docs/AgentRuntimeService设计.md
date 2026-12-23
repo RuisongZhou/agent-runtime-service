@@ -595,6 +595,7 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 - Runtime 根据 Android 本机调用身份或宿主管理的 Guest 连接确认 callerId。目前信任受控 Harness 分配的 sessionId。sessionId 与 projectId 只表明上下文，不能单独授予权限。
 - 其他应用里的 Agent 由用户逐个授权，范围以 Service 为单位，对发现、健康查询、调用和取消同时生效。Runtime 为每次授权生成新的 callerId，不授予诊断权限。撤销后新请求和新事件立即停止，已派发的调用可以完成。Runtime 只保存口令摘要，记录损坏时按未授权处理。
 - 本地套接字的名称可能被其他应用在 Runtime 未运行时占用，Agent 尚不能验证 Runtime 的身份，因此该入口只在调试版开放。正式版开放前须补充反向验证。
+- 该入口依赖应用之间的本地套接字连接。SELinux 处于 Enforcing 时，系统默认策略拒绝这种连接（`connectto`），目前只在 Permissive 设备上验证过。要用于 Enforcing 固件，须由系统策略放行到 Runtime 的连接，或改用系统允许的传输方式。
 - 复杂租约、Guest 实例证明、完整身份体系，以及会话和项目范围的校验在功能完成后的安全加固阶段处理。
 
 ## 20. 验证方案

@@ -371,6 +371,8 @@ guest-bridge --accept vsock:any:7100    # 等待宿主连接，AVF 使用这种�
 
 Agent 运行在别的应用里（包括应用内的 proot 环境和 Termux）时，用 `runtime-mcp --pair` 接入。不限制包名和签名，新增 Agent 不需要更新 Runtime。目前只有调试版 Runtime 开放这个入口。
 
+设备的 SELinux 策略必须允许应用之间连接本地套接字。用 `adb shell getenforce` 查看：`Permissive` 可以直接使用；`Enforcing` 默认会拒绝，需要设备提供方在系统策略里放行。
+
 1. 构建 `runtime-mcp`，放进 Agent 能执行的目录：
 
    ```sh
@@ -653,6 +655,7 @@ adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
 | 应用连接时报 `SecurityException` | 应用没有获得 `ACCESS_RUNTIME` 权限，检查签名是否与 Runtime 一致 |
 | `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `AGENT_RUNTIME_ENDPOINT` 是否正确 |
 | Agent 一直连不上 Runtime | 确认 Runtime 正在运行，而且是开放了 `guest_gateway_socket` 的调试版 |
+| Agent 提示系统策略禁止连接 | SELinux 拒绝了应用之间的连接，`adb shell dmesg` 里有 `denied { connectto }`。需要在系统策略里放行 |
 | Agent 提示口令不被接受 | 口令文件是从另一个应用复制来的。删除后重新申请 |
 | Agent 已被允许，工具列表却没有更新 | 有些 Agent 只在新对话里读取工具列表，新开一个对话再试 |
 | 一直返回 `RESOURCE_UNCONFIRMED` | 诊断信息中会列出占用界面的 Service。它的进程仍在运行但没有响应时，结束该进程或重启设备 |

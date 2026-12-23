@@ -34,6 +34,9 @@ internal class DecisionDialog(
     private val problem = page.label("", 16, ConsoleActivity.AMBER).apply { visibility = View.GONE }
     private var shown = emptyList<ServiceChoice>()
     private var busy = false
+
+    /** The outcome is final and stays on the screen until the user closes the dialog. */
+    private var settled = false
     private val dialog: AlertDialog
     private val confirm: Button
     private val deny: Button?
@@ -42,6 +45,9 @@ internal class DecisionDialog(
         val body = LinearLayout(page).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(page.dp(24), page.dp(12), page.dp(24), page.dp(4))
+        }
+        if (decision.kind == Decision.Kind.ALLOW) {
+            body.addView(page.label("配对码  ${readableCode(decision.code)}", 24, ConsoleActivity.GREEN, true).apply { setPadding(0, 0, 0, page.dp(8)) })
         }
         body.addView(page.label(explanation(), 16, ConsoleActivity.MUTED).apply { setLineSpacing(page.dp(5).toFloat(), 1f) })
         if (decision.kind != Decision.Kind.REVOKE) {
@@ -72,9 +78,10 @@ internal class DecisionDialog(
 
     private fun explanation(): String = when (decision.kind) {
         Decision.Kind.ALLOW -> listOf(
-            "配对码  ${readableCode(decision.code)}",
-            "来源应用  ${access.requests.find { it.id == decision.id }?.let { page.sourceApp(it.uid, detailed = true) } ?: "未知"}（系统识别，仅供参考）",
-            "「$label」是对方自己填写的名称。请先确认配对码与智能体里显示的一致，不一致就不要允许。",
+            "请先确认配对码与智能体里显示的一致，不一致就不要允许。",
+            "自报名称  $label",
+            "来源应用  ${access.requests.find { it.id == decision.id }?.let { page.sourceApp(it.uid, detailed = true) } ?: "未知"}",
+            "名称由对方填写，来源应用由系统识别，都仅供参考。",
         ).joinToString("\n")
         Decision.Kind.CHANGE -> "取消勾选的服务会立即停止提供。"
         Decision.Kind.REVOKE -> "它会立即失去所有服务，正在执行的调用可以完成。以后要重新接入，需要再次申请并核对配对码。"
@@ -89,11 +96,11 @@ internal class DecisionDialog(
         val missing = held.filter { id -> access.services.none { it.id == id } }.map { ServiceChoice(it, access.serviceName(it), null) }
         if (decision.kind != Decision.Kind.REVOKE && access.services + missing != shown) list(access.services + missing)
         enable()
-        if (next?.accepts(decision) == false && !busy) tell(PROBLEMS.getValue("gone"))
+        if (next?.accepts(decision) == false && !busy && !settled) tell(PROBLEMS.getValue("gone"))
     }
 
     private fun enable() {
-        confirm.isEnabled = !busy && decision.isReady(current)
+        confirm.isEnabled = !busy && !settled && decision.isReady(current)
         deny?.isEnabled = !busy && current?.accepts(decision) == true
     }
 
@@ -139,7 +146,11 @@ internal class DecisionDialog(
             enable()
             when {
                 outcome == "done" -> dismiss()
-                outcome == "failed" && decision.kind == Decision.Kind.REVOKE -> tell("已经停止接入，但还没有写入存储。Runtime 会继续重试保存。")
+                outcome == "failed" && decision.kind == Decision.Kind.REVOKE -> {
+                    settled = true
+                    enable()
+                    tell("已经停止接入，但还没有写入存储。Runtime 会自动重试保存，在此之前请不要重启设备。")
+                }
                 else -> tell(PROBLEMS[outcome] ?: "Runtime 没有保存成功，请重试。")
             }
         }

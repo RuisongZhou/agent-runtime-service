@@ -26,6 +26,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
 import org.junit.Test
 
 /** An agent in an ordinary app: this test app has the platform signature, but the socket only sees its UID. */
@@ -88,12 +89,21 @@ class AgentAccessTest {
 
     private fun IAgentAccess.list(key: String) = json(snapshot).getValue(key).jsonArray.map { it.jsonObject }
 
+    /** An enforcing system refuses the connection before the Runtime sees it, unless its policy allows this. */
+    private fun assumeAppsMayConnect() = try {
+        Agent().close()
+    } catch (e: IOException) {
+        assumeFalse("The SELinux policy of this device keeps apps away from the socket", e.message.orEmpty().contains("Permission denied"))
+        throw e
+    }
+
     @Test
     fun anAppUsesOnlyWhatTheUserAllowed() {
         Device.install("alpha")
         Device.install("beta")
         val secret = UUID.randomUUID().toString().replace("-", "").repeat(2)
         TestApp().use { app ->
+            assumeAppsMayConnect()
             assertTrue(app.services(refresh = true).keys.containsAll(listOf("fixture.alpha", "fixture.beta")))
             Agent().use {
                 it.send(Frames.GUEST, """{"guestId":"forged"}""")

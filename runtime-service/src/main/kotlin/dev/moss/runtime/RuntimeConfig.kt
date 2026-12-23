@@ -45,4 +45,6 @@ data class RuntimeConfig(
     val handshakeMillis: Long = 10_000,
     val pingMillis: Long = 20_000,
     val silenceMillis: Long = 60_000,
+    /** How long an agent may take to read the last frames after its connection ended. */
+    val farewellMillis: Long = 5_000,
 )

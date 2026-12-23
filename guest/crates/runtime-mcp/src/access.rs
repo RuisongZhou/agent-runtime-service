@@ -3,6 +3,7 @@
 //! A worker owns all attempts, so tool calls only read the state or ask for an attempt now. While the
 //! agent has no access, one tool explains why and shows the code the user has to compare.
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -37,6 +38,8 @@ enum State {
     Starting,
     Connected,
     Unreachable(String),
+    /// The system keeps this app away from the Runtime.
+    Forbidden,
     /// The file with the secret cannot be used.
     Broken(String),
     Answered(Access),
@@ -138,6 +141,7 @@ impl Gate {
     /// The stream ended. One that keeps ending is not opened again at once.
     pub fn lost(&self) {
         let mut progress = self.progress.lock().unwrap();
+        progress.state = State::Starting;
         if progress.connected_at.take().is_some_and(|since| since.elapsed() >= STABLE) {
             progress.retry = FIRST_RETRY;
             progress.try_in(Duration::ZERO);
@@ -186,7 +190,7 @@ impl Gate {
                 progress.retry = FIRST_RETRY;
                 progress.try_in(POLL);
             }
-            State::Unreachable(_) | State::Answered(Access::Busy) => progress.back_off(),
+            State::Unreachable(_) | State::Forbidden | State::Answered(Access::Busy) => progress.back_off(),
             // Only the user can change this. Asking again by itself would bother them.
             _ => {}
         }
@@ -216,6 +220,7 @@ impl Gate {
                 Err(error) => State::Unreachable(error.to_string()),
             },
             Ok((access, _)) => State::Answered(access),
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => State::Forbidden,
             Err(error) => State::Unreachable(error.to_string()),
         }
     }
@@ -278,6 +283,9 @@ impl Gate {
             State::Unreachable(error) => {
                 format!("暂时连不上 Runtime（{error}）。请确认这台设备上的 Runtime 正在运行，恢复后会自动连接。")
             }
+            State::Forbidden => "这台设备的系统策略禁止当前应用连接 Runtime，重试没有用。\
+                                 需要设备提供方在系统的 SELinux 策略里放行。"
+                .to_owned(),
             State::Broken(error) => format!("无法使用口令文件 {file}：{error}。请检查这个路径，处理后再次调用 {TOOL}。"),
             State::Answered(Access::Pending(code)) => format!(
                 "等待用户允许，配对码：{}。请用户打开这台设备上的「Runtime 管理」，在「智能体接入」里核对配对码，\
