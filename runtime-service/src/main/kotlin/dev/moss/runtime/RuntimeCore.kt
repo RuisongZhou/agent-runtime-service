@@ -177,8 +177,8 @@ class RuntimeCore(
             router.onConnectionClosed(connection)
             events.closeConnection(connection)
         }
-        // Lets go of requests that wait, or leaves that to their wake-up. One that is still on its way here does so in its own run.
-        if (connection.unread.get() > 0) tryHandleWaiting(connection)
+        // Lets go of requests that wait, or leaves that to their wake-up. One that starts to wait after this does so in its own run.
+        if (connection.hasWaiting) tryHandleWaiting(connection)
     }
 
     /**
@@ -254,14 +254,16 @@ class RuntimeCore(
         connection.wakeUp.compareAndSet(WakeUp.QUEUED, WakeUp.NONE)
         while (connection.waiting.isNotEmpty()) {
             if (!recovered || !connection.catalogCurrent || catalog.trustRefreshPending) {
+                // In this order: either this run sees that the connection has ended, or disconnect sees what waits.
+                connection.hasWaiting = true
                 if (connection.open) {
                     // Nothing is answered from an outdated catalog or before old holds are known.
                     scheduleWakeUp(connection, catalog::afterRefresh)
-                } else {
-                    connection.unread.addAndGet(-connection.waiting.size)
-                    connection.waiting.clear()
+                    return
                 }
-                return
+                connection.unread.addAndGet(-connection.waiting.size)
+                connection.waiting.clear()
+                break
             }
             val handle = connection.waiting.removeFirst()
             connection.unread.decrementAndGet()
@@ -272,6 +274,7 @@ class RuntimeCore(
                 telemetry.failure("task", e)
             }
         }
+        connection.hasWaiting = false
     }
 
     private fun scheduleWakeUp(connection: ClientConnection, schedule: (() -> Unit) -> Unit) {
@@ -279,9 +282,9 @@ class RuntimeCore(
     }
 
     private fun wakeUp(connection: ClientConnection) {
-        // In this order: a request that relied on this wake-up is counted by now, and a later one schedules its own.
+        // In this order: a request that relied on this wake-up is noticed here, and a later one schedules its own.
         connection.wakeUp.set(WakeUp.NONE)
-        if (connection.unread.get() == 0 || !connection.wakeUp.compareAndSet(WakeUp.NONE, WakeUp.QUEUED)) return
+        if (!connection.hasWaiting || !connection.wakeUp.compareAndSet(WakeUp.NONE, WakeUp.QUEUED)) return
         tryHandleWaiting(connection)
     }
 
@@ -298,7 +301,7 @@ class RuntimeCore(
         try {
             connection.lane.execute(task)
         } catch (e: RejectedExecutionException) {
-            if (connection.wakeUp.compareAndSet(WakeUp.QUEUED, WakeUp.NONE) && connection.unread.get() > 0) {
+            if (connection.wakeUp.compareAndSet(WakeUp.QUEUED, WakeUp.NONE) && connection.hasWaiting) {
                 scheduleWakeUp(connection) { threads.after(WAITING_RETRY_MILLIS, action = it) }
             }
             throw e

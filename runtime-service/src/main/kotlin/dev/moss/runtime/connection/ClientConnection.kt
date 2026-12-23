@@ -42,6 +42,10 @@ class ClientConnection(
     /** The usable requests that [lane] has read, in order. They stay here while the catalog is refreshed. Only touched on [lane]. */
     val waiting = ArrayDeque<() -> Unit>()
 
+    /** True while something in [waiting] needs a wake-up. For other threads, but only written on [lane]. */
+    @Volatile
+    var hasWaiting = false
+
     /** What will look at [waiting] again. There is never more than one, however many requests wait. */
     val wakeUp = AtomicReference(WakeUp.NONE)
 

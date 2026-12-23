@@ -422,6 +422,25 @@ class Harness(
     /** How many more connections can queue for a request thread. */
     fun requestPlaces(): Int = requestThreads.queue.remainingCapacity()
 
+    /** Stops the first request task that finds the queue full, right before its lane learns about it. */
+    inner class Rejection {
+        private val reached = CountDownLatch(1)
+        private val end = CountDownLatch(1)
+
+        init {
+            val reject = ThreadPoolExecutor.AbortPolicy()
+            requestThreads.setRejectedExecutionHandler { task, pool ->
+                requestThreads.rejectedExecutionHandler = reject
+                reached.countDown()
+                end.await()
+                reject.rejectedExecution(task, pool)
+            }
+        }
+
+        fun await() = check(reached.await(3, TimeUnit.SECONDS)) { "nothing was rejected" }
+        fun resume() = end.countDown()
+    }
+
     /** The part of the end of the Runtime that a refresh can still run into. */
     fun stopRequestsAndTimers() {
         requestThreads.shutdownNow()

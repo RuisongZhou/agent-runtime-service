@@ -6,12 +6,14 @@ import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.policy.CallerPolicy
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -34,11 +36,14 @@ class RequestOrderTest {
         assertEquals("NOT_IN_FLIGHT", answer["result"]!!.jsonObject.string("reason"))
     }
 
-    /** Keeps all request threads busy and, unless [places] are left, the queue behind them full. Every permit lets one request go on. */
+    /**
+     * Keeps all request threads busy and, unless [places] are left, the queue behind them full. Every permit lets one request
+     * go on. These requests are unusable, so none of them waits for the catalog.
+     */
     private fun Harness.occupyRequestThreads(places: Int = requestPlaces()): Semaphore {
         val busy = CountDownLatch(REQUEST_THREADS)
         val goOn = Semaphore(0)
-        fun occupy(name: String) = local(name).send(Operation.DISCOVER, fields = "{}", onDecode = { busy.countDown(); goOn.acquire() })
+        fun occupy(name: String) = local(name).send(Operation.CALL, fields = "{}", onDecode = { busy.countDown(); goOn.acquire() })
         repeat(REQUEST_THREADS) { occupy("busy$it") }
         assertTrue(busy.await(3, TimeUnit.SECONDS))
         repeat(requestPlaces() - places) { occupy("queued$it") }
@@ -385,6 +390,82 @@ class RequestOrderTest {
         }
     }
 
+    /** A refused request stays counted as unread, which says nothing about waiting requests. */
+    @Test
+    fun connectionsWithRefusedRequestsTakeNoPlaceOfOthersWhenTheRefreshEnds() {
+        // Batches of connections, their size, and the places that are free when the refresh ends.
+        val cases = listOf(Triple(1, 1, 0), Triple(1, 1, 1), Triple(2, 40, 0), Triple(2, 40, 32))
+        for ((batches, size, places) in cases) Harness(service, config = RuntimeConfig(maxConnections = 1_000)).use { harness ->
+            val others = List(minOf(size, 32)) { harness.ready(name = "other$it") }
+            val refresh = harness.Refresh()
+            repeat(batches) {
+                val clients = List(size) { harness.local("client$it") }
+                val calls = clients.map { client -> client.call("svc", "read").also { client.settle() } }
+                val requests = harness.occupyRequestThreads(places = 0)
+                clients.zip(calls) { client, call -> assertThrows(RejectedExecutionException::class.java) { client.cancel(call) } }
+                requests.releaseAll()
+                eventually("the queue is empty") { harness.requestPlaces() == REQUEST_QUEUE }
+                for (client in clients) {
+                    client.close()
+                    client.settle()
+                    assertEquals(0, client.connection.waiting.size)
+                }
+            }
+            val requests = harness.occupyRequestThreads(places)
+            val timers = harness.timers()
+            harness.finish(refresh)
+            assertEquals("nothing is left to do", places to timers, harness.requestPlaces() to harness.timers())
+            requests.release(others.size - places)
+            eventually("places are free") { harness.requestPlaces() == others.size }
+            val calls = others.map { it.call("svc", "read") }
+            requests.releaseAll()
+            repeat(others.size) { service.next().complete() }
+            others.zip(calls) { other, call -> assertEquals("ok", other.answer(call).status()) }
+        }
+    }
+
+    /** [first] finds the queue full. Before its lane drops what was queued on it, [second] queues something as well. */
+    private fun whileRejected(
+        first: (Harness, TestClient, Harness.Refresh) -> Unit,
+        second: (Harness, TestClient, Harness.Refresh) -> Unit,
+        check: (TestClient, String) -> Unit,
+    ): Unit =
+        Harness(service, config = RuntimeConfig(maxConnections = 200)).use { harness ->
+            val client = harness.ready()
+            val refresh = harness.Refresh()
+            val call = client.call("missing", "read")
+            client.settle()
+            val requests = harness.occupyRequestThreads(places = 0)
+            val rejection = harness.Rejection()
+            val thread = Thread { first(harness, client, refresh) }.apply { start() }
+            rejection.await()
+            second(harness, client, refresh)
+            rejection.resume()
+            thread.join(3_000)
+            assertFalse(thread.isAlive)
+            requests.releaseAll()
+            check(client, call)
+            eventually("nothing waits") { !client.connection.hasWaiting }
+        }
+
+    @Test
+    fun aRefusedRequestDoesNotTakeTheWakeUpOfWaitingOnesWithIt() = whileRejected(
+        first = { _, client, _ -> assertThrows(RejectedExecutionException::class.java) { client.call("missing", "read") } },
+        second = { harness, _, refresh -> harness.finish(refresh) },
+    ) { client, call -> assertEquals("CAPABILITY_UNAVAILABLE", client.answer(call).code()) }
+
+    @Test
+    fun aConnectionThatEndsDoesNotTakeTheWakeUpOfItsRequestsWithIt() = whileRejected(
+        first = { _, client, _ -> client.close() },
+        second = { harness, _, refresh -> harness.finish(refresh) },
+    ) { client, _ -> eventually("the request is let go") { client.connection.unread.get() == 0 } }
+
+    @Test
+    fun aConnectionCanEndWhileTheWakeUpOfItsRequestsIsRefused() = whileRejected(
+        first = { _, _, refresh -> refresh.resume() },
+        second = { _, client, _ -> client.close() },
+    ) { client, _ -> eventually("the request is let go") { client.connection.unread.get() == 0 } }
+
     @Test
     fun waitingRequestsAreGivenUpQuietlyWhenTheRuntimeStops(): Unit = Harness(service).use { harness ->
         val client = harness.ready()
@@ -414,5 +495,6 @@ class RequestOrderTest {
 
     private companion object {
         const val REQUEST_THREADS = 8
+        const val REQUEST_QUEUE = 128
     }
 }
