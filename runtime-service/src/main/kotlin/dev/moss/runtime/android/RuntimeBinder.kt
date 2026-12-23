@@ -95,6 +95,12 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
         private val callback: IRuntimeClientCallback,
         private val events: IRuntimeEventReceiver,
     ) : ClientChannel, IBinder.DeathRecipient {
+        private val deliveryLock = Any()
+        private val replies = ArrayDeque<() -> Delivery>()
+        private val notices = ArrayDeque<() -> Delivery>()
+        private var retryScheduled = false
+        private var closed = false
+
         @Volatile
         private var connection: ClientConnection? = null
 
@@ -111,58 +117,85 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
             connection?.let { core.disconnect(it, "the client process ended") }
         }
 
-        override fun response(message: JsonObject) = message.toUtf8().let { deliver { callback.onResponse(it) } }
-        override fun event(message: JsonObject) = message.toUtf8().let { inOrder { events.onEvent(it) } }
-        override fun subscriptionClosed(message: JsonObject) = message.toUtf8().let { inOrder { events.onSubscriptionClosed(it) } }
-        override fun catalogChanged(revision: String) = deliver { callback.onCatalogChanged(revision) }
+        override fun response(message: JsonObject) = message.toUtf8().let { reply { callback.onResponse(it) } }
+        override fun event(message: JsonObject) = message.toUtf8().let { notice { events.onEvent(it) } }
+        override fun subscriptionClosed(message: JsonObject) = message.toUtf8().let { notice { events.onSubscriptionClosed(it) } }
+        override fun catalogChanged(revision: String) = reply { callback.onCatalogChanged(revision) }
 
-        /** Bounded by the event window of each subscription. */
-        private val waitingEvents = ArrayDeque<() -> Unit>()
+        private fun reply(send: () -> Unit) = enqueue(replies, MAX_PENDING_REPLIES) { sendOneway(callback, send) }
 
-        private fun inOrder(send: () -> Unit) = synchronized(waitingEvents) {
-            waitingEvents.addLast(send)
-            if (waitingEvents.size == 1) sendEvents(attempt = 1)
+        private fun notice(send: () -> Unit) = enqueue(notices, MAX_PENDING_NOTICES) { sendOneway(events, send) }
+
+        private fun enqueue(queue: ArrayDeque<() -> Delivery>, limit: Int, send: () -> Delivery) {
+            val reason = synchronized(deliveryLock) {
+                if (closed) return
+                if (queue.size >= limit) "the client delivery queue is full"
+                else {
+                    queue.addLast(send)
+                    if (retryScheduled) null else drain(initialAttempt = 1)
+                }
+            }
+            if (reason != null) disconnect(reason)
         }
 
-        /** An event that has to be repeated holds back the ones after it. */
-        private fun sendEvents(attempt: Int) {
-            synchronized(waitingEvents) {
-                while (true) {
-                    val next = waitingEvents.firstOrNull() ?: return
-                    if (sendOneway(events, next) == Delivery.BUSY) {
-                        if (attempt < MAX_ATTEMPTS) core.after(RETRY_MILLIS * attempt) { sendEvents(attempt + 1) }
-                        else connection?.let { core.disconnect(it, "the client does not take events") }
-                        return
+        /** Binder objects in the same client share a transaction buffer. Retry replies before events. */
+        private fun drain(initialAttempt: Int): String? {
+            var attempt = initialAttempt
+            while (true) {
+                val queue = replies.takeIf { it.isNotEmpty() } ?: notices
+                val send = queue.firstOrNull() ?: return null
+                when (send()) {
+                    Delivery.SENT -> {
+                        queue.removeFirst()
+                        attempt = 1
                     }
-                    waitingEvents.removeFirst()
+                    Delivery.GONE -> return "the client process ended"
+                    Delivery.BUSY -> {
+                        if (attempt >= MAX_ATTEMPTS) return "the client does not take messages"
+                        retryScheduled = true
+                        val nextAttempt = attempt + 1
+                        core.after((RETRY_MILLIS * attempt).coerceAtMost(MAX_RETRY_MILLIS)) { retry(nextAttempt) }
+                        return null
+                    }
                 }
             }
         }
 
+        private fun retry(attempt: Int) {
+            val reason = synchronized(deliveryLock) {
+                if (closed) return
+                retryScheduled = false
+                drain(attempt)
+            }
+            if (reason != null) disconnect(reason)
+        }
+
+        private fun disconnect(reason: String) {
+            connection?.let { core.disconnect(it, reason) }
+        }
+
         override fun progress(message: JsonObject) {
-            try {
-                callback.onProgress(message.toUtf8())
-            } catch (e: RemoteException) {
-                // Progress may be lost. A dead client is reported by binderDied.
+            synchronized(deliveryLock) {
+                if (!closed && !retryScheduled) sendOneway(callback) { callback.onProgress(message.toUtf8()) }
             }
         }
 
         override fun close(reason: String) {
+            synchronized(deliveryLock) {
+                closed = true
+                replies.clear()
+                notices.clear()
+            }
             callback.asBinder().unlinkToDeath(this, 0)
-        }
-
-        /** The client's Binder buffer can be full for a moment. A client that stays full is dropped. */
-        private fun deliver(attempt: Int = 1, send: () -> Unit) {
-            // When the client is gone, binderDied follows.
-            if (sendOneway(callback, send) != Delivery.BUSY) return
-            if (attempt < MAX_ATTEMPTS) core.after(RETRY_MILLIS * attempt) { deliver(attempt + 1, send) }
-            else connection?.let { core.disconnect(it, "the client does not take messages") }
         }
     }
 
     private companion object {
-        const val MAX_ATTEMPTS = 12
+        const val MAX_ATTEMPTS = 30
         const val RETRY_MILLIS = 20L
+        const val MAX_RETRY_MILLIS = 200L
+        const val MAX_PENDING_REPLIES = 64
+        const val MAX_PENDING_NOTICES = 544
 
         /** UserHandle.PER_USER_RANGE, which is not public. */
         const val UIDS_PER_USER = 100_000
