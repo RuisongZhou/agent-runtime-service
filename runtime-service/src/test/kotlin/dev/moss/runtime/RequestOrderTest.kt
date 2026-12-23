@@ -33,6 +33,16 @@ class RequestOrderTest {
         assertEquals("NOT_IN_FLIGHT", answer["result"]!!.jsonObject.string("reason"))
     }
 
+    /** Keeps all request threads busy until the result is released, with requests of [queued] more connections behind them. */
+    private fun Harness.occupyRequestThreads(queued: Int = 0): CountDownLatch {
+        val busy = CountDownLatch(REQUEST_THREADS)
+        val release = CountDownLatch(1)
+        repeat(REQUEST_THREADS) { local("busy$it").send(Operation.DISCOVER, fields = "{}", onDecode = { busy.countDown(); release.await() }) }
+        assertTrue(busy.await(3, TimeUnit.SECONDS))
+        repeat(queued) { local("queued$it").send(Operation.DISCOVER, fields = "{}") }
+        return release
+    }
+
     @Test
     fun aCancellationFindsACallThatStillWaitsForTheCatalog(): Unit = Harness(service).use { harness ->
         service.connectGate = CountDownLatch(1)
@@ -283,6 +293,62 @@ class RequestOrderTest {
     }
 
     @Test
+    fun connectionsWithoutRequestsTakeNoPlaceOfOthersWhenTheyEnd(): Unit = Harness(service).use { harness ->
+        val other = harness.ready(name = "other")
+        val release = harness.occupyRequestThreads()
+        repeat(REQUEST_QUEUE + 2) { harness.local("short$it").close() }
+        val call = other.call("svc", "read")
+        release.countDown()
+        service.next().complete()
+        assertEquals("ok", other.answer(call).status())
+        assertEquals(0, other.connection.unread.get())
+    }
+
+    @Test
+    fun aConnectionWithWaitingRequestsCanEndWhileNoRequestIsAccepted(): Unit =
+        Harness(service, config = RuntimeConfig(maxConnections = 200)).use { harness ->
+            service.connectGate = CountDownLatch(1)
+            val client = harness.ready()
+            client.call("svc", "read")
+            client.settle()
+            assertTrue(harness.core.dump().contains(" calls=1 "))
+            val refresh = harness.Refresh()
+            client.call("svc", "read")
+            client.settle()
+            val release = harness.occupyRequestThreads(REQUEST_QUEUE)
+            client.close()
+            eventually("the call that waits for its Service ends") { harness.core.dump().contains(" calls=0 ") }
+            assertEquals(1, client.connection.unread.get())
+            release.countDown()
+            eventually("the waiting request is let go") { client.connection.unread.get() == 0 }
+            refresh.resume()
+            service.connectGate!!.countDown()
+            val other = harness.ready(name = "other")
+            val next = other.call("svc", "read")
+            assertEquals(next, service.next().also { it.complete() }.request.requestId)
+            assertEquals("ok", other.answer(next).status())
+        }
+
+    @Test
+    fun waitingRequestsAreHandledEvenIfNoRequestIsAcceptedWhenTheRefreshEnds(): Unit =
+        Harness(service, config = RuntimeConfig(maxConnections = 200, maxUnreadPerConnection = 2)).use { harness ->
+            val client = harness.ready()
+            val refresh = harness.Refresh()
+            val calls = List(2) { client.call("missing", "read") }
+            client.settle()
+            val release = harness.occupyRequestThreads(REQUEST_QUEUE)
+            refresh.resume()
+            val told = CountDownLatch(1)
+            harness.core.catalog.afterRefresh(told::countDown)
+            assertTrue(told.await(3, TimeUnit.SECONDS))
+            assertEquals(2, client.connection.unread.get())
+            release.countDown()
+            for (call in calls) assertEquals("CAPABILITY_UNAVAILABLE", client.answer(call).code())
+            assertEquals(calls, client.channel.answered.takeLast(2))
+            assertEquals(0, client.connection.unread.get())
+        }
+
+    @Test
     fun aRequestThatBreaksDoesNotStopTheOnesBehindIt() {
         val policy = CallerPolicy { _, operation, _, _ -> check(operation != Operation.GET_HEALTH) { "a defect" }; true }
         Harness(service, policy = policy).use { harness ->
@@ -295,5 +361,11 @@ class RequestOrderTest {
             assertEquals("CAPABILITY_UNAVAILABLE", client.answer(call).code())
             assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("missing", "read")).code())
         }
+    }
+
+    private companion object {
+        /** The size of the pool that handles requests. */
+        const val REQUEST_THREADS = 8
+        const val REQUEST_QUEUE = 128
     }
 }

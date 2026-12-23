@@ -50,6 +50,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -176,7 +177,7 @@ class RuntimeCore(
             events.closeConnection(connection)
         }
         // Lets go of requests that wait. One that is still on its way here does so in its own run.
-        connection.lane.execute { handleWaiting(connection) }
+        if (connection.unread.get() > 0) resumeWaiting(connection)
     }
 
     /**
@@ -257,12 +258,21 @@ class RuntimeCore(
                     return
                 }
                 // Nothing is answered from an outdated catalog or before old holds are known.
-                catalog.afterRefresh { connection.lane.execute { handleWaiting(connection) } }
+                catalog.afterRefresh { resumeWaiting(connection) }
                 return
             }
             val handle = connection.waiting.removeFirst()
             connection.unread.decrementAndGet()
             handle()
+        }
+    }
+
+    /** Tries again later while the pool is full: waiting requests count as unread, so there may be no later one to handle them. */
+    private fun resumeWaiting(connection: ClientConnection) {
+        try {
+            connection.lane.execute { handleWaiting(connection) }
+        } catch (e: RejectedExecutionException) {
+            threads.after(WAITING_RETRY_MILLIS) { resumeWaiting(connection) }
         }
     }
 
@@ -569,5 +579,6 @@ class RuntimeCore(
         const val MAX_CREDIT_ATTEMPTS = 20
         const val CREDIT_RETRY_MILLIS = 20L
         const val IDLE_CHECK_MILLIS = 100L
+        const val WAITING_RETRY_MILLIS = 100L
     }
 }
