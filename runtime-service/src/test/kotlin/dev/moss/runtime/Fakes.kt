@@ -49,9 +49,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -246,8 +248,12 @@ class RecordingChannel : ClientChannel {
     /** Kinds of messages in the order they were sent. */
     val order = CopyOnWriteArrayList<String>()
 
+    /** Requests in the order they were answered. */
+    val answered = CopyOnWriteArrayList<String>()
+
     override fun response(message: JsonObject) {
         order += "response"
+        answered += message.string("requestId")!!
         queue(message.string("requestId")!!) += message
     }
 
@@ -266,7 +272,8 @@ class TestClient(private val harness: Harness, val caller: Caller) {
     val channel = RecordingChannel()
     val connection: ClientConnection = (harness.core.connect(Hello(listOf("1"), "test"), caller, channel) as RuntimeCore.ConnectResult.Connected).connection
 
-    fun send(operation: Operation, session: String? = null, timeoutMillis: Long = 5_000, fields: String): String {
+    /** [onDecode] runs when the Runtime starts to read the request. */
+    fun send(operation: Operation, session: String? = null, timeoutMillis: Long = 5_000, fields: String, onDecode: (() -> Unit)? = null): String {
         val requestId = "req-${COUNTER.incrementAndGet()}"
         val message = buildJsonObject {
             put("requestId", requestId)
@@ -275,7 +282,12 @@ class TestClient(private val harness: Harness, val caller: Caller) {
             session?.let { put("sessionId", it) }
             Json.parseToJsonElement(fields).jsonObject.forEach { (key, value) -> put(key, value) }
         }
-        harness.core.submit(connection, operation, message)
+        harness.core.submit(connection, operation, if (onDecode == null) message else JsonObject(object : Map<String, JsonElement> by message {
+            override fun get(key: String): JsonElement? {
+                if (key == "requestId") onDecode()
+                return message[key]
+            }
+        }))
         return requestId
     }
 
@@ -288,6 +300,13 @@ class TestClient(private val harness: Harness, val caller: Caller) {
     fun health(service: String): JsonObject = channel.answer(send(Operation.GET_HEALTH, fields = """{"serviceId":"$service"}"""))
     fun answer(requestId: String) = channel.answer(requestId)
     fun close() = harness.core.disconnect(connection, "test")
+
+    /** Returns once the Runtime has looked at everything sent so far, even if it only decided to wait. */
+    fun settle() {
+        val done = CountDownLatch(1)
+        connection.lane.execute(done::countDown)
+        check(done.await(3, TimeUnit.SECONDS)) { "the lane is blocked" }
+    }
 
     private companion object {
         val COUNTER = AtomicInteger()
@@ -310,8 +329,10 @@ class Harness(
     private val disabled: MutableSet<String> = ConcurrentHashMap.newKeySet()
     val telemetry = Telemetry { _, error -> error?.printStackTrace() }
 
+    @Volatile var scanFailure: RuntimeException? = null
+
     private val scanner = object : PackageScanner {
-        override fun scanAll() = (installed.keys + rejected.keys).flatMap(::scanPackage)
+        override fun scanAll() = scanFailure?.let { throw it } ?: (installed.keys + rejected.keys).flatMap(::scanPackage)
         override fun scanPackage(packageName: String): List<Candidate> =
             listOfNotNull(rejected[packageName]?.let { Candidate.Rejected(it) } ?: installed[packageName]?.let { Candidate.Valid(it.entry()) })
 
@@ -362,6 +383,68 @@ class Harness(
     fun disable(service: FakeService) {
         disabled += service.packageName
         uninstall(service)
+    }
+
+    /**
+     * Takes a refresh apart, so that a test decides what arrives when. All requests wait until [publish].
+     * From then on the catalog is current, but whoever waits for it is only told after [resume].
+     */
+    inner class Refresh(request: () -> Unit = { core.catalog.refreshAll(trustChanged = true) }) {
+        private val start = CountDownLatch(1)
+        private val published = CountDownLatch(1)
+        private val end = CountDownLatch(1)
+
+        init {
+            core.catalog.afterRefresh(start::await)
+            request()
+            core.catalog.afterRefresh { published.countDown(); end.await() }
+        }
+
+        fun publish() {
+            start.countDown()
+            check(published.await(3, TimeUnit.SECONDS)) { "the refresh did not end" }
+        }
+
+        fun resume() {
+            publish()
+            end.countDown()
+        }
+    }
+
+    private val threads = RuntimeCore::class.java.getDeclaredField("threads").apply { isAccessible = true }.get(core) as RuntimeThreads
+
+    private val requestThreads = threads.calls as ThreadPoolExecutor
+    private val timerThread = RuntimeThreads::class.java.getDeclaredField("timers").apply { isAccessible = true }.get(threads) as ThreadPoolExecutor
+
+    /** Tasks that a timer starts later. */
+    fun timers(): Int = timerThread.queue.size
+
+    /** How many more connections can queue for a request thread. */
+    fun requestPlaces(): Int = requestThreads.queue.remainingCapacity()
+
+    /** Stops the first request task that finds the queue full, right before its lane learns about it. */
+    inner class Rejection {
+        private val reached = CountDownLatch(1)
+        private val end = CountDownLatch(1)
+
+        init {
+            val reject = ThreadPoolExecutor.AbortPolicy()
+            requestThreads.setRejectedExecutionHandler { task, pool ->
+                requestThreads.rejectedExecutionHandler = reject
+                reached.countDown()
+                end.await()
+                reject.rejectedExecution(task, pool)
+            }
+        }
+
+        fun await() = check(reached.await(3, TimeUnit.SECONDS)) { "nothing was rejected" }
+        fun resume() = end.countDown()
+    }
+
+    /** The part of the end of the Runtime that a refresh can still run into. */
+    fun stopRequestsAndTimers() {
+        requestThreads.shutdownNow()
+        timerThread.shutdownNow()
     }
 
     override fun close() = core.close()

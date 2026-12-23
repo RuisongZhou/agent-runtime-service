@@ -86,6 +86,8 @@ class CallRouter(
             connection.respond(RuntimeResponse.notStarted(request.requestId, code, refusal.message))
             return
         }
+        // Checked once it is listed: a connection that ends right now is noticed here or by onConnectionClosed.
+        if (!connection.open) return refuse(invocation, ErrorCodes.CONNECTION_LOST, "the connection was closed")
         invocation.timer = threads.after(limit) { expire(invocation) }
         route(invocation, rebindsLeft = 1)
     }

@@ -548,6 +548,35 @@ class AgentGateTest {
         delays.keys.forEach { assertRefusedAfterReturn(it, removedFirst = false) }
 
     @Test
+    fun aCallThatLosesItsServiceWhileItWaitsForTheCatalogIsOverForItsCancellationToo() {
+        val both = setOf("memory", "screen")
+        Agent().present()
+        val id = allow("memory", "screen")
+        val agent = TestClient(harness, Caller(id, Caller.Kind.AGENT, diagnostics = false))
+        agent.discover()
+        screen.connectGate = CountDownLatch(1)
+        val refresh = harness.Refresh()
+        val refused = agent.call("memory", "read")
+        val kept = agent.call("screen", "tap")
+        val cancellations = listOf(refused, kept).map(agent::cancel)
+        agent.settle()
+        pairings.change(id, setOf("screen"), both)
+        pairings.change(id, both, both)
+        refresh.resume()
+        assertEquals("CAPABILITY_UNAVAILABLE" to "not_started", agent.answer(refused).let { it.code() to it.execution() })
+        assertEquals(listOf(false, true), cancellations.map { agent.answer(it).accepted() })
+        assertEquals("CANCELLED" to "not_started", agent.answer(kept).let { it.code() to it.execution() })
+
+        val revoked = harness.Refresh()
+        agent.call("memory", "read")
+        agent.settle()
+        pairings.revoke(id)
+        revoked.resume()
+        eventually("the connection ends") { !agent.connection.open }
+        assertEquals(0, memory.invokeCount.get())
+    }
+
+    @Test
     fun noCallSentWhileAServiceIsRemovedIsCarriedOutHoweverSoonItReturns() {
         val both = setOf("memory", "screen")
         Agent().present()

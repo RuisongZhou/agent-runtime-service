@@ -14,6 +14,7 @@ import dev.moss.runtime.catalog.CatalogIssue
 import dev.moss.runtime.catalog.PackageScanner
 import dev.moss.runtime.connection.ClientChannel
 import dev.moss.runtime.connection.ClientConnection
+import dev.moss.runtime.connection.ClientConnection.WakeUp
 import dev.moss.runtime.contract.CancelTarget
 import dev.moss.runtime.contract.CapabilityDeclaration
 import dev.moss.runtime.contract.ContractLimits
@@ -50,6 +51,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -175,6 +177,8 @@ class RuntimeCore(
             router.onConnectionClosed(connection)
             events.closeConnection(connection)
         }
+        // Lets go of requests that wait, or leaves that to their wake-up. One that starts to wait after this does so in its own run.
+        if (connection.hasWaiting) tryHandleWaiting(connection)
     }
 
     /**
@@ -227,9 +231,80 @@ class RuntimeCore(
             }
             return
         }
-        connection.lane.execute {
+        onLane(connection) {
+            // Read before the catalog is looked at, because that may become outdated while reading.
+            var waits = false
+            try {
+                decoded(connection, decode) { request ->
+                    connection.waiting.addLast { handle(connection, request, permit) }
+                    waits = true
+                }
+            } finally {
+                if (!waits) connection.unread.decrementAndGet()
+            }
+            handleWaiting(connection)
+        }
+    }
+
+    /**
+     * Runs on the lane and never blocks it. A request that has to wait keeps its place ahead of later ones.
+     * When it returns, either nothing waits or a wake-up is scheduled.
+     */
+    private fun handleWaiting(connection: ClientConnection) {
+        connection.wakeUp.compareAndSet(WakeUp.QUEUED, WakeUp.NONE)
+        while (connection.waiting.isNotEmpty()) {
+            if (!recovered || !connection.catalogCurrent || catalog.trustRefreshPending) {
+                // In this order: either this run sees that the connection has ended, or disconnect sees what waits.
+                connection.hasWaiting = true
+                if (connection.open) {
+                    // Nothing is answered from an outdated catalog or before old holds are known.
+                    scheduleWakeUp(connection, catalog::afterRefresh)
+                    return
+                }
+                connection.unread.addAndGet(-connection.waiting.size)
+                connection.waiting.clear()
+                break
+            }
+            val handle = connection.waiting.removeFirst()
             connection.unread.decrementAndGet()
-            decoded(connection, decode) { handle(connection, it, permit) }
+            try {
+                handle()
+            } catch (e: Exception) {
+                // The ones behind it have no other run.
+                telemetry.failure("task", e)
+            }
+        }
+        connection.hasWaiting = false
+    }
+
+    private fun scheduleWakeUp(connection: ClientConnection, schedule: (() -> Unit) -> Unit) {
+        if (connection.wakeUp.compareAndSet(WakeUp.NONE, WakeUp.SCHEDULED)) schedule { wakeUp(connection) }
+    }
+
+    private fun wakeUp(connection: ClientConnection) {
+        // In this order: a request that relied on this wake-up is noticed here, and a later one schedules its own.
+        connection.wakeUp.set(WakeUp.NONE)
+        if (!connection.hasWaiting || !connection.wakeUp.compareAndSet(WakeUp.NONE, WakeUp.QUEUED)) return
+        tryHandleWaiting(connection)
+    }
+
+    private fun tryHandleWaiting(connection: ClientConnection) {
+        try {
+            onLane(connection) { handleWaiting(connection) }
+        } catch (e: RejectedExecutionException) {
+            // Whatever waits has a wake-up, unless the Runtime is stopping.
+        }
+    }
+
+    /** A full pool also makes the lane drop what was queued on it. If that was a wake-up, another one follows. */
+    private fun onLane(connection: ClientConnection, task: () -> Unit) {
+        try {
+            connection.lane.execute(task)
+        } catch (e: RejectedExecutionException) {
+            if (connection.wakeUp.compareAndSet(WakeUp.QUEUED, WakeUp.NONE) && connection.hasWaiting) {
+                scheduleWakeUp(connection) { threads.after(WAITING_RETRY_MILLIS, action = it) }
+            }
+            throw e
         }
     }
 
@@ -245,11 +320,6 @@ class RuntimeCore(
     }
 
     private fun handle(connection: ClientConnection, request: RuntimeRequest, permit: Permit) {
-        if (!recovered || !connection.catalogCurrent || catalog.trustRefreshPending) {
-            // Nothing is answered from an outdated catalog or before old holds are known.
-            catalog.afterRefresh { connection.lane.execute { handle(connection, request, permit) } }
-            return
-        }
         when (val body = request.body) {
             is RequestBody.Call -> router.call(connection, request, body, permit)
             is RequestBody.Discover -> control(connection, request) { reply -> discover(connection.caller, request, permit, body, reply) }
@@ -541,5 +611,6 @@ class RuntimeCore(
         const val MAX_CREDIT_ATTEMPTS = 20
         const val CREDIT_RETRY_MILLIS = 20L
         const val IDLE_CHECK_MILLIS = 100L
+        const val WAITING_RETRY_MILLIS = 100L
     }
 }

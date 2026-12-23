@@ -6,6 +6,7 @@ import dev.moss.runtime.contract.RuntimeResponse
 import dev.moss.runtime.policy.Caller
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.json.JsonObject
 
 /** Delivers messages to one client. Implementations must not block the caller. */
@@ -35,8 +36,28 @@ class ClientConnection(
     /** Holder identity for local callers without an Agent session. Not reusable after a reconnect. */
     val internalSessionId = "${ContractNames.INTERNAL_SESSION_PREFIX}${instanceId.take(8)}:$generation"
 
-    /** Requests waiting on [lane]. */
+    /** Requests that arrived and were not handled yet. */
     val unread = AtomicInteger()
+
+    /** The usable requests that [lane] has read, in order. They stay here while the catalog is refreshed. Only touched on [lane]. */
+    val waiting = ArrayDeque<() -> Unit>()
+
+    /** True while something in [waiting] needs a wake-up. For other threads, but only written on [lane]. */
+    @Volatile
+    var hasWaiting = false
+
+    /** What will look at [waiting] again. There is never more than one, however many requests wait. */
+    val wakeUp = AtomicReference(WakeUp.NONE)
+
+    enum class WakeUp {
+        NONE,
+
+        /** The end of a refresh or a timer brings it. */
+        SCHEDULED,
+
+        /** It is on [lane]. */
+        QUEUED,
+    }
 
     /** Control operations in progress, counted apart from calls. */
     val controlOperations = AtomicInteger()
