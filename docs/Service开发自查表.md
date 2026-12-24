@@ -1,6 +1,6 @@
 # Service 开发自查表：难以发现的问题
 
-适用于接入 AgentRuntimeService 的所有 Service。依据本仓库的代码、PR #9 和 PR #10 的评审，以及几个 Service 的接入和评审经验整理。开发步骤见 [README](../README.md#开发一个-service)。
+适用于接入 AgentRuntimeService 的所有 Service。依据本仓库的代码、PR #9 和 PR #10 的评审，以及几个 Service 的接入和评审经验整理。开发步骤见 [README](../README.md#开发一个-service)，接入时必须满足的约束见[设计文档 §4.5](AgentRuntimeService设计.md#45-service-设计约束)。
 
 这些问题平时测试大多能通过，只在特定时机出现，例如排队时、断开时、写盘失败时或两次操作同时发生时。
 
