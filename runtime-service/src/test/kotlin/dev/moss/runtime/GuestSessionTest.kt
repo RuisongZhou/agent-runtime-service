@@ -151,6 +151,28 @@ class GuestSessionTest {
     }
 
     @Test
+    fun theStreamGoesOnAfterRequestsThatFindNoThread(): Unit = Harness(service).use { harness ->
+        Guest(harness).use { guest ->
+            guest.hello()
+            guest.request("discover", "d1", """"detail":"summary"""")
+            assertEquals("ok", guest.expect("response").body.status())
+            val requests = harness.occupyRequestThreads(places = 0)
+            for ((type, fields) in listOf(
+                "call" to """"serviceId":"svc","capabilityId":"read","capabilityVersion":"1.0",$payload""",
+                "cancel" to """"targetRequestId":"c1"""", "getHealth" to """"serviceId":"svc"""", "discover" to """"detail":"summary"""",
+            )) {
+                guest.request(type, "full-$type", fields)
+                val answer = guest.expect("response").body
+                assertEquals("full-$type", answer.string("requestId"))
+                assertEquals("RESOURCE_EXHAUSTED" to "not_started", answer.code() to answer.execution())
+            }
+            harness.recover(requests)
+            guest.request("discover", "d2", """"detail":"summary"""")
+            assertEquals("d2", guest.expect("response").body.string("requestId"))
+        }
+    }
+
+    @Test
     fun badContentIsSkippedAndTheStreamGoesOn(): Unit = Harness(service).use { harness ->
         Guest(harness).use { guest ->
             guest.hello()

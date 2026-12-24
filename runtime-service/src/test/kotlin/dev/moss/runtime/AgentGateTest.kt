@@ -404,6 +404,19 @@ class AgentGateTest {
     }
 
     @Test
+    fun anAgentStaysConnectedAfterRequestsThatFindNoThread() {
+        val (agent, _) = allowed("memory")
+        assertEquals(listOf("memory"), agent.services())
+        val requests = harness.occupyRequestThreads(places = 0)
+        for (answer in listOf(
+            agent.call("memory", "read"), agent.request("cancel", """"targetRequestId":"c1""""),
+            agent.request("getHealth", """"serviceId":"memory""""), agent.request("discover", """"detail":"full""""),
+        )) assertEquals("RESOURCE_EXHAUSTED" to "not_started", answer.code() to answer.execution())
+        harness.recover(requests)
+        assertEquals(listOf("memory"), agent.services())
+    }
+
+    @Test
     fun aRevokedAgentThatDoesNotReadLosesItsStream() {
         gate = AgentGate(harness.core, RuntimeConfig(farewellMillis = 200), harness.telemetry, pairings)
         val (agent, id) = allowed("memory")
