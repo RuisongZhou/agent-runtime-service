@@ -36,6 +36,14 @@ class AgentCall internal constructor(
 
     /** Confirmed by the host. Session and project only describe the context and grant nothing. */
     val callerId: String get() = request.callerId
+
+    /** Optional, non-unique app label or paired name. Never use display metadata for ownership or access. */
+    val callerName: String? get() = request.callerName
+    /** Package verified at connect time, if known. May accompany a self-reported name. */
+    val callerPackageName: String? get() = request.callerPackageName
+    /** True for a paired agent's own name. False for an app-provided label or no name. */
+    val callerNameSelfReported: Boolean get() = request.callerNameSelfReported
+
     val sessionId: String? get() = request.sessionId
     val projectId: String? get() = request.projectId
     val idempotencyKey: String? get() = request.idempotencyKey

@@ -23,6 +23,7 @@ import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -67,6 +68,54 @@ class PairingsTest {
     private val packages = mutableMapOf(APP to signed)
     private fun runtime() = Pairings(file, telemetry, resolve = packages::get)
     private fun Pairings.trust() = trust(signed, APP, setOf("screen"), installed)
+
+    @Test
+    fun trustedLabelIsReadOncePerConnectionAndRefreshedAfterRestore() {
+        var label: String? = "Notes"
+        var lookups = 0
+        val policy = Pairings(file, telemetry, resolve = packages::get, label = { name, uid ->
+            assertEquals(signed.packageName, name)
+            assertEquals(APP, uid)
+            lookups++
+            label
+        })
+        assertEquals(Outcome.DONE, policy.trust())
+        val first = policy.ask(1, name = "Fake").caller!!
+        assertEquals("Notes", first.name)
+        assertFalse(first.nameSelfReported)
+        assertEquals(signed.packageName, first.packageName)
+        assertEquals(Outcome.DONE, policy.revoke(first.callerId))
+        assertEquals(Status.REVOKED, policy.ask(1).status)
+        assertEquals(Outcome.DONE, policy.restore(first.callerId))
+        label = "New Notes"
+        val second = policy.ask(2).caller!!
+        assertNotEquals(first.callerId, second.callerId)
+        assertEquals("Notes", first.name)
+        assertEquals(label, second.name)
+        label = null
+        val missing = policy.ask(3).caller!!
+        assertNull(missing.name)
+        assertEquals(signed.packageName, missing.packageName)
+        assertEquals(3, lookups)
+    }
+
+    @Test
+    fun pairedNameAndVerifiedPackageAreIndependent() {
+        val policy = runtime()
+        policy.ask(1, name = "  My <Agent> ")
+        val id = policy.allowOnly("memory")
+        val caller = runtime().ask(1, name = "Fake").caller!!
+        assertEquals(id, caller.callerId)
+        assertEquals("My Agent", caller.name)
+        assertTrue(caller.nameSelfReported)
+        assertEquals(signed.packageName, caller.packageName)
+        policy.ask(2, OTHER_APP, name = "<>")
+        policy.allowOnly("memory")
+        val missing = policy.ask(2, OTHER_APP).caller!!
+        assertNull(missing.packageName)
+        assertNull(missing.name)
+        assertFalse(missing.nameSelfReported)
+    }
 
     @Test
     fun ordinaryPairingPinsAnIdentityFirstVerifiedAtApproval() {

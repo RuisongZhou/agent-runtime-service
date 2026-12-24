@@ -6,12 +6,29 @@ import android.os.Process
 import android.os.UserHandle
 import dev.moss.runtime.contract.sha256
 import dev.moss.runtime.policy.AppIdentity
+import dev.moss.runtime.policy.readableName
 
 internal class AgentPackages(private val packages: PackageManager) {
     fun uidOf(packageName: String): Int? {
         val token = Binder.clearCallingIdentity()
         return try {
             packages.getPackageUid(packageName, PackageManager.PackageInfoFlags.of(0))
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
+    }
+
+    fun label(packageName: String, uid: Int): String? {
+        val token = Binder.clearCallingIdentity()
+        return try {
+            val app = packages.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0))
+            if (app.uid != uid || app.packageName != packageName) return null
+            val text = app.nonLocalizedLabel ?: if (app.labelRes != 0) packages.getText(packageName, app.labelRes, app) else null
+            text?.let { readableName(it.toString()).ifBlank { null } }
         } catch (_: PackageManager.NameNotFoundException) {
             null
         } catch (_: RuntimeException) {

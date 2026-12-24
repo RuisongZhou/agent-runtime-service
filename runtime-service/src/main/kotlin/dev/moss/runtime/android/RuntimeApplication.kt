@@ -46,7 +46,10 @@ open class RuntimeApplication : Application() {
         val trust = SignerTrust(resources.getStringArray(R.array.trusted_service_signers).asList(), dynamic, telemetry)
         val bindCallbacks = Executors.newSingleThreadExecutor { Thread(it, "runtime-bind").apply { isDaemon = true } }
         val apps = AgentPackages(packageManager)
-        pairings = Pairings(File(noBackupFilesDir, "agents.json"), telemetry, SystemClock::elapsedRealtime, resolve = apps::resolve, installedUid = apps::uidOf)
+        pairings = Pairings(
+            File(noBackupFilesDir, "agents.json"), telemetry, SystemClock::elapsedRealtime,
+            resolve = apps::resolve, installedUid = apps::uidOf, label = apps::label,
+        )
         core = RuntimeCore(
             RuntimePlatform(
                 scanner = InstalledPackageScanner(this, trust),

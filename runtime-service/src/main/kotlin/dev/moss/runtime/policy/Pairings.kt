@@ -48,6 +48,7 @@ internal class Pairings(
     private val saveRetryMillis: Long = 30_000,
     private val resolve: (Int) -> AppIdentity? = { null },
     private val installedUid: (String) -> Int? = { null },
+    private val label: (String, Int) -> String? = { _, _ -> null },
 ) : CallerPolicy {
     /** Each Service has a number that is new whenever the user adds it, also when it was there before. */
     private data class Agent(
@@ -157,7 +158,7 @@ internal class Pairings(
         val owner = resolve(uid)
         if (owner != null) {
             val trusted = trustedApp(owner)
-            if (trusted != null) return if (trusted.id in grants) connect(trusted, stream) else Reply(Status.REVOKED)
+            if (trusted != null) return if (trusted.id in grants) connect(trusted, stream, uid, owner) else Reply(Status.REVOKED)
         }
         val digest = sha256(secret)
         val pairing = Pairing(digest, owner)
@@ -167,7 +168,7 @@ internal class Pairings(
         if ((grant ?: prior.firstOrNull() ?: request?.agent)?.let { it.uid != uid } == true) return Reply(Status.INVALID)
         if (grant != null && grant.matches(owner) && !pairing.blocked) {
             if (owner == null && conflictsWithTrust(grant, null)) return Reply(Status.REVOKED)
-            return connect(grant, stream)
+            return connect(grant, stream, uid, owner)
         }
         if (request != null) {
             if (owner == null || request.agent.matches(owner)) return Reply(Status.PENDING, request.code)
@@ -178,7 +179,7 @@ internal class Pairings(
             if (checkOnly || grant != null || prior.isNotEmpty()) return Reply(Status.REVOKED)
         }
         if (!mayAsk(uid)) return Reply(Status.BUSY)
-        val agent = Agent(newId(), readable(name), uid, digest, emptyMap(), owner)
+        val agent = Agent(newId(), readableName(name), uid, digest, emptyMap(), owner)
         val code = generateSequence { random.nextInt(1_000_000).toString().padStart(6, '0') }
             .first { code -> requests.values.none { it.code == code } }
         closed.remove(pairing.key)
@@ -219,18 +220,17 @@ internal class Pairings(
         return { it.pairedWith(app, candidate) }
     }
 
-    private fun connect(grant: Agent, stream: Closeable): Reply {
+    private fun connect(grant: Agent, stream: Closeable, uid: Int, owner: AppIdentity?): Reply {
         val own = streams[grant.id].orEmpty()
         if (own.size >= MAX_STREAMS_PER_AGENT || streams.values.sumOf { it.size } >= MAX_STREAMS) return Reply(Status.BUSY)
         streams.getOrPut(grant.id, ::mutableSetOf).add(stream)
-        return Reply(Status.ALLOWED, caller = Caller(grant.id, Caller.Kind.AGENT, diagnostics = false))
+        val name = if (grant.trusted) owner?.let { label(it.packageName, uid) } else grant.name.ifBlank { null }
+        val caller = Caller(
+            grant.id, Caller.Kind.AGENT, diagnostics = false, name = name,
+            packageName = owner?.packageName, nameSelfReported = !grant.trusted && name != null,
+        )
+        return Reply(Status.ALLOWED, caller = caller)
     }
-
-    /** Without markup and without differences the user cannot see. */
-    private fun readable(name: String): String = Normalizer.normalize(name.take(MAX_NAME_INPUT), Normalizer.Form.NFKC)
-        .map { if (it.isWhitespace()) ' ' else it }
-        .filter { (it.isLetterOrDigit() && it !in BLANK_LETTERS) || it in " ._-" }
-        .joinToString("").replace(Regex(" +"), " ").trim().take(MAX_NAME_LENGTH).trim()
 
     /** New requests are what the user sees, so one app cannot fill the list or keep asking. */
     private fun mayAsk(uid: Int): Boolean {
@@ -588,11 +588,6 @@ internal class Pairings(
         const val MAX_STREAMS_PER_AGENT = 4
         const val MAX_CLOSED = 128
         const val MAX_NAMES = 128
-        const val MAX_NAME_LENGTH = 48
-        const val MAX_NAME_INPUT = 200
-
-        /** Hangul fillers: letters to Unicode, but nothing on the screen. */
-        const val BLANK_LETTERS = "\u115F\u1160\u3164\uFFA0"
         const val MAX_AGENT_BYTES = 128 * 1024
         const val MAX_TRUSTED_BYTES = 64 * 1024
         const val MAX_BYTES = MAX_AGENT_BYTES + MAX_TRUSTED_BYTES + 64 * 1024 + 24 * 1024
@@ -600,3 +595,14 @@ internal class Pairings(
         const val RECORD_VERSION = 3
     }
 }
+
+private const val MAX_NAME_LENGTH = 48
+private const val MAX_NAME_INPUT = 200
+
+/** Hangul fillers: letters to Unicode, but nothing on the screen. */
+private const val BLANK_LETTERS = "\u115F\u1160\u3164\uFFA0"
+/** Without markup and without differences the user cannot see. */
+internal fun readableName(name: String): String = Normalizer.normalize(name.take(MAX_NAME_INPUT), Normalizer.Form.NFKC)
+    .map { if (it.isWhitespace()) ' ' else it }
+    .filter { (it.isLetterOrDigit() && it !in BLANK_LETTERS) || it in " ._-" }
+    .joinToString("").replace(Regex(" +"), " ").trim().take(MAX_NAME_LENGTH).trim()

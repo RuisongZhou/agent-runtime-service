@@ -33,8 +33,12 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
         // The interface can be passed on to another process, so the bind permission alone is not enough.
         context.enforceCallingPermission(ContractNames.PERMISSION_ACCESS_RUNTIME, "the caller may not use the Runtime")
         val uid = Binder.getCallingUid()
+        val packageName = context.packageManager.getPackagesForUid(uid)?.singleOrNull()
+        val apps = AgentPackages(context.packageManager)
+        val verified = packageName?.takeIf { apps.resolve(uid)?.packageName == it }
         val caller = Caller(
-            callerId(uid), Caller.Kind.LOCAL,
+            "android:u${uid / UIDS_PER_USER}:${packageName ?: "uid-$uid"}", Caller.Kind.LOCAL,
+            packageName = verified, name = verified?.let { apps.label(it, uid) },
             diagnostics = context.checkCallingPermission(ContractNames.PERMISSION_DIAGNOSTICS) == PackageManager.PERMISSION_GRANTED,
         )
         val parsed = try {
@@ -57,12 +61,6 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
 
     private fun refused(code: String, message: String) = ConnectResult().apply {
         this.message = EnvelopeCodec.encodeResponse(RuntimeResponse.notStarted("", code, message)).toUtf8()
-    }
-
-    /** Stable across reconnects. A shared UID cannot be narrowed to one package. */
-    private fun callerId(uid: Int): String {
-        val packages = context.packageManager.getPackagesForUid(uid).orEmpty()
-        return "android:u${uid / UIDS_PER_USER}:" + (packages.singleOrNull() ?: "uid-$uid")
     }
 
     private class ConnectionBinder(

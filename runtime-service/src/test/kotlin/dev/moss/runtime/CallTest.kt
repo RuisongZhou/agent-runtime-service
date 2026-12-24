@@ -3,6 +3,7 @@ package dev.moss.runtime
 import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.contract.RetryPolicy
 import dev.moss.runtime.contract.string
+import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.spi.JobRef
 import dev.moss.runtime.spi.SessionRef
 import java.util.concurrent.CountDownLatch
@@ -61,10 +62,22 @@ class CallTest {
 
     @Test
     fun callerIdentityComesFromTheHost(): Unit = Harness(service).use { harness ->
-        harness.guest("vm-3").call("svc", "read", session = "s1", extra = ""","callerId":"android:u0:someone.else"""")
+        val forged = ""","callerId":"other","callerName":"Fake","callerPackageName":"other","callerNameSelfReported":true"""
+        harness.guest("vm-3").call("svc", "read", session = "s1", extra = forged)
         val request = service.next().request
         assertEquals("guest:vm-3", request.callerId)
         assertEquals("s1", request.sessionId)
+        assertNull(request.callerName)
+        assertNull(request.callerPackageName)
+        assertFalse(request.callerNameSelfReported)
+
+        val local = Caller("android:u0:example.notes", Caller.Kind.LOCAL, false, "Notes", "example.notes")
+        TestClient(harness, local).call("svc", "read", extra = forged)
+        val actual = service.next().request
+        assertEquals(local.callerId, actual.callerId)
+        assertEquals(local.name, actual.callerName)
+        assertEquals(local.packageName, actual.callerPackageName)
+        assertFalse(actual.callerNameSelfReported)
     }
 
     @Test
