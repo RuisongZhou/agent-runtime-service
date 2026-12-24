@@ -49,9 +49,11 @@ class AgentGateTest {
     private val server = ServerSocket(0, 64, InetAddress.getLoopbackAddress())
     private val opened = mutableListOf<Closeable>()
 
+    private fun openPairings() = Pairings(File(folder.root, "agents.json"), Telemetry { _, _ -> }, resolve = { uid -> signed.takeIf { uid == 10_127 } })
+
     @Before
     fun start() {
-        pairings = Pairings(File(folder.root, "agents.json"), Telemetry { _, _ -> }, resolve = { signed.takeIf { _ -> it == 10_127 } })
+        pairings = openPairings()
         harness = Harness(memory, screen, policy = pairings)
         pairings.onChange = harness.core::policyChanged
         gate = AgentGate(harness.core, RuntimeConfig(), harness.telemetry, pairings)
@@ -664,7 +666,7 @@ class AgentGateTest {
         val (first, id) = allowed("memory")
         first.close()
         eventually("the stream is given back") { pairings.agents().single().getValue("streams").toString() == "0" }
-        val again = Pairings(File(folder.root, "agents.json"), Telemetry { _, _ -> })
+        val again = openPairings()
         Harness(memory, screen, policy = again).use { restarted ->
             gate = AgentGate(restarted.core, RuntimeConfig(), restarted.telemetry, again)
             val agent = Agent()

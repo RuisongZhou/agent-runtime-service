@@ -163,8 +163,8 @@ internal class Pairings(
         if ((grant ?: revoked[digest] ?: request?.agent)?.let { it.uid != uid } == true) return Reply(Status.INVALID)
         if (grant != null) {
             if (owner == null && conflictsWithTrust(grant, null)) return Reply(Status.REVOKED)
-            if (grant.owner == null || owner == null || owner == grant.owner) return connect(grant, stream)
-            if (request == null && (!renew || checkOnly)) return Reply(Status.REVOKED)
+            if (grant.owner == null || owner == grant.owner) return connect(grant, stream)
+            if (request == null && (!renew || checkOnly)) return Reply(closed[digest] ?: Status.REVOKED)
         }
         if (request != null) return Reply(Status.PENDING, request.code)
         if (!renew || checkOnly) {

@@ -90,6 +90,27 @@ class PairingsTest {
     }
 
     @Test
+    fun anUnknownOwnerCannotReuseAnOlderGrantWhileWaitingOrAfterDenial() {
+        val policy = runtime()
+        val old = signed.copy(certificate = secret(90))
+        packages[APP] = old
+        policy.ask(1)
+        val id = policy.allowOnly("memory")
+        packages[APP] = signed
+        policy.trust()
+        val trusted = policy.ask(2).caller!!.callerId
+        policy.revoke(trusted)
+        policy.removeTrust(trusted)
+        val code = policy.ask(1, renew = true).code!!
+        packages.clear()
+        assertEquals(Status.PENDING, policy.ask(1).status)
+        assertEquals(Outcome.DONE, policy.deny(policy.requests().single().id(), code))
+        assertEquals(Status.DENIED, runtime().ask(1).status)
+        packages[APP] = old
+        assertEquals(id, runtime().ask(1).caller!!.callerId)
+    }
+
+    @Test
     fun aMovedAppDoesNotReserveItsOldUidForPairing() {
         val policy = Pairings(file, telemetry, resolve = packages::get, installedUid = { OTHER_APP })
         policy.trust()
