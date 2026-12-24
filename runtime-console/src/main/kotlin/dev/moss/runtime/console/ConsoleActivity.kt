@@ -1,6 +1,7 @@
 package dev.moss.runtime.console
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
@@ -33,7 +34,11 @@ class ConsoleActivity : Activity() {
     private val version by lazy { label("", 19, PAPER, true) }
     private val uptime by lazy { label("", 19, PAPER, true) }
     private val requests by lazy { ItemList("等待允许的智能体") }
-    private val agents by lazy { ItemList("智能体接入") }
+    private var picker: AlertDialog? = null
+    private val addTrust by lazy {
+        button("添加受信应用", true).apply { setOnClickListener { chooseApp() } }
+    }
+    private val agents by lazy { ItemList("智能体接入", addTrust) }
     private val services by lazy { ItemList("Service 目录") }
     private val activity by lazy { ItemList("当前活动") }
     private val events by lazy { ItemList("最近事件") }
@@ -131,6 +136,7 @@ class ConsoleActivity : Activity() {
     override fun onDestroy() {
         connection.close()
         access.shutdown()
+        picker?.dismiss()
         dialog?.dismiss()
         super.onDestroy()
     }
@@ -215,18 +221,28 @@ class ConsoleActivity : Activity() {
         }
         requests.visibility = if (waiting.isEmpty()) View.GONE else View.VISIBLE
         requests.update(waiting)
-        val allowed = access?.agents.orEmpty().map { agent ->
-            val state = if (agent.streams > 0) "已连接" else "未连接"
-            val detail = "可用服务  ${agent.services.joinToString("、", transform = access!!::serviceName)}\n来源应用  ${sourceApp(agent.uid)}"
-            Item(Row("${access.label(agent.id)}    $state", detail, key = agent.id), listOf(
+        addTrust.visibility = if (access?.enabled == true && access.supportsTrust) View.VISIBLE else View.GONE
+        fun extra(id: String) = if (access?.trusted?.containsKey(id) == true) {
+            listOf(Action("移出名单", false) { open(Decision(Decision.Kind.REMOVE, id)) })
+        } else emptyList()
+        fun source(id: String, uid: Int) = access?.trusted?.get(id)?.let { "签名证书 SHA-256  " + it.fingerprint } ?: "来源应用  " + sourceApp(uid)
+        fun title(id: String) = if (id in access!!.trusted) "受信应用 · " + access.label(id) else access.label(id)
+        val allowed = access?.agents.orEmpty().sortedByDescending { it.id in access!!.trusted }.map { agent ->
+            val state = when {
+                agent.streams == 0 -> "未连接"
+                agent.streams == 1 -> "已连接"
+                else -> "已连接（" + agent.streams + " 条）"
+            }
+            val detail = "可用服务  " + agent.services.joinToString("、", transform = access!!::serviceName) + "\n" + source(agent.id, agent.uid)
+            Item(Row(title(agent.id) + "    " + state, detail, key = agent.id), listOf(
                 Action("修改服务", true) { open(Decision(Decision.Kind.CHANGE, agent.id, selected = agent.services.toSet())) },
                 Action("撤销接入", false) { open(Decision(Decision.Kind.REVOKE, agent.id)) },
-            ))
+            ) + extra(agent.id))
         }
         val revoked = access?.revoked.orEmpty().map { agent ->
-            val detail = "恢复后可用  ${agent.services.joinToString("、", transform = access!!::serviceName)}\n来源应用  ${sourceApp(agent.uid)}"
-            val row = Row("${access.label(agent.id)}    已撤销", detail, true, "revoked:${agent.id}")
-            Item(row, listOf(Action("恢复接入", true) { restoreAccess(agent.id) }))
+            val detail = "恢复后可用  " + agent.services.joinToString("、", transform = access!!::serviceName) + "\n" + source(agent.id, agent.uid)
+            val row = Row(title(agent.id) + "    已撤销", detail, true, "revoked:" + agent.id)
+            Item(row, listOf(Action("恢复接入", true) { restoreAccess(agent.id) }) + extra(agent.id))
         }
         val empty = when {
             access == null -> agentAccess.message
@@ -242,7 +258,22 @@ class ConsoleActivity : Activity() {
         if (access != null && dialog == null) restored?.let(::open)
     }
 
+    private fun chooseApp() {
+        addTrust.isEnabled = false
+        access.apps { choices ->
+            addTrust.isEnabled = true
+            val latest = agentAccess.access ?: return@apps
+            if (!access.ready || !latest.supportsTrust || isDestroyed || isFinishing) return@apps
+            val listed = latest.trusted.values.map { it.packageName }.toSet()
+            picker = pickApp(choices.filterNot { it.packageName in listed }) { app ->
+                open(Decision(Decision.Kind.TRUST, app.packageName, app = app))
+            }
+        }
+    }
+
     private fun restoreAccess(id: String) {
+        val app = agentAccess.access?.trusted?.get(id)
+        if (app != null) return open(Decision(Decision.Kind.RESTORE, id, app = app))
         access.decide({ it.restore(id) }) { outcome ->
             val message = when (outcome) {
                 "done" -> return@decide
@@ -282,7 +313,7 @@ class ConsoleActivity : Activity() {
     private class Item(val row: Row, val actions: List<Action> = emptyList())
 
     /** A row stays in place while its text changes, so neither the focus nor a screen reader loses it. */
-    private inner class ItemList(title: String) : LinearLayout(this@ConsoleActivity) {
+    private inner class ItemList(title: String, action: Button? = null) : LinearLayout(this@ConsoleActivity) {
         private val rows = KeyedChildren<Item, ItemView>(
             key = { it.row.key },
             create = { ItemView(it.actions) },
@@ -296,7 +327,12 @@ class ConsoleActivity : Activity() {
             background = surface(PAPER, 16)
             val margin = dp(if (wide) 24 else 16)
             setPadding(margin, dp(18), margin, dp(12))
-            addView(label(title, 22, INK, true))
+            if (action == null) addView(label(title, 22, INK, true)) else addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                if (resources.configuration.screenWidthDp < 380) orientation = VERTICAL
+                addView(label(title, 22, INK, true), if (orientation == VERTICAL) LayoutParams(-1, -2) else LayoutParams(0, -2, 1f))
+                addView(action, LayoutParams(-2, dp(48)))
+            })
         }
 
         fun update(items: List<Item>) = rows.show(items)
@@ -315,9 +351,12 @@ class ConsoleActivity : Activity() {
             addView(View(context).apply { setBackgroundColor(LINE) }, LayoutParams(-1, dp(1)).apply { topMargin = dp(14) })
             addView(title, spaced())
             addView(detail)
-            if (buttons.isNotEmpty()) addView(LinearLayout(context).apply {
-                buttons.forEach { addView(it, LayoutParams(-2, dp(48)).apply { rightMargin = dp(12) }) }
-            }, LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            val perLine = if (!wide && resources.configuration.screenWidthDp < 460) 2 else 3
+            buttons.chunked(perLine).forEach { row ->
+                addView(LinearLayout(context).apply {
+                    row.forEach { addView(it, LayoutParams(-2, dp(48)).apply { rightMargin = dp(12) }) }
+                }, LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            }
         }
 
         fun update(item: Item) {

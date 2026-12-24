@@ -28,7 +28,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
@@ -47,9 +46,24 @@ internal class Pairings(
     /** Monotonic milliseconds. */
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
     private val saveRetryMillis: Long = 30_000,
+    private val resolve: (Int) -> AppIdentity? = { null },
+    private val installedUid: (String) -> Int? = { null },
 ) : CallerPolicy {
     /** Each Service has a number that is new whenever the user adds it, also when it was there before. */
-    private class Agent(val id: String, val name: String, val uid: Int, val digest: String, val services: Map<String, Long>)
+    private data class Agent(
+        val id: String,
+        val name: String,
+        val uid: Int,
+        val digest: String?,
+        val services: Map<String, Long>,
+        val owner: AppIdentity? = null,
+    ) {
+        val trusted get() = digest == null
+        val key get() = digest ?: "app:" + requireNotNull(owner).packageName
+
+        fun pairedWith(app: AppIdentity, currentUid: Int?) = !trusted && if (owner == null) uid == currentUid else owner == app
+    }
+
     private class Request(val agent: Agent, val code: String, val expires: Long)
 
     /** Wire values of `pairResult`. */
@@ -74,6 +88,7 @@ internal class Pairings(
     }
 
     private val random = SecureRandom()
+    private val permits = TrustPermits(file)
 
     /** By digest, like [closed]. */
     private val requests = LinkedHashMap<String, Request>()
@@ -137,15 +152,19 @@ internal class Pairings(
     fun present(uid: Int, secret: String, name: String, renew: Boolean, checkOnly: Boolean = false, stream: Closeable): Reply {
         if (!SECRET.matches(secret)) return Reply(Status.INVALID)
         expire()
+        val owner = resolve(uid)
+        if (owner != null) {
+            val trusted = trustedApp(owner)
+            if (trusted != null) return if (trusted.id in grants) connect(trusted, stream) else Reply(Status.REVOKED)
+        }
         val digest = sha256(secret)
         val grant = grants.values.find { it.digest == digest }
         val request = requests[digest]
         if ((grant ?: revoked[digest] ?: request?.agent)?.let { it.uid != uid } == true) return Reply(Status.INVALID)
         if (grant != null) {
-            val own = streams[grant.id].orEmpty()
-            if (own.size >= MAX_STREAMS_PER_AGENT || streams.values.sumOf { it.size } >= MAX_STREAMS) return Reply(Status.BUSY)
-            streams.getOrPut(grant.id, ::mutableSetOf).add(stream)
-            return Reply(Status.ALLOWED, caller = Caller(grant.id, Caller.Kind.AGENT, diagnostics = false))
+            if (owner == null && conflictsWithTrust(grant, null)) return Reply(Status.REVOKED)
+            if (grant.owner == null || owner == null || owner == grant.owner) return connect(grant, stream)
+            if (request == null && (!renew || checkOnly)) return Reply(Status.REVOKED)
         }
         if (request != null) return Reply(Status.PENDING, request.code)
         if (!renew || checkOnly) {
@@ -154,13 +173,38 @@ internal class Pairings(
             if (checkOnly) return Reply(Status.REVOKED)
         }
         if (!mayAsk(uid)) return Reply(Status.BUSY)
-        val agent = Agent(newId(), readable(name), uid, digest, emptyMap())
+        val agent = Agent(newId(), readable(name), uid, digest, emptyMap(), owner)
         val code = generateSequence { random.nextInt(1_000_000).toString().padStart(6, '0') }
             .first { code -> requests.values.none { it.code == code } }
         closed.remove(digest)
         requests[digest] = Request(agent, code, now() + REQUEST_MILLIS)
         report("agent_requested", agent)
         return Reply(Status.PENDING, code)
+    }
+
+    private fun trustedApp(owner: AppIdentity) = (grants.values.asSequence() + revoked.values.asSequence())
+        .find { it.trusted && it.owner == owner }
+
+    private fun conflictsWithTrust(agent: Agent, current: AppIdentity?): Boolean {
+        if (current != null) return trustedApp(current) != null || (agent.owner != null && current != agent.owner)
+        return (grants.values.asSequence() + revoked.values.asSequence()).any {
+            it.trusted && (installedUid(it.owner!!.packageName) ?: it.uid) == agent.uid
+        }
+    }
+
+    private fun relatedTo(agent: Agent): (Agent) -> Boolean {
+        val app = agent.owner!!
+        val uid = installedUid(app.packageName) ?: agent.uid
+        val current = resolve(uid)
+        val candidate = uid.takeIf { current == null || current == app }
+        return { it.pairedWith(app, candidate) }
+    }
+
+    private fun connect(grant: Agent, stream: Closeable): Reply {
+        val own = streams[grant.id].orEmpty()
+        if (own.size >= MAX_STREAMS_PER_AGENT || streams.values.sumOf { it.size } >= MAX_STREAMS) return Reply(Status.BUSY)
+        streams.getOrPut(grant.id, ::mutableSetOf).add(stream)
+        return Reply(Status.ALLOWED, caller = Caller(grant.id, Caller.Kind.AGENT, diagnostics = false))
     }
 
     /** Without markup and without differences the user cannot see. */
@@ -188,6 +232,35 @@ internal class Pairings(
         if (own.isEmpty()) streams.remove(caller.callerId)
     }
 
+    fun trust(app: AppIdentity, uid: Int, services: Set<String>, available: Set<String>): Outcome = decide(null) {
+        if (services.isEmpty() || !available.containsAll(services)) return@decide Outcome.INVALID
+        if (resolve(uid) != app) return@decide Outcome.GONE
+        val trusted = (grants.values + revoked.values).filter { it.trusted }
+        if (trusted.any { it.owner?.packageName == app.packageName }) return@decide Outcome.GONE
+        if (trusted.size >= MAX_TRUSTED) return@decide Outcome.FULL
+        fun paired(agent: Agent) = agent.pairedWith(app, uid)
+        val active = grants.filterValues { !paired(it) }
+        val retained = revoked.filterValues { !paired(it) }
+        val agent = Agent(newId(), app.packageName, uid, null, emptyMap(), app).with(services)
+        val blocked = retained.size < revoked.size
+        val saved = if (blocked) save(active, retained + (agent.key to agent)) else save(active + (agent.id to agent), retained)
+        if (!saved) return@decide Outcome.FAILED
+        requests.values.removeAll { paired(it.agent) }
+        report(if (blocked) "agent_revoked" else "agent_allowed", agent)
+        Outcome.DONE
+    }
+
+    fun removeTrust(id: String): Outcome = decide(id) {
+        val agent = (grants[id] ?: revoked.values.find { it.id == id })?.takeIf { it.trusted } ?: return@decide Outcome.GONE
+        val paired = relatedTo(agent)
+        val active = grants.filterValues { it.id != id && !paired(it) }
+        val retained = revoked.filterValues { it.id != id && !paired(it) }
+        if (!save(active, retained)) return@decide Outcome.FAILED
+        requests.values.removeAll { paired(it.agent) }
+        report("agent_removed", agent)
+        Outcome.DONE
+    }
+
     fun allow(id: String, code: String, services: Set<String>, available: Set<String>): Outcome = decide(id) {
         val agent = requestOf(id, code)?.agent ?: return@decide Outcome.GONE
         if (services.isEmpty() || !available.containsAll(services)) return@decide Outcome.INVALID
@@ -195,16 +268,21 @@ internal class Pairings(
     }
 
     private fun grant(agent: Agent, event: String): Outcome {
-        if (grants.size >= MAX_AGENTS) return Outcome.FULL
-        if (!save(grants + (agent.id to agent), revoked - agent.digest)) return Outcome.FAILED
-        requests.remove(agent.digest)
+        val retained = if (agent.trusted) grants else {
+            if (conflictsWithTrust(agent, resolve(agent.uid))) return Outcome.GONE
+            val remaining = grants.filterValues { it.digest != agent.digest }
+            if (remaining.values.count { !it.trusted } >= MAX_AGENTS) return Outcome.FULL
+            remaining
+        }
+        if (!save(retained + (agent.id to agent), revoked - agent.key)) return Outcome.FAILED
+        requests.remove(agent.key)
         report(event, agent)
         return Outcome.DONE
     }
 
     fun deny(id: String, code: String): Outcome = decide(id) {
         val agent = requestOf(id, code)?.agent ?: return@decide Outcome.GONE
-        requests.remove(agent.digest)
+        requests.remove(agent.key)
         close(agent, Status.DENIED)
         // Without the record, the agent may ask once more after a restart. It gains nothing else.
         save(grants)
@@ -223,12 +301,21 @@ internal class Pairings(
 
     fun revoke(id: String): Outcome = decide(id) {
         val agent = grants[id] ?: return@decide Outcome.GONE
-        grants = grants - id
-        revoked = revoked + (agent.digest to agent)
-        if (revoked.size > MAX_REVOKED) {
-            val oldest = revoked.values.first()
-            revoked = revoked - oldest.digest
+        if (agent.trusted) {
+            val paired = relatedTo(agent)
+            grants = grants.filterValues { it.id != id && !paired(it) }
+            revoked = revoked.filterValues { !paired(it) }
+            requests.values.removeAll { paired(it.agent) }
+        } else grants = grants - id
+        revoked = revoked + (agent.key to agent)
+        if (revoked.values.count { !it.trusted } > MAX_REVOKED) {
+            val oldest = revoked.values.first { !it.trusted }
+            revoked = revoked - oldest.key
             close(oldest, Status.REVOKED)
+        }
+        if (agent.trusted) {
+            permits.withdraw(agent.id)
+            syncDirectory()
         }
         val saved = save(grants)
         report("agent_revoked", agent)
@@ -239,13 +326,14 @@ internal class Pairings(
 
     fun restore(id: String): Outcome = decide(id) {
         val previous = revoked.values.find { it.id == id } ?: return@decide Outcome.GONE
-        val agent = Agent(newId(), previous.name, previous.uid, previous.digest, emptyMap())
+        val agent = previous.copy(id = newId(), services = emptyMap())
         grant(agent.with(previous.services.keys), "agent_restored")
     }
 
     fun forgetRevoked(id: String): Outcome = decide(id) {
         val previous = revoked.values.find { it.id == id } ?: return@decide Outcome.GONE
-        if (save(grants, revoked - previous.digest)) Outcome.DONE else Outcome.FAILED
+        if (previous.trusted) return@decide Outcome.GONE
+        if (save(grants, revoked - previous.key)) Outcome.DONE else Outcome.FAILED
     }
 
     /** A revocation must not be undone by a restart, so it does not wait for the next decision. */
@@ -259,33 +347,36 @@ internal class Pairings(
         }, "agent-store").apply { isDaemon = true }.start()
     }
 
-    private inline fun decide(id: String, action: () -> Outcome): Outcome = synchronized(decisions) {
+    private inline fun decide(id: String?, action: () -> Outcome): Outcome = synchronized(decisions) {
         val before = grants
         val outcome = synchronized(this) {
             expire()
             action()
         }
         // Without the inner lock, because connections take their own.
-        if (grants !== before) onChange(id, before[id]?.services?.keys.orEmpty() - grants[id]?.services?.keys.orEmpty())
+        if (grants !== before) {
+            val changed = (before.keys - grants.keys) + setOfNotNull(id)
+            changed.forEach { caller -> onChange(caller, before[caller]?.services?.keys.orEmpty() - grants[caller]?.services?.keys.orEmpty()) }
+        }
         outcome
     }
 
     private fun requestOf(id: String, code: String) = requests.values.find { it.agent.id == id && it.code == code }
 
-    private fun Agent.with(selected: Set<String>) = Agent(id, name, uid, digest, selected.associateWith { services[it] ?: ++additions })
+    private fun Agent.with(selected: Set<String>) = copy(services = selected.associateWith { services[it] ?: ++additions })
 
     private fun expire() {
         val time = now()
         requests.values.filter { it.expires <= time }.forEach {
-            requests.remove(it.agent.digest)
+            requests.remove(it.agent.key)
             close(it.agent, Status.EXPIRED)
         }
     }
 
     private fun close(agent: Agent, status: Status) {
-        if (agent.digest in revoked) return
-        closed.remove(agent.digest)
-        closed[agent.digest] = status
+        if (agent.key in revoked) return
+        closed.remove(agent.key)
+        closed[agent.key] = status
         // Requests expire without the user, so they must not displace what the user decided.
         if (closed.size > MAX_CLOSED) closed.remove((closed.entries.find { it.value == Status.EXPIRED } ?: closed.entries.first()).key)
     }
@@ -305,6 +396,10 @@ internal class Pairings(
             put("id", agent.id)
             put("name", agent.name)
             put("uid", agent.uid)
+            if (agent.trusted) {
+                put("packageName", agent.owner!!.packageName)
+                put("certificate", agent.owner.certificate)
+            }
             more()
         }
         return buildJsonObject {
@@ -325,20 +420,31 @@ internal class Pairings(
 
     /** Synced, because a revocation has to survive a power loss. */
     private fun save(next: Map<String, Agent>, retained: Map<String, Agent> = revoked): Boolean {
+        var pairedBytes = 0
+        var trustedBytes = 0
         fun encode(agents: Collection<Agent>) = buildJsonArray {
             agents.forEach { agent ->
-                add(buildJsonObject {
+                val fields = buildJsonObject {
                     put("id", agent.id)
                     put("name", agent.name)
                     put("uid", agent.uid)
-                    put("digest", agent.digest)
+                    agent.digest?.let { put("digest", it) }
                     put("services", JsonArray(agent.services.keys.map(::JsonPrimitive)))
-                })
+                }
+                if (!agent.trusted) pairedBytes += fields.toUtf8().size
+                val row = if (agent.owner == null) fields else buildJsonObject {
+                    fields.forEach { (key, value) -> put(key, value) }
+                    put("packageName", agent.owner.packageName)
+                    put("certificate", agent.owner.certificate)
+                    if (agent.trusted) put("trusted", true)
+                }
+                if (agent.trusted) trustedBytes += row.toUtf8().size
+                add(row)
             }
         }
         val active = encode(next.values)
         val inactive = encode(retained.values)
-        if ((active + inactive).sumOf { it.jsonObject.toUtf8().size } > MAX_AGENT_BYTES) return false
+        if (pairedBytes > MAX_AGENT_BYTES || trustedBytes > MAX_TRUSTED_BYTES) return false
         val record = buildJsonObject {
             put("version", RECORD_VERSION)
             put("agents", active)
@@ -350,7 +456,9 @@ internal class Pairings(
             put("record", record)
         }.toUtf8()
         val temporary = File(file.path + ".tmp")
+        val added = next.values.filter { it.trusted && it.id !in grants }
         try {
+            added.forEach { permits.create(it.id) }
             if (bytes.size > MAX_BYTES) throw IOException("too many agents")
             temporary.outputStream().use {
                 it.write(bytes)
@@ -358,9 +466,19 @@ internal class Pairings(
             }
             Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } catch (e: IOException) {
+            added.forEach { permits.withdraw(it.id) }
             telemetry.failure("agent_store", e)
             return false
         }
+        syncDirectory()
+        grants.values.filter { it.trusted && it.id !in next }.forEach { permits.withdraw(it.id) }
+        revoked = retained
+        grants = next
+        unsaved = false
+        return true
+    }
+
+    private fun syncDirectory() {
         try {
             // Without this, a power failure may bring the previous record back.
             FileChannel.open(file.absoluteFile.parentFile!!.toPath(), StandardOpenOption.READ).use { it.force(true) }
@@ -368,10 +486,6 @@ internal class Pairings(
             // The new record is in place, so the decision counts.
             telemetry.failure("agent_store", e)
         }
-        revoked = retained
-        grants = next
-        unsaved = false
-        return true
     }
 
     /** Nobody is allowed when the record is damaged or from a version that may mean something else by it. */
@@ -384,10 +498,13 @@ internal class Pairings(
             if (json.string("sha256") != sha256(BoundedJson.canonical(record))) throw MalformedJsonException("wrong digest")
             // The first records did not name their version.
             val version = record["version"]
-            if (version != null && version != JsonPrimitive(1) && version != JsonPrimitive(RECORD_VERSION)) throw MalformedJsonException("unknown version")
-            val active = (record["agents"] as JsonArray).map { decode(it as JsonObject) }
-            require(active.size <= MAX_AGENTS)
-            val agents = active.associateBy { it.id }
+            if (version !in listOf(null, JsonPrimitive(1), JsonPrimitive(2), JsonPrimitive(RECORD_VERSION))) {
+                throw MalformedJsonException("unknown version")
+            }
+            val supportsApps = version == JsonPrimitive(RECORD_VERSION)
+            val active = (record["agents"] as JsonArray).map { decode(it as JsonObject, supportsApps) }
+            require(active.count { !it.trusted } <= MAX_AGENTS)
+            var agents = active.associateBy { it.id }
             val decisions = record["closed"] as JsonObject
             require(decisions.size <= MAX_CLOSED)
             decisions.forEach { (digest, status) ->
@@ -395,14 +512,18 @@ internal class Pairings(
                 require(SECRET.matches(digest) && result in setOf(Status.DENIED, Status.REVOKED))
                 closed[digest] = result
             }
-            if (version == JsonPrimitive(RECORD_VERSION)) {
-                val saved = (record["revoked"] as JsonArray).map { decode(it as JsonObject) }
-                require(saved.size <= MAX_REVOKED)
+            if (version == JsonPrimitive(2) || supportsApps) {
+                val saved = (record["revoked"] as JsonArray).map { decode(it as JsonObject, supportsApps) }
+                require(saved.count { !it.trusted } <= MAX_REVOKED)
                 val all = active + saved
-                require(all.distinctBy { it.digest }.size == all.size && all.distinctBy { it.id }.size == all.size)
-                revoked = saved.associateBy { it.digest }
+                require(all.count { it.trusted } <= MAX_TRUSTED)
+                require(all.distinctBy { it.key }.size == all.size && all.distinctBy { it.id }.size == all.size)
+                val blocked = active.filter { it.trusted && !permits.valid(it.id) }
+                agents = agents - blocked.map { it.id }.toSet()
+                revoked = (saved + blocked).associateBy { it.key }
             }
             grants = agents
+            permits.discardUnused(agents.values.filter { it.trusted }.map { it.id })
         } catch (e: Exception) {
             closed.clear()
             // The message could quote the content.
@@ -410,12 +531,19 @@ internal class Pairings(
         }
     }
 
-    private fun decode(json: JsonObject): Agent {
+    private fun decode(json: JsonObject, supportsApps: Boolean): Agent {
         fun field(name: String) = json.string(name) ?: throw MalformedJsonException("$name is missing")
         val services = (json["services"] as JsonArray).map { (it as JsonPrimitive).content }.toSet()
         if (services.isEmpty() || !services.all(EnvelopeCodec::isValidId)) throw MalformedJsonException("services are invalid")
         val uid = (json["uid"] as? JsonPrimitive)?.intOrNull ?: throw MalformedJsonException("uid is missing")
-        return Agent(field("id"), field("name"), uid, field("digest"), services.associateWith { 0L })
+        val owner = if (supportsApps && "packageName" in json) {
+            AppIdentity(field("packageName"), field("certificate").also { require(SECRET.matches(it)) })
+        } else null
+        val digest = if (json["trusted"] == JsonPrimitive(true)) {
+            require(owner != null && "digest" !in json)
+            null
+        } else field("digest").also { require(SECRET.matches(it)) }
+        return Agent(field("id"), field("name"), uid, digest, services.associateWith { 0L }, owner)
     }
 
     private companion object {
@@ -438,7 +566,9 @@ internal class Pairings(
         /** Hangul fillers: letters to Unicode, but nothing on the screen. */
         const val BLANK_LETTERS = "\u115F\u1160\u3164\uFFA0"
         const val MAX_AGENT_BYTES = 128 * 1024
-        const val MAX_BYTES = MAX_AGENT_BYTES + 16 * 1024
-        const val RECORD_VERSION = 2
+        const val MAX_TRUSTED_BYTES = 64 * 1024
+        const val MAX_BYTES = MAX_AGENT_BYTES + MAX_TRUSTED_BYTES + 64 * 1024 + 16 * 1024
+        const val MAX_TRUSTED = 32
+        const val RECORD_VERSION = 3
     }
 }

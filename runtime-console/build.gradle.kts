@@ -9,8 +9,8 @@ android {
         applicationId = "dev.moss.runtime.console"
         minSdk = 34
         targetSdk = 36
-        versionCode = providers.gradleProperty("consoleVersionCode").map(String::toInt).getOrElse(5)
-        versionName = "0.3.0"
+        versionCode = providers.gradleProperty("consoleVersionCode").map(String::toInt).getOrElse(6)
+        versionName = "0.4.0"
     }
     buildFeatures { buildConfig = true }
 }

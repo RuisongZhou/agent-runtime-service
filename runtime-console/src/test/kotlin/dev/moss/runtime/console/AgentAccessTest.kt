@@ -18,6 +18,35 @@ class AgentAccessTest {
     private val agent = """{"id":"agent:bb-2222","name":"DSH GO","uid":10127,"streams":1,"services":["memory","gone"]}"""
 
     @Test
+    fun trustNeedsANewRuntimeAndAnExplicitSelectionAndKeepsTheCertificate() {
+        val app = AppChoice("example.agent", 10123, "ab".repeat(32), "Example")
+        val decision = Decision(Decision.Kind.TRUST, app.packageName, app = app)
+        assertFalse(access().accepts(decision))
+        val current = access().copy(supportsTrust = true)
+        assertFalse(decision.isReady(current))
+        val selected = decision.toggle("memory", true)
+        assertTrue(selected.isReady(current))
+        assertEquals(selected, OpenDecision.decode(OpenDecision(selected).encode())!!.decision)
+        val listed = current.copy(trusted = mapOf("agent:1" to app))
+        assertFalse(selected.isReady(listed))
+        assertTrue(Decision(Decision.Kind.REMOVE, "agent:1").isReady(listed))
+    }
+
+    @Test
+    fun versionTwoShowsRevokedAppsAndPinsRestorationToTheirRecord() {
+        val state = parseAccess("""{
+            "schemaVersion":2,"supportsTrust":true,"enabled":true,"services":[],"requests":[],"agents":[],"names":{},
+            "revoked":[{"id":"agent:test","uid":10123,"name":"example.app","packageName":"example.app","certificate":"aabb","services":["memory"]}]
+        }""")!!
+        val app = state.trusted.getValue("agent:test")
+        assertEquals("AABB", app.fingerprint)
+        val restore = Decision(Decision.Kind.RESTORE, "agent:test", app = app)
+        assertTrue(restore.isReady(state))
+        assertFalse(restore.isReady(state.copy(revoked = emptyList())))
+        assertFalse(restore.isReady(access()))
+    }
+
+    @Test
     fun readsRequestsAndAgentsAndRejectsWhatItDoesNotUnderstand() {
         val state = access(request, agent, """"agent:aa-1111":"DSH GO"""")
         assertEquals(AgentRequest("agent:aa-1111", 10127, "012345"), state.requests.single())

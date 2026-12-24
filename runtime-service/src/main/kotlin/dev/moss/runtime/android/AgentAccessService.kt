@@ -6,6 +6,7 @@ import android.os.IBinder
 import dev.moss.runtime.R
 import dev.moss.runtime.api.IAgentAccess
 import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.policy.AppIdentity
 import dev.moss.runtime.policy.Pairings
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -30,6 +31,7 @@ class AgentAccessService : Service() {
             return buildJsonObject {
                 put("schemaVersion", ContractNames.AGENT_ACCESS_SCHEMA)
                 put("enabled", resources.getBoolean(R.bool.guest_gateway_socket))
+                put("supportsTrust", resources.getBoolean(R.bool.guest_gateway_socket))
                 put("services", JsonArray(installed().values.sortedBy { it.serviceId }.map { entry ->
                     buildJsonObject {
                         put("id", entry.serviceId)
@@ -52,6 +54,14 @@ class AgentAccessService : Service() {
         override fun revoke(agentId: String) = pairings().revoke(agentId).wire()
 
         override fun restore(revokedId: String) = pairings().restore(revokedId).wire()
+
+        override fun trust(packageName: String, uid: Int, certificate: String, serviceIds: Array<String>): String {
+            val policy = pairings()
+            if (!resources.getBoolean(R.bool.guest_gateway_socket)) return Pairings.Outcome.GONE.wire()
+            return policy.trust(AppIdentity(packageName, certificate), uid, serviceIds.toSet(), installed().keys).wire()
+        }
+
+        override fun removeTrust(agentId: String) = pairings().removeTrust(agentId).wire()
 
         private fun Pairings.Outcome.wire() = name.lowercase()
     }

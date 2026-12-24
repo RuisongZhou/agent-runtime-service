@@ -8,6 +8,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+internal data class AppChoice(val packageName: String, val uid: Int, val certificate: String, val label: String) {
+    val fingerprint get() = certificate.uppercase().chunked(8).joinToString(" ")
+}
+
 internal data class ServiceChoice(val id: String, val name: String, val description: String?)
 
 /** Names are what agents call themselves. Only the code tells the user which one is asking. */
@@ -25,6 +29,8 @@ internal data class AgentAccess(
     val unsaved: Boolean?,
     private val names: Map<String, String>,
     val revoked: List<RevokedAgent>? = null,
+    val supportsTrust: Boolean = false,
+    val trusted: Map<String, AppChoice> = emptyMap(),
 ) {
     /** Names are not unique, so equal ones get as much of the end of their ID as it takes to tell them apart. */
     fun label(id: String): String {
@@ -52,6 +58,9 @@ internal data class AgentAccess(
 
     /** Whether the user can still decide, and about the same request as when the dialog was opened. */
     fun accepts(decision: Decision) = when (decision.kind) {
+        Decision.Kind.TRUST -> enabled && supportsTrust && decision.app?.packageName == decision.id && trusted.values.none { it.packageName == decision.id }
+        Decision.Kind.RESTORE -> supportsTrust && decision.id in trusted && revoked.orEmpty().any { it.id == decision.id }
+        Decision.Kind.REMOVE -> supportsTrust && decision.id in trusted
         Decision.Kind.ALLOW -> requests.any { it.id == decision.id && it.code == decision.code }
         Decision.Kind.CHANGE, Decision.Kind.REVOKE -> agents.any { it.id == decision.id }
     }
@@ -65,8 +74,16 @@ private const val SUFFIX = 4
 private fun String.ending(length: Int) = removePrefix(ContractNames.AGENT_CALLER_PREFIX).takeLast(length)
 
 /** What the user is about to decide. The code is the one the user sees, so a later request cannot take its place. */
-internal data class Decision(val kind: Kind, val id: String, val code: String = "", val selected: Set<String> = emptySet()) {
-    enum class Kind { ALLOW, CHANGE, REVOKE }
+internal data class Decision(
+    val kind: Kind,
+    val id: String,
+    val code: String = "",
+    val selected: Set<String> = emptySet(),
+    val app: AppChoice? = null,
+) {
+    enum class Kind { ALLOW, CHANGE, REVOKE, TRUST, REMOVE, RESTORE }
+
+    val selectsServices get() = kind == Kind.ALLOW || kind == Kind.CHANGE || kind == Kind.TRUST
 
     fun toggle(service: String, on: Boolean) = copy(selected = if (on) selected + service else selected - service)
 
@@ -74,26 +91,38 @@ internal data class Decision(val kind: Kind, val id: String, val code: String = 
         put("kind", kind.name)
         put("id", id)
         put("code", code)
+        app?.let {
+            put("packageName", it.packageName)
+            put("uid", it.uid)
+            put("certificate", it.certificate)
+            put("name", it.label)
+        }
         put("selected", JsonArray(selected.map(::JsonPrimitive)))
     }.toString()
 
-    fun isReady(access: AgentAccess?) = access?.accepts(this) == true && (kind == Kind.REVOKE || selected.isNotEmpty())
+    fun isReady(access: AgentAccess?) = access?.accepts(this) == true && (!selectsServices || selected.isNotEmpty())
 }
 
 internal fun decodeDecision(text: String): Decision? = runCatching {
     val json = Json.parseToJsonElement(text) as JsonObject
     val selected = (json.getValue("selected") as JsonArray).map { (it as JsonPrimitive).content }.toSet()
-    Decision(Decision.Kind.valueOf(json.value("kind")!!), json.value("id")!!, json.value("code")!!, selected)
+    Decision(Decision.Kind.valueOf(json.value("kind")!!), json.value("id")!!, json.value("code")!!, selected, json.appChoice())
 }.getOrNull()
+
+private fun JsonObject.appChoice() = value("packageName")?.let { AppChoice(it, number("uid")!!.toInt(), value("certificate")!!, value("name")!!) }
 
 internal fun parseAccess(text: String?): AgentAccess? = runCatching {
     val json = Json.parseToJsonElement(text!!) as JsonObject
-    require(json.number("schemaVersion") == ContractNames.AGENT_ACCESS_SCHEMA.toLong())
+    val schema = json.number("schemaVersion")
+    require(schema == 1L || schema == ContractNames.AGENT_ACCESS_SCHEMA.toLong())
     fun rows(key: String) = (json.getValue(key) as JsonArray).map { it as JsonObject }
     fun JsonObject.id() = value("id")!!
     fun JsonObject.uid() = number("uid")!!.toInt()
     fun JsonObject.serviceIds() = (getValue("services") as JsonArray).map { (it as JsonPrimitive).content }
     AgentAccess(
+        supportsTrust = schema == ContractNames.AGENT_ACCESS_SCHEMA.toLong() && json.value("supportsTrust") == "true",
+        trusted = (rows("agents") + json["revoked"]?.let { rows("revoked") }.orEmpty())
+            .mapNotNull { agent -> agent.appChoice()?.let { agent.id() to it } }.toMap(),
         enabled = json.value("enabled") == "true",
         services = rows("services").map { ServiceChoice(it.id(), it.value("name") ?: it.id(), it.value("description")) },
         requests = rows("requests").map { AgentRequest(it.id(), it.uid(), it.value("code")!!) },

@@ -57,7 +57,10 @@ class ControlProvider : ContentProvider() {
             }
             "readAgentAccess" -> {
                 val remote = IAgentAccess.Stub.asInterface(extras!!.getBinder("remote"))
-                val attempts = listOf({ remote.snapshot }, { remote.revoke(arg) }, { remote.restore(arg) }, { remote.allow(arg, "", arrayOf("memory")) })
+                val attempts = listOf(
+                    { remote.snapshot }, { remote.revoke(arg) }, { remote.restore(arg) }, { remote.allow(arg, "", arrayOf("memory")) },
+                    { remote.trust("example.agent", 10123, "0".repeat(64), arrayOf("memory")) }, { remote.removeTrust(arg) },
+                )
                 result.putBoolean("denied", attempts.all { attempt ->
                     try {
                         attempt()

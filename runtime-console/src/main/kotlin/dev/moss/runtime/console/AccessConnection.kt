@@ -46,6 +46,13 @@ internal class AccessConnection(private val context: Context, private val publis
 
     fun shutdown() = worker.shutdown()
 
+    fun apps(show: (List<AppChoice>) -> Unit) {
+        worker.execute {
+            val choices = runCatching { installedApps(context.packageManager) }.getOrDefault(emptyList())
+            handler.post { show(choices) }
+        }
+    }
+
     private fun bind() {
         if (context.checkSelfPermission(ContractNames.PERMISSION_MANAGE_AGENTS) != PackageManager.PERMISSION_GRANTED) {
             return publish(AccessState(null, "缺少接入管理权限，或当前 Runtime 版本不支持接入管理。"))

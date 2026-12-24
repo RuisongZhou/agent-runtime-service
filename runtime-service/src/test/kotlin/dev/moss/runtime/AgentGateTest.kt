@@ -8,6 +8,7 @@ import dev.moss.runtime.contract.Frames
 import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.AppIdentity
 import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.policy.Pairings
 import java.io.Closeable
@@ -41,6 +42,7 @@ class AgentGateTest {
 
     private val memory = FakeService("memory", capability("read"), capability("watch"))
     private val screen = FakeService("screen", capability("tap"))
+    private val signed = AppIdentity("example.agent", secret(100))
     private lateinit var pairings: Pairings
     private lateinit var harness: Harness
     private lateinit var gate: AgentGate
@@ -49,7 +51,7 @@ class AgentGateTest {
 
     @Before
     fun start() {
-        pairings = Pairings(File(folder.root, "agents.json"), Telemetry { _, _ -> })
+        pairings = Pairings(File(folder.root, "agents.json"), Telemetry { _, _ -> }, resolve = { signed.takeIf { _ -> it == 10_127 } })
         harness = Harness(memory, screen, policy = pairings)
         pairings.onChange = harness.core::policyChanged
         gate = AgentGate(harness.core, RuntimeConfig(), harness.telemetry, pairings)
@@ -233,6 +235,32 @@ class AgentGateTest {
         assertEquals(id, received.request.callerId)
         received.complete()
         assertEquals("ok", agent.expect("response").body.status())
+    }
+
+    @Test
+    fun trustedConnectionsLoseSubscriptionsAndOldRequestsOnRevocation() {
+        val services = setOf("screen", "memory")
+        assertEquals(Pairings.Outcome.DONE, pairings.trust(signed, 10_127, services, services))
+        assertRefusedAfterReturn("behind other requests", true)
+        assertRefusedAfterReturn("for the catalog", false)
+        val agent = Agent()
+        assertEquals("allowed", agent.present().string("status"))
+        agent.hello()
+        agent.startCall("memory", "watch", "sub")
+        memory.next().subscribe("s1")
+        agent.expect("response")
+        agent.startCall("memory", "read", "running")
+        val running = memory.next()
+        val id = pairings.agents().single().id()
+        assertEquals(Pairings.Outcome.DONE, pairings.revoke(id))
+        assertEquals("PERMISSION_DENIED", agent.expect("subscriptionClosed").body.string("reason"))
+        assertEquals("revoked", Agent().present(2, renew = true).string("status"))
+        assertEquals(Pairings.Outcome.DONE, pairings.restore(id))
+        memory.event("s1", 1)
+        assertEquals("CAPABILITY_UNAVAILABLE", agent.call("memory", "read").code())
+        running.complete()
+        assertTrue(agent.ended())
+        assertEquals("allowed", Agent().present(3).string("status"))
     }
 
     @Test

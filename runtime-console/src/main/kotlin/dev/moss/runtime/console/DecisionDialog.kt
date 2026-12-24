@@ -27,7 +27,7 @@ internal class DecisionDialog(
 
     /** Null while the Runtime cannot be reached, so that nothing can be decided. */
     private var current: AgentAccess? = null
-    private val label = access.label(open.decision.id)
+    private val label = open.decision.app?.label ?: access.label(open.decision.id)
     private val choices = LinearLayout(page).apply { orientation = LinearLayout.VERTICAL }
     private val boxes = mutableMapOf<String, CheckBox>()
     private val none = page.label("还没有安装任何服务。", 16, ConsoleActivity.MUTED)
@@ -66,7 +66,7 @@ internal class DecisionDialog(
             body.addView(page.label("配对码  ${readableCode(open.decision.code)}", 24, ConsoleActivity.GREEN, true).apply { setPadding(0, 0, 0, page.dp(8)) })
         }
         body.addView(page.label(explanation(), 16, ConsoleActivity.MUTED).apply { setLineSpacing(page.dp(5).toFloat(), 1f) })
-        if (kind != Decision.Kind.REVOKE) {
+        if (open.decision.selectsServices) {
             body.addView(page.label("可以使用的服务", 17, ConsoleActivity.INK, true), page.spaced())
             body.addView(none, page.spaced())
             body.addView(choices)
@@ -80,6 +80,9 @@ internal class DecisionDialog(
             addView(problem, LinearLayout.LayoutParams(width, height))
         }
         val title = when (kind) {
+            Decision.Kind.TRUST -> "添加受信应用"
+            Decision.Kind.REMOVE -> "移出受信名单？"
+            Decision.Kind.RESTORE -> "恢复整个应用的接入？"
             Decision.Kind.ALLOW -> "允许「$label」接入？"
             Decision.Kind.CHANGE -> "修改「$label」可以使用的服务"
             Decision.Kind.REVOKE -> "撤销「$label」的接入？"
@@ -103,6 +106,19 @@ internal class DecisionDialog(
     }
 
     private fun explanation(): String = when (kind) {
+        Decision.Kind.TRUST -> requireNotNull(open.decision.app).let { app ->
+            listOf(
+                app.label, app.packageName, "签名证书 SHA-256", app.fingerprint,
+                "受信范围是整个应用。这个应用里运行的任何程序都能免配对使用所选服务。",
+                "本次选择会替换原配对授权。如有撤销记录，添加后仍需点「恢复接入」。",
+                "请核对指纹。使用公开测试密钥签名的应用可被冒充，请勿添加。",
+            ).joinToString("\n")
+        }
+        Decision.Kind.RESTORE -> requireNotNull(open.decision.app).let { app ->
+            val services = access.revoked.orEmpty().find { it.id == open.decision.id }?.services.orEmpty().joinToString("、", transform = access::serviceName)
+            app.packageName + "\n签名证书 SHA-256\n" + app.fingerprint + "\n该应用内的任何程序都能免配对使用以下服务。\n" + services
+        }
+        Decision.Kind.REMOVE -> "$label\n将断开连接，删除这项受信记录和授权。原配对授权不会恢复，之后需重新配对。"
         Decision.Kind.ALLOW -> listOf(
             "请先确认配对码与智能体里显示的一致，不一致就不要允许。",
             "自报名称  $label",
@@ -142,7 +158,7 @@ internal class DecisionDialog(
         if (next != null) access = next
         val offered = access.offered(open.decision)
         open.follow(next, offered)
-        if (kind != Decision.Kind.REVOKE) {
+        if (open.decision.selectsServices) {
             services.show(offered)
             none.visibility = if (offered.isEmpty()) View.VISIBLE else View.GONE
         }
@@ -170,6 +186,9 @@ internal class DecisionDialog(
         val decision = open.decision
         val services = decision.selected.toTypedArray()
         when (decision.kind) {
+            Decision.Kind.TRUST -> requireNotNull(decision.app).let { app -> send { it.trust(app.packageName, app.uid, app.certificate, services) } }
+            Decision.Kind.RESTORE -> send { it.restore(decision.id) }
+            Decision.Kind.REMOVE -> send { it.removeTrust(decision.id) }
             Decision.Kind.ALLOW -> send { it.allow(decision.id, decision.code, services) }
             Decision.Kind.CHANGE -> send { it.change(decision.id, services) }
             Decision.Kind.REVOKE -> send { it.revoke(decision.id) }
@@ -190,6 +209,9 @@ internal class DecisionDialog(
     }
 
     private companion object {
-        val CONFIRM = mapOf(Decision.Kind.ALLOW to "允许", Decision.Kind.CHANGE to "保存", Decision.Kind.REVOKE to "撤销接入")
+        val CONFIRM = mapOf(
+            Decision.Kind.ALLOW to "允许", Decision.Kind.CHANGE to "保存", Decision.Kind.REVOKE to "撤销接入",
+            Decision.Kind.TRUST to "设为受信", Decision.Kind.REMOVE to "移出名单", Decision.Kind.RESTORE to "恢复接入",
+        )
     }
 }
