@@ -324,7 +324,9 @@ private fun watchClock(call: AgentCall) {
 
 完整例子见 [`FixtureService`](testing/fixture-service/src/main/kotlin/dev/moss/fixture/FixtureService.kt)，它覆盖了所有调用方式。不使用 SDK 时可以直接实现 `IAgentService`，参考 [`RawService`](testing/fixture-service/src/main/kotlin/dev/moss/fixture/RawService.kt)。
 
-### 6. 上线前自查
+### 6. 设计约束与上线前自查
+
+设计 Service 前，先看设计文档中的 [Service 设计约束](docs/AgentRuntimeService设计.md#45-service-设计约束)，以及[一次调用的流程](docs/AgentRuntimeService设计.md#72-调度超时与取消)。
 
 有些问题平时测试能通过，只在排队、断开、写盘失败或进程被杀时才出现，例如取消没有生效、重试执行了两遍。上线前请对照 [Service 开发自查表](docs/Service开发自查表.md)逐条检查，每条都写了会出什么问题、怎么做和怎么测。
 
