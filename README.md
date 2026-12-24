@@ -324,6 +324,10 @@ private fun watchClock(call: AgentCall) {
 
 完整例子见 [`FixtureService`](testing/fixture-service/src/main/kotlin/dev/moss/fixture/FixtureService.kt)，它覆盖了所有调用方式。不使用 SDK 时可以直接实现 `IAgentService`，参考 [`RawService`](testing/fixture-service/src/main/kotlin/dev/moss/fixture/RawService.kt)。
 
+### 6. 上线前自查
+
+有些问题平时测试能通过，只在排队、断开、写盘失败或进程被杀时才出现，例如取消没有生效、重试执行了两遍。上线前请对照 [Service 开发自查表](docs/Service开发自查表.md)逐条检查，每条都写了会出什么问题、怎么做和怎么测。
+
 ## 调用能力
 
 ### Android 应用
@@ -726,6 +730,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 更多资料：
 
 - [设计文档](docs/AgentRuntimeService设计.md)
+- [Service 开发自查表](docs/Service开发自查表.md)
 - [协议文档](contract/wire/README.md)
 - [验证报告](docs/验证报告.md)
 
