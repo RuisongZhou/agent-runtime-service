@@ -59,7 +59,9 @@ internal class Pairings(
         val owner: AppIdentity? = null,
     ) {
         val trusted get() = digest == null
-        val key get() = digest ?: "app:" + requireNotNull(owner).packageName
+        val key = if (digest == null) "app:" + requireNotNull(owner).packageName else pairingKey(digest, owner)
+
+        fun matches(current: AppIdentity?) = owner == null || owner == current
 
         fun pairedWith(app: AppIdentity, currentUid: Int?) = !trusted && if (owner == null) uid == currentUid else owner == app
     }
@@ -90,7 +92,7 @@ internal class Pairings(
     private val random = SecureRandom()
     private val permits = TrustPermits(file)
 
-    /** By digest, like [closed]. */
+    /** By digest. */
     private val requests = LinkedHashMap<String, Request>()
 
     /** How earlier requests and grants ended. Expired ones are forgotten with the process. */
@@ -158,35 +160,52 @@ internal class Pairings(
             if (trusted != null) return if (trusted.id in grants) connect(trusted, stream) else Reply(Status.REVOKED)
         }
         val digest = sha256(secret)
-        val grant = grants.values.find { it.digest == digest }
+        val pairing = Pairing(digest, owner)
+        val grant = pairing.active
+        val prior = pairing.prior
         val request = requests[digest]
-        if ((grant ?: revoked[digest] ?: request?.agent)?.let { it.uid != uid } == true) return Reply(Status.INVALID)
-        if (grant != null) {
+        if ((grant ?: prior.firstOrNull() ?: request?.agent)?.let { it.uid != uid } == true) return Reply(Status.INVALID)
+        if (grant != null && grant.matches(owner) && !pairing.blocked) {
             if (owner == null && conflictsWithTrust(grant, null)) return Reply(Status.REVOKED)
-            if (grant.owner == null || owner == grant.owner) return connect(grant, stream)
-            if (request == null && (!renew || checkOnly)) return Reply(closed[digest] ?: Status.REVOKED)
+            return connect(grant, stream)
         }
-        if (request != null) return Reply(Status.PENDING, request.code)
+        if (request != null) {
+            if (owner == null || request.agent.matches(owner)) return Reply(Status.PENDING, request.code)
+            requests.remove(digest)
+        }
         if (!renew || checkOnly) {
-            if (digest in revoked) return Reply(Status.REVOKED)
-            closed[digest]?.let { return Reply(it) }
-            if (checkOnly) return Reply(Status.REVOKED)
+            pairing.lastDecision()?.let { return Reply(it) }
+            if (checkOnly || grant != null || prior.isNotEmpty()) return Reply(Status.REVOKED)
         }
         if (!mayAsk(uid)) return Reply(Status.BUSY)
         val agent = Agent(newId(), readable(name), uid, digest, emptyMap(), owner)
         val code = generateSequence { random.nextInt(1_000_000).toString().padStart(6, '0') }
             .first { code -> requests.values.none { it.code == code } }
-        closed.remove(digest)
+        closed.remove(pairing.key)
         requests[digest] = Request(agent, code, now() + REQUEST_MILLIS)
         report("agent_requested", agent)
         return Reply(Status.PENDING, code)
+    }
+
+    private inner class Pairing(val digest: String, val owner: AppIdentity?) {
+        val active = grants.values.find { it.digest == digest }
+        val prior = revoked.values.filter { it.digest == digest }
+        val blocked = prior.any { it.matches(owner) }
+        val canApprove = owner != null || (active?.owner == null && prior.none { it.owner != null })
+        val key = pairingKey(digest, owner)
+
+        fun lastDecision(): Status? {
+            if (blocked) return Status.REVOKED
+            if (owner == null) return closed.entries.lastOrNull { it.key.substringBefore(':') == digest }?.value
+            return closed[key] ?: closed[digest]
+        }
     }
 
     private fun trustedApp(owner: AppIdentity) = (grants.values.asSequence() + revoked.values.asSequence())
         .find { it.trusted && it.owner == owner }
 
     private fun conflictsWithTrust(agent: Agent, current: AppIdentity?): Boolean {
-        if (current != null) return trustedApp(current) != null || (agent.owner != null && current != agent.owner)
+        if (current != null) return trustedApp(current) != null
         return (grants.values.asSequence() + revoked.values.asSequence()).any {
             it.trusted && (installedUid(it.owner!!.packageName) ?: it.uid) == agent.uid
         }
@@ -267,22 +286,25 @@ internal class Pairings(
         grant(agent.with(services), "agent_allowed")
     }
 
-    private fun grant(agent: Agent, event: String): Outcome {
-        val retained = if (agent.trusted) grants else {
-            if (conflictsWithTrust(agent, resolve(agent.uid))) return Outcome.GONE
-            val remaining = grants.filterValues { it.digest != agent.digest }
-            if (remaining.values.count { !it.trusted } >= MAX_AGENTS) return Outcome.FULL
-            remaining
+    private fun grant(previous: Agent, event: String): Outcome {
+        val agent = if (previous.trusted) previous else {
+            val current = resolve(previous.uid)
+            if (!previous.matches(current) || conflictsWithTrust(previous, current)) return Outcome.GONE
+            if (!Pairing(requireNotNull(previous.digest), current).canApprove) return Outcome.GONE
+            previous.copy(owner = current)
         }
-        if (!save(retained + (agent.id to agent), revoked - agent.key)) return Outcome.FAILED
-        requests.remove(agent.key)
+        val retained = if (agent.trusted) grants else grants.filterValues { it.digest != agent.digest }
+        if (!agent.trusted && retained.values.count { !it.trusted } >= MAX_AGENTS) return Outcome.FULL
+        val history = if (agent.trusted) revoked - agent.key else revoked - agent.key - requireNotNull(agent.digest)
+        if (!save(retained + (agent.id to agent), history)) return Outcome.FAILED
+        agent.digest?.let(requests::remove)
         report(event, agent)
         return Outcome.DONE
     }
 
     fun deny(id: String, code: String): Outcome = decide(id) {
         val agent = requestOf(id, code)?.agent ?: return@decide Outcome.GONE
-        requests.remove(agent.key)
+        requests.remove(agent.digest)
         close(agent, Status.DENIED)
         // Without the record, the agent may ask once more after a restart. It gains nothing else.
         save(grants)
@@ -368,7 +390,7 @@ internal class Pairings(
     private fun expire() {
         val time = now()
         requests.values.filter { it.expires <= time }.forEach {
-            requests.remove(it.agent.key)
+            requests.remove(it.agent.digest)
             close(it.agent, Status.EXPIRED)
         }
     }
@@ -396,9 +418,10 @@ internal class Pairings(
             put("id", agent.id)
             put("name", agent.name)
             put("uid", agent.uid)
-            if (agent.trusted) {
-                put("packageName", agent.owner!!.packageName)
-                put("certificate", agent.owner.certificate)
+            agent.owner?.let {
+                put("trusted", agent.trusted)
+                put(if (agent.trusted) "packageName" else "pairedPackageName", it.packageName)
+                put("certificate", it.certificate)
             }
             more()
         }
@@ -509,7 +532,7 @@ internal class Pairings(
             require(decisions.size <= MAX_CLOSED)
             decisions.forEach { (digest, status) ->
                 val result = Status.valueOf((status as JsonPrimitive).content)
-                require(SECRET.matches(digest) && result in setOf(Status.DENIED, Status.REVOKED))
+                require((SECRET.matches(digest) || supportsApps && PAIRING_KEY.matches(digest)) && result in setOf(Status.DENIED, Status.REVOKED))
                 closed[digest] = result
             }
             if (version == JsonPrimitive(2) || supportsApps) {
@@ -549,6 +572,11 @@ internal class Pairings(
     private companion object {
         /** 32 random bytes. */
         val SECRET = Regex("[0-9a-f]{64}")
+        val PAIRING_KEY = Regex("[0-9a-f]{64}:[0-9a-f]{64}")
+
+        fun pairingKey(digest: String, owner: AppIdentity?) =
+            if (owner == null) digest else digest + ":" + sha256(owner.packageName + ":" + owner.certificate)
+
         const val REQUEST_MILLIS = 5 * 60_000L
         const val MAX_REQUESTS = 16
         const val MAX_REQUESTS_PER_UID = 2
@@ -567,7 +595,7 @@ internal class Pairings(
         const val BLANK_LETTERS = "\u115F\u1160\u3164\uFFA0"
         const val MAX_AGENT_BYTES = 128 * 1024
         const val MAX_TRUSTED_BYTES = 64 * 1024
-        const val MAX_BYTES = MAX_AGENT_BYTES + MAX_TRUSTED_BYTES + 64 * 1024 + 16 * 1024
+        const val MAX_BYTES = MAX_AGENT_BYTES + MAX_TRUSTED_BYTES + 64 * 1024 + 24 * 1024
         const val MAX_TRUSTED = 32
         const val RECORD_VERSION = 3
     }

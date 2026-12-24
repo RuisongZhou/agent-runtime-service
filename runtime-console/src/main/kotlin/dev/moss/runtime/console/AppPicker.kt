@@ -12,20 +12,21 @@ import android.widget.Toast
 import dev.moss.runtime.contract.ContractNames
 import dev.moss.runtime.contract.sha256
 
+internal fun installedApp(packages: PackageManager, name: String): AppChoice? = runCatching {
+    val info = packages.getPackageInfo(name, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
+    val app = info.applicationInfo ?: return null
+    if (!Process.isApplicationUid(app.uid) || app.uid == Process.myUid() || name == ContractNames.RUNTIME_PACKAGE) return null
+    if (info.sharedUserId != null || packages.getPackagesForUid(app.uid)?.singleOrNull() != name) return null
+    val signer = info.signingInfo?.apkContentsSigners?.singleOrNull() ?: return null
+    val label = app.loadLabel(packages).toString().take(64).filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }
+    AppChoice(name, app.uid, sha256(signer.toByteArray()), label.ifBlank { name })
+}.getOrNull()
+
 internal fun installedApps(packages: PackageManager): List<AppChoice> {
     val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     return packages.queryIntentActivities(launcher, PackageManager.ResolveInfoFlags.of(0))
-        .map { it.activityInfo.packageName }.distinct().mapNotNull { name ->
-            runCatching {
-                val info = packages.getPackageInfo(name, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
-                val app = info.applicationInfo ?: return@mapNotNull null
-                if (!Process.isApplicationUid(app.uid) || app.uid == Process.myUid() || name == ContractNames.RUNTIME_PACKAGE) return@mapNotNull null
-                if (info.sharedUserId != null || packages.getPackagesForUid(app.uid)?.singleOrNull() != name) return@mapNotNull null
-                val signer = info.signingInfo?.apkContentsSigners?.singleOrNull() ?: return@mapNotNull null
-                val label = app.loadLabel(packages).toString().take(64).filterNot { it.isISOControl() || it.category == CharCategory.FORMAT }
-                AppChoice(name, app.uid, sha256(signer.toByteArray()), label.ifBlank { name })
-            }.getOrNull()
-        }.sortedWith(compareBy({ it.label.lowercase() }, { it.packageName }))
+        .map { it.activityInfo.packageName }.distinct().mapNotNull { installedApp(packages, it) }
+        .sortedWith(compareBy({ it.label.lowercase() }, { it.packageName }))
 }
 
 internal fun ConsoleActivity.pickApp(apps: List<AppChoice>, select: (AppChoice) -> Unit): AlertDialog? {

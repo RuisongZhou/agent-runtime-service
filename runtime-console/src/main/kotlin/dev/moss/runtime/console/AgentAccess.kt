@@ -31,6 +31,8 @@ internal data class AgentAccess(
     val revoked: List<RevokedAgent>? = null,
     val supportsTrust: Boolean = false,
     val trusted: Map<String, AppChoice> = emptyMap(),
+    val paired: Map<String, AppChoice> = emptyMap(),
+    val unverified: Set<String> = emptySet(),
 ) {
     /** Names are not unique, so equal ones get as much of the end of their ID as it takes to tell them apart. */
     fun label(id: String): String {
@@ -109,7 +111,7 @@ internal fun decodeDecision(text: String): Decision? = runCatching {
     Decision(Decision.Kind.valueOf(json.value("kind")!!), json.value("id")!!, json.value("code")!!, selected, json.appChoice())
 }.getOrNull()
 
-private fun JsonObject.appChoice() = value("packageName")?.let { AppChoice(it, number("uid")!!.toInt(), value("certificate")!!, value("name")!!) }
+private fun JsonObject.appChoice(field: String = "packageName") = value(field)?.let { AppChoice(it, number("uid")!!.toInt(), value("certificate")!!, value("name")!!) }
 
 internal fun parseAccess(text: String?): AgentAccess? = runCatching {
     val json = Json.parseToJsonElement(text!!) as JsonObject
@@ -119,10 +121,12 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
     fun JsonObject.id() = value("id")!!
     fun JsonObject.uid() = number("uid")!!.toInt()
     fun JsonObject.serviceIds() = (getValue("services") as JsonArray).map { (it as JsonPrimitive).content }
+    val records = rows("agents") + json["revoked"]?.let { rows("revoked") }.orEmpty()
+    fun owners(field: String) = records.mapNotNull { agent -> agent.appChoice(field)?.let { agent.id() to it } }.toMap()
     AgentAccess(
         supportsTrust = schema == ContractNames.AGENT_ACCESS_SCHEMA.toLong() && json.value("supportsTrust") == "true",
-        trusted = (rows("agents") + json["revoked"]?.let { rows("revoked") }.orEmpty())
-            .mapNotNull { agent -> agent.appChoice()?.let { agent.id() to it } }.toMap(),
+        trusted = owners("packageName"),
+        paired = owners("pairedPackageName"),
         enabled = json.value("enabled") == "true",
         services = rows("services").map { ServiceChoice(it.id(), it.value("name") ?: it.id(), it.value("description")) },
         requests = rows("requests").map { AgentRequest(it.id(), it.uid(), it.value("code")!!) },

@@ -69,6 +69,92 @@ class PairingsTest {
     private fun Pairings.trust() = trust(signed, APP, setOf("screen"), installed)
 
     @Test
+    fun ordinaryPairingPinsAnIdentityFirstVerifiedAtApproval() {
+        val policy = runtime()
+        packages.clear()
+        policy.ask(1)
+        packages[APP] = signed
+        val id = policy.allowOnly("memory")
+        assertEquals(signed.certificate, runtime().agents().single().string("certificate"))
+        assertEquals("false", runtime().agents().single()["trusted"].toString())
+        assertFalse("packageName" in runtime().agents().single())
+        assertEquals(signed.packageName, runtime().agents().single().string("pairedPackageName"))
+        packages[APP] = signed.copy(certificate = secret(9))
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        packages[APP] = signed
+        assertEquals(id, runtime().ask(1).caller!!.callerId)
+    }
+
+    @Test
+    fun aNewSignersDenialAndApprovalBothPreserveTheOriginalRevocation() {
+        val policy = runtime()
+        policy.ask(1)
+        val id = policy.allowOnly("memory")
+        policy.revoke(id)
+        packages[APP] = signed.copy(certificate = secret(9))
+        val code = policy.ask(1, renew = true).code!!
+        assertEquals(Outcome.DONE, policy.deny(policy.requests().single().id(), code))
+        assertEquals(Status.DENIED, runtime().ask(1).status)
+        packages[APP] = signed
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        packages[APP] = signed.copy(certificate = secret(9))
+        policy.ask(1, renew = true)
+        val other = policy.allowOnly("screen")
+        assertEquals(other, runtime().ask(1).caller!!.callerId)
+        assertEquals(id, runtime().snapshot().getValue("revoked").jsonArray.single().jsonObject.id())
+        packages[APP] = signed
+        assertEquals(Outcome.DONE, runtime().trust())
+        assertEquals(Status.REVOKED, runtime().ask(3).status)
+        assertEquals(other, runtime().agents().single().id())
+    }
+
+    @Test
+    fun unresolvedApprovalCannotReplaceAKnownDecision() {
+        val policy = runtime()
+        policy.ask(1)
+        val id = policy.allowOnly("memory")
+        assertEquals(Outcome.DONE, policy.revoke(id))
+        packages.clear()
+        val code = policy.ask(1, renew = true).code!!
+        assertEquals(Outcome.GONE, policy.allow(policy.requests().single().id(), code, installed, installed))
+        assertTrue(policy.agents().isEmpty())
+        packages[APP] = signed
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        assertEquals(Outcome.DONE, runtime().restore(id))
+        assertEquals(Status.ALLOWED, runtime().ask(1).status)
+    }
+
+    @Test
+    fun decisionsForDifferentSignersSurviveRenewalAndRestoration() {
+        val other = signed.copy(certificate = secret(90))
+        val first = runtime()
+        first.ask(1)
+        val original = first.allowOnly("memory")
+        first.revoke(original)
+        packages[APP] = other
+        val code = first.ask(1, renew = true).code!!
+        first.deny(first.requests().single().id(), code)
+        packages[APP] = signed
+        first.ask(1, renew = true)
+        val renewed = first.allowOnly("memory")
+        packages[APP] = other
+        assertEquals(Status.DENIED, runtime().ask(1).status)
+        first.revoke(renewed)
+        first.ask(1, renew = true)
+        val second = first.allowOnly("screen")
+        first.revoke(second)
+        assertEquals(2, runtime().snapshot().getValue("revoked").jsonArray.size)
+        assertEquals(Outcome.GONE, runtime().restore(renewed))
+        assertEquals(Outcome.DONE, runtime().restore(second))
+        assertEquals(Status.ALLOWED, runtime().ask(1).status)
+        packages[APP] = signed
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        assertEquals(Outcome.DONE, runtime().restore(renewed))
+        assertEquals(Status.ALLOWED, runtime().ask(1).status)
+        assertTrue(runtime().snapshot().getValue("revoked").jsonArray.isEmpty())
+    }
+
+    @Test
     fun anOlderSignerCannotProvideAnAlternatePathAfterRevocation() {
         val policy = runtime()
         packages[APP] = signed.copy(certificate = secret(90))

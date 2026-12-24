@@ -89,7 +89,15 @@ internal class AccessConnection(private val context: Context, private val publis
         reading = true
         worker.execute {
             val access = try {
-                parseAccess(reader.snapshot)
+                parseAccess(reader.snapshot)?.let { state ->
+                    val packages = (state.paired.values + state.trusted.values).map { it.packageName }.distinct()
+                        .associateWith { installedApp(context.packageManager, it) }
+                    val unverified = (state.paired + state.trusted).filter { (id, app) ->
+                        val current = packages[app.packageName]
+                        current?.certificate != app.certificate || (id in state.paired && current.uid != app.uid)
+                    }.keys
+                    state.copy(unverified = unverified)
+                }
             } catch (_: RemoteException) {
                 null
             } catch (_: RuntimeException) {

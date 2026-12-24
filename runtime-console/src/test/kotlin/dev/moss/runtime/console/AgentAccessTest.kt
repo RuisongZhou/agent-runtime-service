@@ -35,9 +35,12 @@ class AgentAccessTest {
     @Test
     fun versionTwoShowsRevokedAppsAndPinsRestorationToTheirRecord() {
         val state = parseAccess("""{
-            "schemaVersion":2,"supportsTrust":true,"enabled":true,"services":[],"requests":[],"agents":[],"names":{},
+            "schemaVersion":2,"supportsTrust":true,"enabled":true,"services":[],"requests":[],"names":{},
+            "agents":[{"id":"agent:pair","uid":10124,"streams":0,"trusted":false,"name":"other","pairedPackageName":"example.pair","certificate":"ff","services":["memory"]}],
             "revoked":[{"id":"agent:test","uid":10123,"name":"example.app","packageName":"example.app","certificate":"aabb","services":["memory"]}]
         }""")!!
+        assertEquals("example.pair", state.paired.getValue("agent:pair").packageName)
+        assertFalse("agent:pair" in state.trusted)
         val app = state.trusted.getValue("agent:test")
         assertEquals("AABB", app.fingerprint)
         val restore = Decision(Decision.Kind.RESTORE, "agent:test", app = app)

@@ -225,7 +225,12 @@ class ConsoleActivity : Activity() {
         fun extra(id: String) = if (access?.trusted?.containsKey(id) == true) {
             listOf(Action("移出名单", false) { open(Decision(Decision.Kind.REMOVE, id)) })
         } else emptyList()
-        fun source(id: String, uid: Int) = access?.trusted?.get(id)?.let { "签名证书 SHA-256  " + it.fingerprint } ?: "来源应用  " + sourceApp(uid)
+        fun AgentAccess.source(id: String, uid: Int): String {
+            val app = trusted[id] ?: paired[id] ?: return "来源应用  " + sourceApp(uid)
+            val origin = if (id in paired) "配对应用  " + app.packageName + "\n" else ""
+            val warning = if (id in unverified) "\n当前安装身份不符或无法核实" else ""
+            return origin + "签名证书 SHA-256  " + app.fingerprint + warning
+        }
         fun title(id: String) = if (id in access!!.trusted) "受信应用 · " + access.label(id) else access.label(id)
         val allowed = access?.agents.orEmpty().sortedByDescending { it.id in access!!.trusted }.map { agent ->
             val state = when {
@@ -233,14 +238,14 @@ class ConsoleActivity : Activity() {
                 agent.streams == 1 -> "已连接"
                 else -> "已连接（" + agent.streams + " 条）"
             }
-            val detail = "可用服务  " + agent.services.joinToString("、", transform = access!!::serviceName) + "\n" + source(agent.id, agent.uid)
+            val detail = "可用服务  " + agent.services.joinToString("、", transform = access!!::serviceName) + "\n" + access.source(agent.id, agent.uid)
             Item(Row(title(agent.id) + "    " + state, detail, key = agent.id), listOf(
                 Action("修改服务", true) { open(Decision(Decision.Kind.CHANGE, agent.id, selected = agent.services.toSet())) },
                 Action("撤销接入", false) { open(Decision(Decision.Kind.REVOKE, agent.id)) },
             ) + extra(agent.id))
         }
         val revoked = access?.revoked.orEmpty().map { agent ->
-            val detail = "恢复后可用  " + agent.services.joinToString("、", transform = access!!::serviceName) + "\n" + source(agent.id, agent.uid)
+            val detail = "恢复后可用  " + agent.services.joinToString("、", transform = access!!::serviceName) + "\n" + access.source(agent.id, agent.uid)
             val row = Row(title(agent.id) + "    已撤销", detail, true, "revoked:" + agent.id)
             Item(row, listOf(Action("恢复接入", true) { restoreAccess(agent.id) }) + extra(agent.id))
         }
