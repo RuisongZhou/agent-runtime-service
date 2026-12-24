@@ -3,7 +3,6 @@ package dev.moss.runtime
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -35,7 +34,10 @@ class RuntimeThreads(private val onUncaught: (Throwable) -> Unit) : AutoCloseabl
     private val timers: ScheduledExecutorService =
         ScheduledThreadPoolExecutor(1, factory("timers")).apply { removeOnCancelPolicy = true }
 
-    /** Runs tasks one after another on [pool], for work whose order matters. */
+    /**
+     * Runs tasks one after another on [pool], for work whose order matters. When [pool] refuses, only the task
+     * that is being added is refused, and nothing else is lost. [pool] must not run tasks on the calling thread.
+     */
     fun serial(pool: Executor): Executor {
         val waiting = ArrayDeque<Runnable>()
         var running = false
@@ -46,19 +48,11 @@ class RuntimeThreads(private val onUncaught: (Throwable) -> Unit) : AutoCloseabl
             }
         }
         return Executor { task ->
-            val start = synchronized(waiting) {
+            synchronized(waiting) {
+                // Within the lock, so that nobody relies on a run before it is certain that there is one.
+                if (!running) pool.execute(::drain)
+                running = true
                 waiting.addLast(task)
-                !running.also { running = true }
-            }
-            if (!start) return@Executor
-            try {
-                pool.execute(::drain)
-            } catch (e: RejectedExecutionException) {
-                synchronized(waiting) {
-                    running = false
-                    waiting.clear()
-                }
-                throw e
             }
         }
     }

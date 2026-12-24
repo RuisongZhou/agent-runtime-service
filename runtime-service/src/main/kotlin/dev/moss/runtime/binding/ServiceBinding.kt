@@ -94,13 +94,15 @@ class ServiceBinding(
     private var connection: AutoCloseable? = null
     private var bound: BoundService? = null
     private var bindTimer: ScheduledFuture<*>? = null
-    private val waiters = ArrayList<(BindOutcome) -> Unit>()
+    private val waiters = ArrayList<Waiter>()
     private var failures = 0
     private var retryAtNanos = 0L
     private var closed = false
     private var lastFailure: String? = null
     private var lastHealth: String? = null
     private var healthCheckedAt: Instant? = null
+
+    private class Waiter(val wanted: () -> Boolean, val callback: (BindOutcome) -> Unit)
 
     data class Status(
         val state: BindingState,
@@ -124,11 +126,17 @@ class ServiceBinding(
 
     /**
      * Calls back once with a verified binding or the reason there is none. Binds on demand. With
-     * [evenAfterFailure] it tries although an attempt failed a moment ago.
+     * [evenAfterFailure] it tries although an attempt failed a moment ago. Once [wanted] is false for good, others
+     * may take the place, which counts as a failure. [wanted] must not block or take locks.
      */
-    fun whenBound(evenAfterFailure: Boolean = false, callback: (BindOutcome) -> Unit) {
+    fun whenBound(evenAfterFailure: Boolean = false, wanted: () -> Boolean = { true }, callback: (BindOutcome) -> Unit) {
+        var evicted = emptyList<Waiter>()
         val immediate: BindOutcome? = synchronized(lock) {
             val current = bound
+            if (waiters.size >= config.maxBindWaiters) {
+                evicted = waiters.filterNot { it.wanted() }
+                waiters -= evicted.toSet()
+            }
             when {
                 closed -> unavailable("the Service was removed or replaced")
                 lane.stuck -> unavailable("the Service does not answer")
@@ -137,12 +145,13 @@ class ServiceBinding(
                 waiters.size >= config.maxBindWaiters ->
                     BindOutcome.Failed(ErrorCodes.RESOURCE_EXHAUSTED, "too many calls are waiting for the Service to bind")
                 else -> {
-                    waiters += callback
+                    waiters += Waiter(wanted, callback)
                     null
                 }
             }
         }
         if (immediate != null) callback(immediate) else startBinding()
+        evicted.forEach { it.callback(unavailable("nobody waits for the Service any more")) }
     }
 
     private fun startBinding() {
@@ -224,12 +233,12 @@ class ServiceBinding(
         telemetry.event("binding_ready", "service" to entry.serviceId, "generation" to result.generation, "spi" to result.spi)
         // Holds of an earlier generation are checked before new calls are dispatched.
         events.onBound(result)
-        ready.forEach { it(BindOutcome.Ready(result)) }
+        ready.forEach { it.callback(BindOutcome.Ready(result)) }
     }
 
     private fun fail(current: Long, reason: String) {
         val wasBound: Boolean
-        val dropped: List<(BindOutcome) -> Unit>
+        val dropped: List<Waiter>
         val toClose: AutoCloseable?
         val replaced: Boolean
         synchronized(lock) {
@@ -257,20 +266,20 @@ class ServiceBinding(
         telemetry.event("binding_lost", "service" to entry.serviceId, "generation" to current, "bound" to wasBound, "reason" to reason)
         events.onLost(entry, current, wasBound)
         // Whoever waited for a replaced component has not tried the new one.
-        dropped.forEach { it(BindOutcome.Failed(ErrorCodes.SERVICE_UNAVAILABLE, reason, attempted = !replaced)) }
+        dropped.forEach { it.callback(BindOutcome.Failed(ErrorCodes.SERVICE_UNAVAILABLE, reason, attempted = !replaced)) }
     }
 
     /** Ends the binding for good because the entry left the catalog. */
     fun close(reason: String) {
         val current: Long
-        val dropped: List<(BindOutcome) -> Unit>
+        val dropped: List<Waiter>
         synchronized(lock) {
             closed = true
             current = generation
             // Nobody will start binding for calls that arrived just before.
             dropped = if (state == BindingState.UNBOUND) waiters.toList().also { waiters.clear() } else emptyList()
         }
-        dropped.forEach { it(unavailable(reason)) }
+        dropped.forEach { it.callback(unavailable(reason)) }
         fail(current, reason)
     }
 

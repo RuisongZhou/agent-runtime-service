@@ -48,7 +48,11 @@ import java.util.concurrent.BlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -416,11 +420,28 @@ class Harness(
     private val requestThreads = threads.calls as ThreadPoolExecutor
     private val timerThread = RuntimeThreads::class.java.getDeclaredField("timers").apply { isAccessible = true }.get(threads) as ThreadPoolExecutor
 
+    /** Ends the overload and returns once new requests are accepted for sure. */
+    fun recover(requests: Semaphore) {
+        requests.releaseAll()
+        eventually("the queue is empty") { requestThreads.queue.isEmpty() }
+    }
+
     /** Tasks that a timer starts later. */
     fun timers(): Int = timerThread.queue.size
 
     /** How many more connections can queue for a request thread. */
     fun requestPlaces(): Int = requestThreads.queue.remainingCapacity()
+
+    /** Keeps all request threads busy and, unless [places] are left, the queue behind them full. Every permit lets one task end. */
+    fun occupyRequestThreads(places: Int = requestPlaces()): Semaphore {
+        val busy = CountDownLatch(requestThreads.maximumPoolSize)
+        val goOn = Semaphore(0)
+        repeat(requestThreads.maximumPoolSize) { requestThreads.execute { busy.countDown(); goOn.acquire() } }
+        check(busy.await(3, TimeUnit.SECONDS)) { "the request threads are busy with something else" }
+        repeat(requestPlaces() - places) { requestThreads.execute(goOn::acquire) }
+        check(requestPlaces() == places)
+        return goOn
+    }
 
     /** Stops the first request task that finds the queue full, right before its lane learns about it. */
     inner class Rejection {
@@ -441,6 +462,32 @@ class Harness(
         fun resume() = end.countDown()
     }
 
+    /** Stops whoever puts the next task on the lane of [connection], right before the lane sees it. */
+    class PausedLane(connection: ClientConnection) {
+        private val reached = CountDownLatch(1)
+        private val end = CountDownLatch(1)
+        @Volatile var refused = false
+            private set
+
+        init {
+            val lane = connection.lane
+            val paused = Executor { task ->
+                reached.countDown()
+                end.await()
+                try {
+                    lane.execute(task)
+                } catch (e: RejectedExecutionException) {
+                    refused = true
+                    throw e
+                }
+            }
+            ClientConnection::class.java.getDeclaredField("lane").apply { isAccessible = true }.set(connection, paused)
+        }
+
+        fun await() = check(reached.await(3, TimeUnit.SECONDS)) { "nothing was put on the lane" }
+        fun resume() = end.countDown()
+    }
+
     /** The part of the end of the Runtime that a refresh can still run into. */
     fun stopRequestsAndTimers() {
         requestThreads.shutdownNow()
@@ -455,6 +502,8 @@ fun <T : Any> assertPresent(value: T?, what: String): T {
     return value!!
 }
 
+fun Semaphore.releaseAll() = release(1_000)
+
 fun JsonObject.status() = string("status")
 fun JsonObject.code() = this["error"]?.jsonObject?.string("code")
 fun JsonObject.execution() = this["error"]?.jsonObject?.string("execution")
@@ -466,4 +515,14 @@ fun eventually(what: String, millis: Long = 3_000, condition: () -> Boolean) {
         check(System.nanoTime() < end) { "timed out waiting for: $what" }
         Thread.sleep(5)
     }
+}
+
+/** Runs [action] on a thread of its own. What goes wrong there is thrown by [FutureTask.get]. */
+fun <T> inBackground(action: () -> T): Background<T> = Background(action).also { it.thread.start() }
+
+class Background<T>(action: () -> T) : FutureTask<T>(action) {
+    val thread = Thread(this).apply { isDaemon = true }
+
+    /** Whether it waits for a monitor that somebody else holds. */
+    val isBlocked: Boolean get() = thread.state == Thread.State.BLOCKED
 }

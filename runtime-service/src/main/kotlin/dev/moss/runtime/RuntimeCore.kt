@@ -224,25 +224,42 @@ class RuntimeCore(
         // Nothing on the lane blocks, so a cancellation in the same order is quick as well.
         val limit = config.maxUnreadPerConnection + if (operation == Operation.CANCEL) config.maxControlPerConnection else 0
         if (connection.unread.incrementAndGet() > limit) {
-            connection.unread.decrementAndGet()
-            telemetry.count("entry_rejected")
-            decoded(connection, decode) {
-                connection.respond(RuntimeResponse.notStarted(it.requestId, ErrorCodes.RESOURCE_EXHAUSTED, "too many unread requests"))
-            }
-            return
+            return refuse(connection, decode, "too many unread requests")
         }
-        onLane(connection) {
-            // Read before the catalog is looked at, because that may become outdated while reading.
-            var waits = false
-            try {
-                decoded(connection, decode) { request ->
-                    connection.waiting.addLast { handle(connection, request, permit) }
-                    waits = true
+        try {
+            connection.lane.execute {
+                // Read before the catalog is looked at, because that may become outdated while reading.
+                var waits = false
+                try {
+                    decoded(connection, decode) { request ->
+                        connection.waiting.addLast { handle(connection, request, permit) }
+                        waits = true
+                    }
+                } finally {
+                    if (!waits) connection.unread.decrementAndGet()
                 }
-            } finally {
-                if (!waits) connection.unread.decrementAndGet()
+                handleWaiting(connection)
             }
-            handleWaiting(connection)
+        } catch (e: RejectedExecutionException) {
+            refuse(connection, decode, "too many requests at once")
+        }
+    }
+
+    /**
+     * Answers a request that did not get onto the lane, on the thread that brought it. That thread belongs to the
+     * client's channel and must not see any failure.
+     */
+    private fun refuse(connection: ClientConnection, decode: () -> RuntimeRequest, reason: String) {
+        connection.unread.decrementAndGet()
+        // Nobody reads the answer any more. This is also how the Runtime stops.
+        if (!connection.open) return
+        telemetry.count("entry_rejected")
+        try {
+            decoded(connection, decode) {
+                connection.respond(RuntimeResponse.notStarted(it.requestId, ErrorCodes.RESOURCE_EXHAUSTED, reason))
+            }
+        } catch (e: Exception) {
+            telemetry.failure("refusal", e)
         }
     }
 
@@ -285,27 +302,22 @@ class RuntimeCore(
         // In this order: a request that relied on this wake-up is noticed here, and a later one schedules its own.
         connection.wakeUp.set(WakeUp.NONE)
         if (!connection.hasWaiting || !connection.wakeUp.compareAndSet(WakeUp.NONE, WakeUp.QUEUED)) return
-        tryHandleWaiting(connection)
-    }
-
-    private fun tryHandleWaiting(connection: ClientConnection) {
+        if (tryHandleWaiting(connection)) return
+        // Tried again later, unless an earlier run has dealt with everything in the meantime.
+        if (!connection.wakeUp.compareAndSet(WakeUp.QUEUED, WakeUp.NONE) || !connection.hasWaiting) return
         try {
-            onLane(connection) { handleWaiting(connection) }
+            scheduleWakeUp(connection) { threads.after(WAITING_RETRY_MILLIS, action = it) }
         } catch (e: RejectedExecutionException) {
-            // Whatever waits has a wake-up, unless the Runtime is stopping.
+            // The Runtime is stopping.
         }
     }
 
-    /** A full pool also makes the lane drop what was queued on it. If that was a wake-up, another one follows. */
-    private fun onLane(connection: ClientConnection, task: () -> Unit) {
-        try {
-            connection.lane.execute(task)
-        } catch (e: RejectedExecutionException) {
-            if (connection.wakeUp.compareAndSet(WakeUp.QUEUED, WakeUp.NONE) && connection.hasWaiting) {
-                scheduleWakeUp(connection) { threads.after(WAITING_RETRY_MILLIS, action = it) }
-            }
-            throw e
-        }
+    /** Returns false when no thread is free. */
+    private fun tryHandleWaiting(connection: ClientConnection): Boolean = try {
+        connection.lane.execute { handleWaiting(connection) }
+        true
+    } catch (e: RejectedExecutionException) {
+        false
     }
 
     private inline fun decoded(connection: ClientConnection, decode: () -> RuntimeRequest, action: (RuntimeRequest) -> Unit) {
@@ -322,14 +334,17 @@ class RuntimeCore(
     private fun handle(connection: ClientConnection, request: RuntimeRequest, permit: Permit) {
         when (val body = request.body) {
             is RequestBody.Call -> router.call(connection, request, body, permit)
-            is RequestBody.Discover -> control(connection, request) { reply -> discover(connection.caller, request, permit, body, reply) }
-            is RequestBody.GetHealth -> control(connection, request) { reply -> health(request, permit, body, reply) }
-            is RequestBody.Cancel -> control(connection, request) { reply -> cancel(connection, request, permit, body, reply) }
+            is RequestBody.Discover -> control(connection, request) { reply, _ -> discover(connection.caller, request, permit, body, reply) }
+            is RequestBody.GetHealth -> control(connection, request) { reply, wanted -> health(request, permit, body, wanted, reply) }
+            is RequestBody.Cancel -> control(connection, request) { reply, _ -> cancel(connection, request, permit, body, reply) }
         }
     }
 
-    /** Bounds control operations per connection and answers each exactly once, at the deadline at the latest. */
-    private fun control(connection: ClientConnection, request: RuntimeRequest, action: ((RuntimeResponse) -> Unit) -> Unit) {
+    /**
+     * Bounds control operations per connection and answers each exactly once, at the deadline at the latest.
+     * [action] receives how to answer, and whether anybody still waits for that.
+     */
+    private fun control(connection: ClientConnection, request: RuntimeRequest, action: (reply: (RuntimeResponse) -> Unit, wanted: () -> Boolean) -> Unit) {
         val remaining = request.deadline.toEpochMilli() - Instant.now().toEpochMilli()
         if (remaining <= 0) {
             connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline has passed"))
@@ -350,10 +365,10 @@ class RuntimeCore(
         val timer = threads.after(remaining.coerceAtMost(config.maxCallMillis)) {
             reply(RuntimeResponse.unknown(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "no result was received before the deadline"))
         }
-        action { response ->
+        action({ response ->
             timer.cancel(false)
             reply(response)
-        }
+        }) { connection.open && !answered.get() }
     }
 
     // Discovery
@@ -410,7 +425,9 @@ class RuntimeCore(
 
     // Health
 
-    private fun health(request: RuntimeRequest, permit: Permit, body: RequestBody.GetHealth, reply: (RuntimeResponse) -> Unit) {
+    private fun health(
+        request: RuntimeRequest, permit: Permit, body: RequestBody.GetHealth, wanted: () -> Boolean, reply: (RuntimeResponse) -> Unit,
+    ) {
         fun unavailable() =
             reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.CAPABILITY_UNAVAILABLE, "${body.serviceId} is not available"))
         val entry = visible(permit, Operation.GET_HEALTH, body.serviceId)
@@ -423,7 +440,7 @@ class RuntimeCore(
             fill()
             reconciler.suspension(body.serviceId)?.let { put("exclusiveSuspended", it) }
         }))
-        binding.whenBound { outcome ->
+        binding.whenBound(wanted = wanted) { outcome ->
             // The access may have ended while the Service was starting.
             if (!permit.allows(Operation.GET_HEALTH, entry, null)) return@whenBound unavailable()
             when (outcome) {
@@ -466,6 +483,7 @@ class RuntimeCore(
                     reply(RuntimeResponse.notStarted(request.requestId, ErrorCodes.CAPABILITY_UNAVAILABLE, "${target.job.serviceId} is not available"))
                 val entry = visible(permit, Operation.CANCEL, target.job.serviceId)
                 val binding = entry?.let(::bindingOf) ?: return unavailable()
+                // Always wanted: the Service should learn about it even if the client has left.
                 binding.whenBound { outcome ->
                     if (!permit.allows(Operation.CANCEL, entry, null)) return@whenBound unavailable()
                     when (outcome) {
