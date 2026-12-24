@@ -94,6 +94,8 @@ class CallRouter(
 
     /** Resolves the target against the current catalog and waits for its binding. */
     private fun route(invocation: Invocation, rebindsLeft: Int) {
+        // It may have ended while it waited for the catalog or a binding, and must not start a Service then.
+        if (invocation.phase == Invocation.Phase.SETTLED) return
         val call = invocation.call
         // A withheld Service gets the same answer as one that is not installed, whatever else is wrong with the call.
         val entry = catalog.snapshot.entries[call.serviceId]?.takeIf { invocation.permit.allows(Operation.CALL, it, null) }
@@ -134,7 +136,7 @@ class CallRouter(
             invocation.entry = entry
             invocation.capability = capability
         }
-        binding.whenBound { outcome ->
+        binding.whenBound(wanted = { invocation.phase != Invocation.Phase.SETTLED }) { outcome ->
             when (outcome) {
                 is BindOutcome.Ready -> threads.control.execute { dispatch(invocation, entry, capability, outcome.bound) }
                 is BindOutcome.Failed -> {
