@@ -142,33 +142,37 @@ class ExtensionTest {
 
     @Test
     fun s20_2_5_packagesThatBreakTheRulesStayOutOfRoutingWithAReason() {
-        listOf("beta", "alpha", "duplicate", "broken", "futureSpi", "untrusted", "exposed", "liar").forEach(Device::install)
+        Device.install("alpha")
         TestApp().use { app ->
-            eventually("only sound Services are listed") { app.services().keys == setOf("fixture.beta", "fixture.liar") }
+            assertEquals(setOf("fixture.alpha"), app.services(refresh = true).keys)
+            listOf("beta", "duplicate", "broken", "futureSpi", "untrusted", "exposed", "liar").forEach(Device::install)
+            assertEquals(setOf("fixture.alpha", "fixture.beta", "fixture.liar"), app.services(refresh = true).keys)
             // The contradiction shows when the Service is bound for the first time.
             assertEquals(Execution.NOT_STARTED, app.call("liar", "echo").error?.execution)
-            eventually("the liar is isolated") { app.services().keys == setOf("fixture.beta") }
+            eventually("the liar is isolated") { app.services().keys == setOf("fixture.alpha", "fixture.beta") }
 
             val issues = app.sdk.discover(diagnostics = true).await().result!!.getValue("diagnostics").jsonArray.map { it.jsonObject }
             val byPackage = issues.groupBy({ it.text("package").removePrefix("dev.moss.fixture.") }, { it.text("code") })
             assertEquals(
                 mapOf(
-                    "alpha" to "DUPLICATE_SERVICE_ID", "duplicate" to "DUPLICATE_SERVICE_ID", "broken" to "INVALID_DESCRIPTOR",
+                    "duplicate" to "DUPLICATE_SERVICE_ID", "broken" to "INVALID_DESCRIPTOR",
                     "futureSpi" to "UNSUPPORTED_SPI", "untrusted" to "UNTRUSTED", "exposed" to "PERMISSION_MISMATCH",
                     "liar" to "CONTRACT_CONFLICT", "beta" to "UNKNOWN_RESOURCE",
                 ),
                 byPackage.mapValues { it.value.single() },
             )
-            for (service in listOf("alpha", "untrusted", "future", "exposed", "liar")) {
+            for (service in listOf("untrusted", "future", "exposed", "liar")) {
                 assertAnswer("error CAPABILITY_UNAVAILABLE not_started", app.call(service, "echo"))
             }
             assertAnswer("error CAPABILITY_UNAVAILABLE not_started", app.call("beta", "audio.play"))
             assertOk(app.call("beta", "echo"))
             assertNull("an isolated Service is never started", Device.fixturePid("untrusted"))
 
+            assertEquals("1.0.0", app.call("alpha", "echo").field("serviceVersion"))
+            assertNull(Device.fixturePid("duplicate"))
             Device.uninstall("duplicate")
-            eventually("the conflict is resolved") { "fixture.alpha" in app.services() }
-            assertOk(app.call("alpha", "echo"))
+            assertTrue("fixture.alpha" in app.services(refresh = true))
+            assertEquals("1.0.0", app.call("alpha", "echo").field("serviceVersion"))
         }
     }
 }

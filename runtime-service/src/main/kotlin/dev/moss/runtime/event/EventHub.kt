@@ -5,8 +5,11 @@ import dev.moss.runtime.connection.ClientConnection
 import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.ContractLimits
 import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.contract.ErrorCodes
+import dev.moss.runtime.contract.Execution
 import dev.moss.runtime.contract.MalformedJsonException
 import dev.moss.runtime.contract.Payload
+import dev.moss.runtime.contract.RuntimeError
 import dev.moss.runtime.observe.Telemetry
 import dev.moss.runtime.spi.ServiceEvent
 import kotlinx.serialization.json.JsonNull
@@ -61,27 +64,38 @@ class EventHub(
      * Starts tracking a subscription. Events are buffered until [activate]. Returns a reason when the
      * subscription cannot be tracked.
      */
-    fun register(owner: Owner, connection: ClientConnection): String? {
+    fun register(owner: Owner, connection: ClientConnection, isCurrent: () -> Boolean): RuntimeError? {
         synchronized(lock) {
-            if (!connection.open) return "the subscriber is gone"
+            if (!connection.open) return refused("the subscriber is gone")
             val existing = subscriptions[owner.key]
-            if (existing != null && existing.connection !== connection) return "the subscription ID is already in use"
-            if (existing == null && subscriptions.values.count { it.connection === connection } >= config.maxSubscriptionsPerConnection) {
-                return "too many subscriptions on this connection"
+            if (!isCurrent() || existing != null && existing.owner.generation > owner.generation) {
+                return RuntimeError(ErrorCodes.SERVICE_DISCONNECTED, "the subscription's binding ended", Execution.EXECUTED)
+            }
+            if (existing != null && existing.owner.generation == owner.generation && existing.connection !== connection) {
+                return refused("the subscription ID is already in use")
+            }
+            if (existing?.connection !== connection && subscriptions.values.count { it.connection === connection } >= config.maxSubscriptionsPerConnection) {
+                return refused("too many subscriptions on this connection")
+            }
+            if (existing != null && existing.owner.generation != owner.generation) {
+                end(existing, ErrorCodes.SERVICE_DISCONNECTED)
             }
             subscriptions[owner.key] = Subscription(owner, connection)
             val pending = early.filter { it.first == owner.key && it.second.generation == owner.generation }.map { it.second }
-            early.removeAll { it.first == owner.key }
+            early.removeAll { it.first == owner.key && it.second.generation == owner.generation }
             pending.forEach { onEvent(owner.key.serviceId, it.generation, it.event) }
         }
         telemetry.event("subscription_opened", "service" to owner.key.serviceId, "request" to owner.requestId)
         return null
     }
 
+    private fun refused(reason: String) = RuntimeError(ErrorCodes.RESOURCE_EXHAUSTED, reason, Execution.EXECUTED)
+
     /** The subscriber knows the subscription now. */
-    fun activate(key: Key) {
+    fun activate(owner: Owner, isCurrent: () -> Boolean) {
         synchronized(lock) {
-            val subscription = subscriptions[key] ?: return
+            val subscription = subscriptions[owner.key]?.takeIf { it.owner === owner } ?: return
+            if (!isCurrent()) end(subscription, subscription.endReason ?: ErrorCodes.SERVICE_DISCONNECTED)
             subscription.active = true
             drain(subscription)
         }
@@ -92,6 +106,7 @@ class EventHub(
         synchronized(lock) {
             val subscription = subscriptions[key]
             if (subscription == null || subscription.owner.generation != generation) {
+                if (subscription != null && subscription.owner.generation > generation) return
                 // The terminal callback travels on another Binder object and may arrive after the first events.
                 keepEarly(key, Early(generation, event, System.nanoTime()))
                 return
@@ -129,9 +144,13 @@ class EventHub(
     }
 
     /** The subscriber left while its connection stays, for example behind a guest bridge. */
-    fun drop(connection: ClientConnection, key: Key) {
+    fun drop(connection: ClientConnection, key: Key) = drop(key) { it.connection === connection }
+
+    fun drop(owner: Owner) = drop(owner.key) { it.owner === owner }
+
+    private fun drop(key: Key, matches: (Subscription) -> Boolean) {
         val owner = synchronized(lock) {
-            val subscription = subscriptions[key]?.takeIf { it.connection === connection } ?: return
+            val subscription = subscriptions[key]?.takeIf(matches) ?: return
             subscriptions.remove(key)
             subscription.owner
         }
@@ -165,9 +184,13 @@ class EventHub(
     }
 
     /** Ends one subscription from the platform side, for example when its events exceed the limits. */
-    fun closeKey(key: Key, reason: String) {
+    fun closeKey(key: Key, generation: Long, reason: String) = close(key, reason) { it.generation == generation }
+
+    fun close(owner: Owner, reason: String) = close(owner.key, reason) { it === owner }
+
+    private fun close(key: Key, reason: String, matches: (Owner) -> Boolean) {
         synchronized(lock) {
-            val subscription = subscriptions[key] ?: return
+            val subscription = subscriptions[key]?.takeIf { matches(it.owner) } ?: return
             end(subscription, reason)
             abandon(subscription.owner)
         }

@@ -23,6 +23,7 @@ import dev.moss.runtime.contract.MalformedJsonException
 import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.contract.RuntimeResponse
 import dev.moss.runtime.contract.sendOneway
+import dev.moss.runtime.contract.string
 import dev.moss.runtime.contract.toUtf8
 import dev.moss.runtime.policy.Caller
 import kotlinx.serialization.json.JsonObject
@@ -46,7 +47,7 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
         } catch (e: MalformedJsonException) {
             return refused(ErrorCodes.INVALID_REQUEST, e.message!!)
         }
-        val channel = BinderChannel(core, callback, events)
+        val channel = BinderChannel(callback, events, core::after, core::disconnect)
         return when (val result = core.connect(parsed, caller, channel)) {
             is RuntimeCore.ConnectResult.Refused -> refused(result.code, result.message)
             is RuntimeCore.ConnectResult.Connected -> {
@@ -88,14 +89,19 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
         }
     }
 
-    private class BinderChannel(
-        private val core: RuntimeCore,
+    internal class BinderChannel(
         private val callback: IRuntimeClientCallback,
         private val events: IRuntimeEventReceiver,
+        private val after: (Long, () -> Unit) -> Unit,
+        private val disconnectClient: (ClientConnection, String) -> Unit,
     ) : ClientChannel, IBinder.DeathRecipient {
+        private class Pending(val eventServiceId: String?, val send: () -> Delivery) {
+            var attempts = 0
+        }
+
         private val deliveryLock = Any()
-        private val replies = ArrayDeque<() -> Delivery>()
-        private val notices = ArrayDeque<() -> Delivery>()
+        private val replies = ArrayDeque<Pending>()
+        private val notices = ArrayDeque<Pending>()
         private var retryScheduled = false
         private var closed = false
 
@@ -111,65 +117,71 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
             }
         }
 
-        override fun binderDied() {
-            connection?.let { core.disconnect(it, "the client process ended") }
-        }
+        override fun binderDied() = disconnect("the client process ended")
 
         override fun response(message: JsonObject) = message.toUtf8().let { reply { callback.onResponse(it) } }
-        override fun event(message: JsonObject) = message.toUtf8().let { notice { events.onEvent(it) } }
+        override fun event(message: JsonObject) {
+            val serviceId = message.string("serviceId") ?: return
+            val bytes = message.toUtf8()
+            notice(serviceId) { events.onEvent(bytes) }
+        }
+
         override fun subscriptionClosed(message: JsonObject) = message.toUtf8().let { notice { events.onSubscriptionClosed(it) } }
         override fun catalogChanged(revision: String) = reply { callback.onCatalogChanged(revision) }
 
+        override fun withhold(services: Set<String>) {
+            synchronized(deliveryLock) {
+                notices.removeAll { it.eventServiceId != null && it.eventServiceId in services }
+            }
+        }
+
         private fun reply(send: () -> Unit) = enqueue(replies, MAX_PENDING_REPLIES) { sendOneway(callback, send) }
 
-        private fun notice(send: () -> Unit) = enqueue(notices, MAX_PENDING_NOTICES) { sendOneway(events, send) }
+        private fun notice(eventServiceId: String? = null, send: () -> Unit) =
+            enqueue(notices, MAX_PENDING_NOTICES, eventServiceId) { sendOneway(events, send) }
 
-        private fun enqueue(queue: ArrayDeque<() -> Delivery>, limit: Int, send: () -> Delivery) {
+        private fun enqueue(queue: ArrayDeque<Pending>, limit: Int, eventServiceId: String? = null, send: () -> Delivery) {
             val reason = synchronized(deliveryLock) {
                 if (closed) return
                 if (queue.size >= limit) "the client delivery queue is full"
                 else {
-                    queue.addLast(send)
-                    if (retryScheduled) null else drain(initialAttempt = 1)
+                    queue.addLast(Pending(eventServiceId, send))
+                    if (retryScheduled) null else drain()
                 }
             }
             if (reason != null) disconnect(reason)
         }
 
         /** Binder objects in the same client share a transaction buffer. Retry replies before events. */
-        private fun drain(initialAttempt: Int): String? {
-            var attempt = initialAttempt
+        private fun drain(): String? {
             while (true) {
                 val queue = replies.takeIf { it.isNotEmpty() } ?: notices
-                val send = queue.firstOrNull() ?: return null
-                when (send()) {
-                    Delivery.SENT -> {
-                        queue.removeFirst()
-                        attempt = 1
-                    }
+                val pending = queue.firstOrNull() ?: return null
+                when (pending.send()) {
+                    Delivery.SENT -> queue.removeFirst()
                     Delivery.GONE -> return "the client process ended"
                     Delivery.BUSY -> {
+                        val attempt = ++pending.attempts
                         if (attempt >= MAX_ATTEMPTS) return "the client does not take messages"
                         retryScheduled = true
-                        val nextAttempt = attempt + 1
-                        core.after((RETRY_MILLIS * attempt).coerceAtMost(MAX_RETRY_MILLIS)) { retry(nextAttempt) }
+                        after((RETRY_MILLIS * attempt).coerceAtMost(MAX_RETRY_MILLIS), ::retry)
                         return null
                     }
                 }
             }
         }
 
-        private fun retry(attempt: Int) {
+        private fun retry() {
             val reason = synchronized(deliveryLock) {
                 if (closed) return
                 retryScheduled = false
-                drain(attempt)
+                drain()
             }
             if (reason != null) disconnect(reason)
         }
 
         private fun disconnect(reason: String) {
-            connection?.let { core.disconnect(it, reason) }
+            connection?.let { disconnectClient(it, reason) }
         }
 
         override fun progress(message: JsonObject) {

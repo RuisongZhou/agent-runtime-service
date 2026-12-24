@@ -39,6 +39,7 @@ import dev.moss.runtime.observe.Telemetry
 import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.policy.CallerPolicy
 import dev.moss.runtime.policy.Permit
+import dev.moss.runtime.policy.Pairings
 import dev.moss.runtime.resource.HoldReconciler
 import dev.moss.runtime.resource.HoldRegistry
 import dev.moss.runtime.resource.HoldStore
@@ -85,12 +86,15 @@ class RuntimeCore(
     private val generations = AtomicLong()
     private val connections = ConcurrentHashMap<Long, ClientConnection>()
     private val bindings = HashMap<String, ServiceBinding>()
+    private val draining = ConcurrentHashMap.newKeySet<ServiceBinding>()
 
     /** Set once the first catalog is published and holds of the previous process are being checked. */
     @Volatile
     private var recovered = false
 
-    val catalog = Catalog(platform.scanner, threads.catalog, telemetry, instanceId)
+    val catalog = Catalog(platform.scanner, threads.catalog, telemetry, instanceId).apply {
+        (platform.policy as? Pairings)?.takeIf { it.serviceFile != null }?.let(::loadApprovals)
+    }
     private val processes = ServiceProcesses()
     private val holds = HoldRegistry(platform.holdStore, telemetry)
     private val reconciler = HoldReconciler(holds, threads, config, telemetry, processes, platform.scanner::isInstalled) { serviceId ->
@@ -99,6 +103,10 @@ class RuntimeCore(
     private val events = EventHub(config, telemetry) { router.cancelSubscription(it) }
     private val router: CallRouter = CallRouter(
         config, threads, telemetry, catalog, holds, reconciler, events, ::bindingOf, platform.callingUid,
+        { bound ->
+            synchronized(bindings) { bindings[bound.entry.serviceId] }?.boundOrNull() === bound ||
+                draining.any { it.boundOrNull() === bound }
+        },
     )
 
     fun start() {
@@ -118,10 +126,7 @@ class RuntimeCore(
         val affected = if (holds.recordLost) {
             catalog.snapshot.entries.values
                 .filter { entry -> entry.declaration.capabilities.any { it.exclusiveResource != null } }
-                .map { it.serviceId }
-                .plus(holds.holds().map { it.serviceId })
-                .distinct()
-                .also(holds::requireReports)
+                .let(holds::requireReports)
         } else {
             holds.holds().map { it.serviceId }.distinct()
         }
@@ -220,7 +225,7 @@ class RuntimeCore(
     private fun submit(connection: ClientConnection, operation: Operation, decode: () -> RuntimeRequest) {
         if (!connection.open) return
         // Before the request waits for anything, because the access may end and return in the meantime.
-        val permit = platform.policy.permit(connection.caller)
+        val permit = catalog.permit(platform.policy.permit(connection.caller))
         // Nothing on the lane blocks, so a cancellation in the same order is quick as well.
         val limit = config.maxUnreadPerConnection + if (operation == Operation.CANCEL) config.maxControlPerConnection else 0
         if (connection.unread.incrementAndGet() > limit) {
@@ -448,7 +453,8 @@ class RuntimeCore(
                     put("serviceHealth", "unknown")
                     put("detail", outcome.message)
                 }
-                is BindOutcome.Ready -> binding.health { result ->
+                is BindOutcome.Ready -> binding.health({ wanted() && permit.allows(Operation.GET_HEALTH, entry, null) }) { result ->
+                    if (!permit.allows(Operation.GET_HEALTH, entry, null)) return@health unavailable()
                     when (result) {
                         is SyncLane.Outcome.Failed -> answer {
                             put("serviceHealth", "unknown")
@@ -509,8 +515,10 @@ class RuntimeCore(
     /** The binding of an entry that is still in the catalog. An outdated entry has none. */
     private fun bindingOf(entry: CatalogEntry): ServiceBinding? = synchronized(bindings) {
         if (catalog.snapshot.entries[entry.serviceId] != entry) return null
-        bindings[entry.serviceId]?.takeIf { it.entry == entry }?.let { return it }
-        ServiceBinding(entry, platform.binder, threads, config, telemetry, generations, processes, { platform.scanner.isCurrent(it.identity) }, bindingEvents)
+        bindings[entry.serviceId]?.let { return it.takeIf { binding -> binding.entry == entry } }
+        ServiceBinding(entry, platform.binder, threads, config, telemetry, generations, processes, {
+            platform.scanner.isCurrent(it.identity) && catalog.snapshot.entries[it.serviceId] == it
+        }, bindingEvents)
             .also { bindings[entry.serviceId] = it }
     }
 
@@ -529,7 +537,9 @@ class RuntimeCore(
                     if (pending.incrementAndGet() > config.maxPendingEventsPerService) {
                         pending.decrementAndGet()
                         telemetry.count("event_overflow")
-                        event.subscriptionId?.let { id -> threads.control.execute { events.closeKey(EventHub.Key(entry.serviceId, id), "EVENT_OVERFLOW") } }
+                        event.subscriptionId?.let { id ->
+                            threads.control.execute { events.closeKey(EventHub.Key(entry.serviceId, id), generation, "EVENT_OVERFLOW") }
+                        }
                         return
                     }
                     eventLane.execute {
@@ -581,18 +591,42 @@ class RuntimeCore(
             return
         }
         // A valid update from a Service whose check gave up is a reason to ask it again.
-        if (holds.onReleased(holdId, entry.serviceId)) reconciler.onUpdate(entry.serviceId)
+        if (holds.onReleased(holdId, entry)) reconciler.onUpdate(entry.serviceId)
     }
 
     /** Runs on the catalog thread, right after the new snapshot became visible. */
     private fun onCatalogChange(change: Catalog.Change) {
+        val withdrawn = change.stopped + change.removed.map { it.serviceId }
+        if (withdrawn.isNotEmpty()) connections.values.forEach { connection ->
+            if (change.stopped.isNotEmpty()) {
+                router.withhold(connection, change.stopped)
+                events.closeServices(connection, change.stopped, ErrorCodes.PERMISSION_DENIED)
+            }
+            connection.channel.withhold(withdrawn)
+        }
         for (entry in change.removed + change.changed) {
-            val old = synchronized(bindings) { bindings[entry.serviceId]?.takeIf { it.entry == entry }?.also { bindings.remove(entry.serviceId) } }
-            old?.close("the Service was removed or replaced")
+            val stopped = entry.serviceId in change.stopped
+            val old = synchronized(bindings) {
+                bindings[entry.serviceId]?.takeIf { it.entry == entry }?.also {
+                    if (stopped) draining.add(it)
+                    bindings.remove(entry.serviceId)
+                }
+            }
+            if (old != null && stopped) drain(old) else old?.close("the Service was removed or replaced")
             threads.control.execute { reconciler.checkUncertain(entry.serviceId) }
         }
         for (entry in change.added) threads.control.execute { reconciler.onUpdate(entry.serviceId) }
         connections.values.forEach { it.channel.catalogChanged(change.snapshot.revision) }
+    }
+
+    private fun drain(binding: ServiceBinding) {
+        val generation = binding.boundOrNull()?.generation
+        val busy = generation != null && router.table.ofService(binding.entry.serviceId).any { invocation ->
+            synchronized(invocation) { invocation.bound?.generation == generation }
+        }
+        if (busy) {
+            threads.after(IDLE_CHECK_MILLIS) { drain(binding) }
+        } else if (draining.remove(binding)) binding.close("the Service was stopped")
     }
 
     fun diagnostics(guests: Map<String, Int>, foreground: Boolean = false): String {
@@ -622,6 +656,9 @@ class RuntimeCore(
     override fun close() {
         connections.values.forEach { disconnect(it, "the Runtime is stopping") }
         synchronized(bindings) { bindings.values.toList().also { bindings.clear() } }.forEach { it.close("the Runtime is stopping") }
+        draining.forEach { it.close("the Runtime is stopping") }
+        draining.clear()
+        processes.close()
         threads.close()
     }
 

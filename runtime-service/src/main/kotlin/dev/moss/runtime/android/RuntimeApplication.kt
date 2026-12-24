@@ -49,6 +49,7 @@ open class RuntimeApplication : Application() {
         pairings = Pairings(
             File(noBackupFilesDir, "agents.json"), telemetry, SystemClock::elapsedRealtime,
             resolve = apps::resolve, installedUid = apps::uidOf, label = apps::label,
+            serviceFile = File(noBackupFilesDir, "services.json"),
         )
         core = RuntimeCore(
             RuntimePlatform(

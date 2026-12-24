@@ -13,6 +13,10 @@ import dev.moss.runtime.api.IAgentAccess
 import dev.moss.runtime.contract.ContractNames
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 
 /** What the page shows about agents. Without [access], [message] tells why. */
 internal data class AccessState(val access: AgentAccess?, val message: String = "")
@@ -26,7 +30,8 @@ internal class AccessConnection(private val context: Context, private val publis
     private var reading = false
 
     /** Whether a decision could be sent now. */
-    val ready get() = remote != null
+    var ready = false
+        private set
 
     /** Called with every status, so both follow the same rhythm. */
     fun follow(availability: Availability) {
@@ -42,6 +47,7 @@ internal class AccessConnection(private val context: Context, private val publis
         connection?.let(context::unbindService)
         connection = null
         remote = null
+        ready = false
     }
 
     fun shutdown() = worker.shutdown()
@@ -64,7 +70,11 @@ internal class AccessConnection(private val context: Context, private val publis
             }
 
             override fun onServiceDisconnected(name: ComponentName) {
-                if (connection === this) remote = null
+                if (connection === this) {
+                    remote = null
+                    ready = false
+                    publish(AccessState(null, UNAVAILABLE))
+                }
             }
 
             override fun onBindingDied(name: ComponentName) {
@@ -89,7 +99,7 @@ internal class AccessConnection(private val context: Context, private val publis
         reading = true
         worker.execute {
             val access = try {
-                parseAccess(reader.snapshot)?.let { state ->
+                parseAccess(reader.readSnapshot())?.let { state ->
                     val packages = (state.paired.values + state.trusted.values).map { it.packageName }.distinct()
                         .associateWith { installedApp(context.packageManager, it) }
                     val unverified = (state.paired + state.trusted).filter { (id, app) ->
@@ -98,14 +108,15 @@ internal class AccessConnection(private val context: Context, private val publis
                     }.keys
                     state.copy(unverified = unverified)
                 }
-            } catch (_: RemoteException) {
-                null
             } catch (_: RuntimeException) {
                 null
             }
             handler.post {
                 reading = false
-                if (remote === reader) publish(access?.let { AccessState(it) } ?: AccessState(null, UNAVAILABLE))
+                if (remote === reader) {
+                    ready = access?.serviceRevision != null
+                    publish(access?.let { AccessState(it) } ?: AccessState(null, UNAVAILABLE))
+                }
             }
         }
     }
@@ -115,7 +126,7 @@ internal class AccessConnection(private val context: Context, private val publis
      * also told after this window is gone.
      */
     fun decide(action: (IAgentAccess) -> String, done: (String) -> Unit) {
-        val target = remote ?: return done(OpenDecision.LOST)
+        val target = remote?.takeIf { ready } ?: return done(OpenDecision.LOST)
         try {
             worker.execute {
                 val outcome = try {
@@ -137,5 +148,34 @@ internal class AccessConnection(private val context: Context, private val publis
 
     private companion object {
         const val UNAVAILABLE = "接入管理暂不可用"
+    }
+}
+
+private const val PART_LENGTH = 64 * 1024
+private const val MAX_SNAPSHOT_LENGTH = 8 * 1024 * 1024
+
+internal fun IAgentAccess.readSnapshot(): String? {
+    return try {
+        val first = snapshot ?: return null
+        if (first.isEmpty() || first.length > MAX_SNAPSHOT_LENGTH) return null
+        if ("\"snapshotToken\"" !in first) return first
+        val header = Json.parseToJsonElement(first).jsonObject
+        if ("snapshotToken" !in header) return first
+        val token = header.requiredText("snapshotToken")
+        if (token.length > 128 || "schemaVersion" in header) return null
+        val length = header["length"] as? JsonPrimitive ?: return null
+        val size = length.intOrNull ?: return null
+        if (length.isString || size <= PART_LENGTH || size > MAX_SNAPSHOT_LENGTH) return null
+        val text = StringBuilder(size)
+        while (text.length < size) {
+            val part = snapshotPart(token, text.length) ?: return null
+            if (part.length != minOf(PART_LENGTH, size - text.length)) return null
+            text.append(part)
+        }
+        text.toString()
+    } catch (_: RemoteException) {
+        null
+    } catch (_: RuntimeException) {
+        null
     }
 }

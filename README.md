@@ -4,12 +4,12 @@
 
 AgentRuntimeService 是 Android 上的能力调用平台，为麒麟100 开发。它让 AI Agent 用同一套接口发现和调用手机上的各种能力，例如搜索记忆、操作界面、拍照。
 
-- **能力提供方**写一个 Android Service，附上一份 JSON 说明。APK 装上就能被发现，不需要修改或重装平台。
+- **能力提供方**写一个 Android Service，附上一份 JSON 说明。安装后 Runtime 就能发现它。其他开发者可以用自己的证书签名，用户在「Runtime 管理」里允许后即可启用，无需修改或重装平台。
 - **能力调用方**可以是 Android 应用、虚拟机里的 Agent，也可以是其他应用里经用户允许的 Agent。平台负责查找、转发、超时、取消和事件推送。
 
 平台不认识任何具体 Service，也不保存业务数据。
 
-**目录**：[工作原理](#工作原理) · [快速上手](#快速上手) · [开发一个 Service](#开发一个-service) · [调用能力](#调用能力) · [返回结果与重试](#返回结果与重试) · [界面占用](#界面占用) · [部署](#部署) · [排查问题](#排查问题) · [构建与测试](#构建与测试) · [项目结构](#项目结构)
+**目录**：[工作原理](#工作原理) · [快速上手](#快速上手) · [开发一个 Service](#开发一个-service) · [调用能力](#调用能力) · [返回结果与重试](#返回结果与重试) · [界面占用](#界面占用) · [部署](#部署) · [Runtime 管理](#runtime-管理) · [排查问题](#排查问题) · [构建与测试](#构建与测试) · [项目结构](#项目结构)
 
 ## 工作原理
 
@@ -108,7 +108,9 @@ adb forward --remove tcp:7100
 
 ## 开发一个 Service
 
-以一个返回问候语的 Service 为例，`serviceId` 为 `demo.greeter`。
+以一个返回问候语的 Service 为例，`serviceId` 为 `demo.greeter`。发布自己的 Service 时，建议用自己的域名倒序开头，例如 `com.example.ocr`，减少重名的机会。这个前缀不强制。
+
+Service 和 Runtime 各自发版，分别覆盖更新，双方不比较发布版本号。Runtime 检查通信接口 `spiVersion` 的主版本。主版本不同就不启用，并在「Runtime 管理」里说明原因。SPI 的后续扩展只增加可选内容，保持已有含义。
 
 ### 1. 添加依赖
 
@@ -284,14 +286,17 @@ class DescriptorTest {
 }
 ```
 
-安装后直接调用：
+用自己的证书签名并安装 APK。所有 Service 都要像示例一样在组件上声明 `dev.moss.runtime.permission.BIND_AGENT_SERVICE`。
+
+1. 打开[「Runtime 管理」](#runtime-管理)，在「提供服务的应用」里找到自己的应用。若已[自动启用](#权限与签名)，直接到第 3 步。
+2. 核对包名、签名证书和能力列表，点「允许」。可同时勾选使用这些服务的智能体，默认全不选。详见[管理提供服务的应用](#管理提供服务的应用)。
+3. 按[快速上手](#快速上手)连接开发用网关，检查目录并试调。若使用配对的智能体测试，先给它勾选这项服务。
 
 ```sh
+runtime-cli discover
 runtime-cli call demo.greeter text.greet 1.0 '{"name":"小明"}'
 # {"requestId":"…","status":"ok","result":{"encoding":"application/json","data":{"text":"你好，小明"}}}
 ```
-
-Runtime 只接受可信签名的 Service。在同一台电脑上构建的调试包使用相同的调试证书，可以直接使用。正式签名见[部署](#部署)。
 
 ### 5. 其他调用方式
 
@@ -402,7 +407,7 @@ Agent 运行在别的应用里（包括应用内的 proot 环境和 Termux）时
 3. 启动 Agent，让它连接共享服务。若已在[接入管理](#接入管理)中添加受信应用，直接连接。普通配对会显示一个 6 位配对码。
 4. 需要配对时，打开「Runtime 管理」，点「处理申请」。核对两边的配对码一致，勾选可以使用的服务，再点「允许」。
 
-Agent 随后自动连接，不需要重启。之后可以随时在「智能体接入」里修改服务或撤销。撤销后条目会标为「已撤销」。点一次「恢复接入」即可恢复上次勾选的服务，无需核对配对码。恢复后仍可修改服务。
+Agent 随后自动连接，不需要重启。之后可以随时在「智能体接入」里修改服务或撤销。撤销后条目会标为「已撤销」。点「恢复接入」可恢复上次仍有效的勾选，无需核对配对码。期间已移除记录或更换提供方的服务须重新勾选。
 
 新版 `runtime-mcp` 收到撤销答复后，每 5 秒静默检查一次。Runtime 和接入程序正常运行时，恢复后最多等一个检查周期就会开始连接，另计本机握手时间。检查不提交申请，也不保持等待连接。如果旧连接还有已经派发的调用，先等它们结束或超时。应用被系统暂停、Runtime 不可用或连接名额已满时，连上所需的时间会更长。
 
@@ -562,13 +567,13 @@ Runtime 按系统应用设计，预装到系统镜像后 `android:persistent` �
 
 | 角色 | 要求 |
 |---|---|
-| Service | 与 Runtime 签名相同，或证书已加入信任列表 |
+| Service | 组件须声明 `dev.moss.runtime.permission.BIND_AGENT_SERVICE`。除自动启用的应用外，由用户在「Runtime 管理」中按包名和签名证书允许 |
 | 调用能力的 Android 应用 | 权限 `dev.moss.runtime.permission.ACCESS_RUNTIME`，需要签名相同或为系统特权应用 |
 | 「Runtime 管理」 | 权限 `dev.moss.runtime.permission.DIAGNOSTICS`，需要同签名或系统特权授权；接入管理另需 `dev.moss.runtime.permission.MANAGE_AGENTS`，只授予同签名应用 |
 | 管理虚拟机的系统组件 | 权限 `dev.moss.runtime.permission.MANAGE_GUESTS`，需要签名相同或为系统特权应用 |
 | 其他应用里的 Agent | 不需要权限和签名，由用户在「Runtime 管理」里[逐个允许](#其他应用里的-agent) |
 
-Runtime 始终信任与自身同签名的 Service。要固定信任其他发布者，把签名证书的 SHA-256 写入 [`config.xml`](runtime-service/src/main/res/values/config.xml) 的静态列表，然后重新构建 Runtime。
+与 Runtime 同签名、签名在固定信任列表中或获得调试版动态信任的 Service 自动启用。自动启用仍受用户停用决定和 `serviceId` 归属限制，也不会自动给智能体勾选服务。正式版的固定列表默认为空。若部署时需要固定信任其他发布者，把签名证书的 SHA-256 写入 [`config.xml`](runtime-service/src/main/res/values/config.xml) 的静态列表，然后重新构建 Runtime。
 
 ```xml
 <string-array name="trusted_service_signers">
@@ -591,7 +596,7 @@ adb shell settings put global agent_runtime_trusted_signers "$CERT_A"  # 仅撤�
 adb shell settings delete global agent_runtime_trusted_signers         # 撤销全部动态信任
 ```
 
-设置变化后 Runtime 自动重扫，无需重装或重启。仍与 Runtime 同签名或在静态列表中的 Service 不受撤销影响。失去信任的 Service 会从目录移除并解绑，新调用被拒绝。已发出且尚未收到答复的调用返回 `SERVICE_DISCONNECTED`，执行结果未知。解绑不会终止对方进程。若它仍可能占用 `system.ui`，Runtime 保留未确认的占用，拒绝冲突请求，直到重新授信后核对占用，或确认进程结束后按原有规则释放。
+设置变化后 Runtime 自动重扫，无需重装或重启。撤销动态信任只影响依靠这项配置启用的 Service。失去准入资格的 Service 会从目录移除并解绑，新调用被拒绝。已发出且尚未收到答复的调用返回 `SERVICE_DISCONNECTED`，执行结果未知。解绑不会终止对方进程。若它仍可能占用 `system.ui`，Runtime 保留未确认的占用，拒绝冲突请求，直到重新启用后核对占用，或确认进程结束后按原有规则释放。
 
 ### 接入虚拟机
 
@@ -617,7 +622,7 @@ adb shell settings delete global agent_runtime_trusted_signers         # 撤销�
 
 ## Runtime 管理
 
-「Runtime 管理」是独立的 Android 应用，用来查看 Runtime 状态和管理其他应用里的 Agent。除接入管理外，其余内容只读。
+「Runtime 管理」是独立的 Android 应用，用来查看 Runtime 状态、允许应用提供服务，以及选择哪些智能体可以使用这些服务。
 
 先装 Runtime，再安装它的 APK。两者可分别构建、签名和升级。调试版示例：
 
@@ -633,6 +638,26 @@ adb shell am start -n dev.moss.runtime.console/.ConsoleActivity
 窗口可见时每秒读取一次。运行时长从当前核心实例创建算起，前台服务状态单独显示。页面列出已发现的 Service、能力版本、接入失败原因、进行中的调用、`system.ui` 占用及虚拟机通道。健康状态取自当前绑定上最近一次业务客户端的健康查询，断开后清空。尚未检查的服务不会因查看页面而被唤醒。虚拟机连接按 Guest 通道统计，无法据此判断虚拟机是否开机。
 
 「复制诊断信息」把当前快照放入系统剪贴板。快照含包名、调用方和虚拟机标识，转发前请核对。最近事件仅保存在本次进程内，最多 64 条，包含错误、超时、断连、占用变化和接入管理操作。快照不含配对码、口令和口令摘要。
+
+### 管理提供服务的应用
+
+“待允许”的应用只在管理页展示声明的服务。Runtime 不启动、不绑定这些服务，智能体看不到也不能调用它们。**名称和说明由开发者填写。** 请核对包名、签名证书的 SHA-256 指纹及能力列表，确认愿意把数据交给这个应用。
+
+**服务能看到智能体发给它的内容。** 点「允许」后，这个包名和签名证书对应的应用可以提供包内所有服务。若确认前应用被替换或卸载，当前决定会失效，请刷新后重新核对。
+
+可以同时勾选智能体，默认全不选。选中的智能体可以使用该应用当前全部可用的服务，以后可以在「智能体接入」逐项修改。已勾选的服务用同一证书更新后，新增的能力也能直接使用，无需再次确认。
+
+| 操作或变化 | 结果 |
+|---|---|
+| 停用 | 立即拒绝新调用，停止订阅，未发出的请求和事件作废。已发出的调用可以完成，独占资源仍须确认释放 |
+| 重新启用 | 恢复原来的勾选。需要重新订阅，停用期间的请求不会补做 |
+| 卸载 | 保留允许或停用记录及勾选。用原包名、原证书装回后恢复原状态 |
+| 移除记录 | 清除允许记录和所有智能体对该应用的勾选，释放它占用的 `serviceId`。符合自动启用条件的应用仍可自动启用，智能体需要重新勾选 |
+| 更换签名证书（含密钥轮换） | 原勾选作废。重新允许同包名的新签名后可接替原服务，无需先移除旧记录 |
+
+**“标识已被占用”** 表示已有服务先启用了同一 `serviceId`。原服务不受影响，停用或卸载也不会让出这个标识。换包名后即使用同一证书，也不能继承原来的勾选。若确实要换用另一个包，先移除原应用的记录，再为新服务重新勾选智能体。只改显示名称不影响勾选。
+
+应用已允许但智能体勾选保存失败时，可在「智能体接入」补选。停用提示保存失败时，请重试并确认保存成功。Runtime 最多记录 128 个包、512 个 `serviceId`。达到上限时，先移除不再使用的记录。允许记录损坏或版本无法识别时，Runtime 暂停自动启用，请逐个核对应用后重新允许。
 
 ### 接入管理
 
@@ -656,9 +681,11 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 
 **版本兼容**
 
-新版管理页连接旧 Runtime 时只提供原有功能。新版 Runtime 的接入管理快照为 v2，旧版管理页无法管理接入，请同步更新。接入程序仍使用原有的 `pair` 首帧。Runtime 可读无版本、v1 和 v2 存储，下一次保存写 v3。旧 Runtime 读不了 v3，降级会失去接入，旧版再写入还会覆盖记录。
+请配套更新 Runtime 和「Runtime 管理」。管理快照为 v3。旧管理页不能提交新的服务授权，新管理页连接旧 Runtime 时只能查看。接入程序仍使用原有的 `pair` 首帧。
 
-界面通过 [IAgentAccess](contract/src/main/aidl/dev/moss/runtime/api/IAgentAccess.aidl) 读取和提交决定，绑定的组件是 `dev.moss.runtime/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。授权和撤销记录保存在 Runtime 的私有目录，重启和更新后仍然有效。恢复只在保存成功后生效。文件损坏或版本无法识别时，按全部未授权处理，需要重新配对。快照里的 `unsaved` 表示有撤销还没有写入存储。
+首次升级时，Runtime 先登记已启用且与自身同签名的服务。在这些服务中，只有 `serviceId` 唯一的才保留原勾选。升级时未安装或无法确定归属的服务要重新勾选。Runtime 可读取无版本和 v1 至 v3 的智能体记录，保存为 `agents.json` v4 后，旧 Runtime 无法识别，不支持降级。
+
+界面通过 [IAgentAccess](contract/src/main/aidl/dev/moss/runtime/api/IAgentAccess.aidl) 读取快照和提交决定，绑定的组件是 `dev.moss.runtime/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。智能体授权和撤销记录保存在 Runtime 的私有目录，重启和更新后仍然有效。恢复只在保存成功后生效。`agents.json` 损坏或版本无法识别时，按全部未授权处理，需要重新配对。快照里的 `unsaved` 表示有撤销还没有写入存储。详见[管理接口和存储规则](docs/AgentRuntimeService设计.md#192-管理接口)。
 
 ### 诊断接口与兼容性
 
@@ -678,7 +705,7 @@ adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
 
 | 现象 | 检查 |
 |---|---|
-| Service 没有出现在 `discover` 里 | 诊断信息中的 `isolated` 一行会写明原因，常见的有描述符错误、签名不受信任、`serviceId` 重复、没有声明 `BIND_AGENT_SERVICE` 权限 |
+| Service 没有出现在 `discover` 里 | 先在「Runtime 管理」检查应用是否待允许、已停用或提示“标识已被占用”，再核对智能体勾选。诊断信息中的 `isolated` 还会列出描述符错误、SPI 主版本不兼容、缺少 `BIND_AGENT_SERVICE` 权限等原因 |
 | 刚装好就调用，返回 `CAPABILITY_UNAVAILABLE` | 能力列表还没更新。等收到目录变更通知，或执行 `runtime-cli discover --refresh` 后再试 |
 | 应用连接时报 `SecurityException` | 应用没有获得 `ACCESS_RUNTIME` 权限，检查签名是否与 Runtime 一致 |
 | `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `AGENT_RUNTIME_ENDPOINT` 是否正确 |

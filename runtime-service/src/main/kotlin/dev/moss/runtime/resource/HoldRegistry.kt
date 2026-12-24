@@ -1,5 +1,7 @@
 package dev.moss.runtime.resource
 
+import dev.moss.runtime.catalog.CatalogEntry
+import dev.moss.runtime.catalog.ServiceTrust
 import dev.moss.runtime.contract.HoldState
 import dev.moss.runtime.contract.wireValueOrNull
 import dev.moss.runtime.observe.Telemetry
@@ -10,6 +12,11 @@ import java.util.UUID
 /** Who holds a resource. [sessionId] is the Agent session or an internal ID of a local connection. */
 data class Holder(val callerId: String, val sessionId: String)
 
+/** Only records written before signer tracking can have an unknown signer. */
+data class HoldOwner(val serviceId: String, val packageName: String, val signerDigest: String?) {
+    constructor(entry: CatalogEntry) : this(entry.serviceId, entry.identity.packageName, entry.identity.signerDigest)
+}
+
 data class Hold(
     val holdId: String,
     val resourceId: String,
@@ -17,7 +24,10 @@ data class Hold(
     val serviceId: String,
     val packageName: String,
     val state: HoldState,
-)
+    val signerDigest: String? = null,
+) {
+    val owner = HoldOwner(serviceId, packageName, signerDigest)
+}
 
 sealed interface AcquireResult {
     data class Granted(val holdId: String) : AcquireResult
@@ -30,7 +40,7 @@ sealed interface AcquireResult {
  * inside the same critical section.
  */
 class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetry) {
-    private class Record(
+    private data class Record(
         val hold: Hold,
         /** Binding that owns the hold. Null for holds loaded from disk until the Service confirms them. */
         val generation: Long?,
@@ -51,7 +61,7 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
     }
 
     /** Services that must report before anything is granted, because the local record was lost. */
-    private val unreported = mutableSetOf<String>()
+    private val unreported = store.initial.awaiting.toMutableSet()
     private var changes = 0L
 
     /** True when the stored record was missing or damaged and every declaring Service must be asked. */
@@ -73,10 +83,10 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
      * Atomically checks the resource and registers a new active hold. Throws [IOException] without
      * granting anything when the hold cannot be recorded.
      */
-    fun acquire(resourceId: String, holder: Holder, serviceId: String, packageName: String, generation: Long): AcquireResult =
+    fun acquire(resourceId: String, holder: Holder, serviceId: String, packageName: String, signerDigest: String, generation: Long): AcquireResult =
         synchronized(lock) {
-            refusal(resourceId, holder, serviceId)?.let { return it }
-            val hold = Hold("hold-${UUID.randomUUID()}", resourceId, holder, serviceId, packageName, HoldState.ACTIVE)
+            refusal(resourceId, holder, serviceId, HoldOwner(serviceId, packageName, signerDigest))?.let { return it }
+            val hold = Hold("hold-${UUID.randomUUID()}", resourceId, holder, serviceId, packageName, HoldState.ACTIVE, signerDigest)
             put(hold, generation, confirmed = true, dispatched = false)
             try {
                 write()
@@ -92,10 +102,12 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
     fun wouldRefuse(resourceId: String, holder: Holder, serviceId: String): AcquireResult.Refused? =
         synchronized(lock) { refusal(resourceId, holder, serviceId) }
 
-    private fun refusal(resourceId: String, holder: Holder, serviceId: String): AcquireResult.Refused? {
-        if (unreported.isNotEmpty()) return AcquireResult.Refused(unconfirmed = true)
+    private fun refusal(resourceId: String, holder: Holder, serviceId: String, owner: HoldOwner? = null): AcquireResult.Refused? {
+        if (!complete) return AcquireResult.Refused(unconfirmed = true)
         val current = records.values.filter { it.hold.resourceId == resourceId }
-        if (current.any { !it.confirmed }) return AcquireResult.Refused(unconfirmed = true)
+        if (current.any { !it.confirmed || (owner != null && it.hold.serviceId == serviceId && it.hold.owner != owner) }) {
+            return AcquireResult.Refused(unconfirmed = true)
+        }
         val conflict = current.any { it.hold.serviceId != serviceId || it.hold.holder != holder || it.hold.state == HoldState.ACTIVE }
         return if (conflict) AcquireResult.Refused(unconfirmed = false) else null
     }
@@ -130,23 +142,48 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
      * A release reported after the terminal callback. The caller has checked that it came through the
      * Service's current binding. Only the owner of a hold can release it.
      */
-    fun onReleased(holdId: String, serviceId: String): Boolean = synchronized(lock) {
-        if (records[holdId]?.hold?.serviceId != serviceId) {
-            telemetry.event("hold_release_ignored", "hold" to holdId, "service" to serviceId)
+    fun onReleased(holdId: String, entry: CatalogEntry): Boolean = synchronized(lock) {
+        if (records[holdId]?.hold?.owner != HoldOwner(entry)) {
+            telemetry.event("hold_release_ignored", "hold" to holdId, "service" to entry.serviceId)
             return false
         }
         remove(holdId, "notified")
         true
     }
 
-    /** The holds of the Service can no longer be trusted. Returns false when it has none. */
-    fun markUnconfirmed(serviceId: String): Boolean = synchronized(lock) {
-        val affected = records.values.filter { it.hold.serviceId == serviceId }
+    /** Invalidate older snapshots and return the last change covered by this check. */
+    fun markUnconfirmed(owner: HoldOwner) = synchronized(lock) {
+        val affected = records.values.filter { it.hold.owner == owner && it.confirmed }
         for (record in affected) {
-            records[record.hold.holdId] =
-                Record(record.hold, record.generation, confirmed = false, record.dispatched, record.updatedNanos, record.change)
+            records[record.hold.holdId] = record.copy(confirmed = false, change = ++changes)
         }
-        affected.isNotEmpty()
+        changes
+    }
+
+    /** Only a Runtime-signed entry of the original package can confirm a pre-approval record. */
+    fun pinLegacy(owner: HoldOwner, entry: CatalogEntry): HoldOwner = synchronized(lock) {
+        if (owner.signerDigest != null || owner.serviceId != entry.serviceId || owner.packageName != entry.identity.packageName ||
+            entry.trust != ServiceTrust.SAME_SIGNER || entry.identity.signerDigest.isBlank()) return owner
+        val previous = records.filterValues { it.hold.owner == owner }
+        if (previous.isEmpty() && owner !in unreported) return owner
+        val pinned = HoldOwner(entry)
+        for ((id, record) in previous) {
+            records[id] = record.copy(hold = record.hold.copy(signerDigest = pinned.signerDigest))
+        }
+        val waiting = unreported.remove(owner)
+        if (waiting) unreported += pinned
+        try {
+            write()
+        } catch (error: IOException) {
+            records.putAll(previous)
+            if (waiting) {
+                unreported.remove(pinned)
+                unreported += owner
+            }
+            telemetry.failure("hold_record", error)
+            return owner
+        }
+        pinned
     }
 
     /** Marks the start of a check. Changes made after it win over the snapshot. */
@@ -158,60 +195,66 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
      * unknown one is only believed while the record is incomplete. The caller has made sure that the Service had
      * received every request dispatched before [since] when it took the snapshot.
      */
-    fun applySnapshot(serviceId: String, packageName: String, generation: Long, snapshot: ResourceSnapshot, since: Long) {
+    fun applySnapshot(entry: CatalogEntry, generation: Long, snapshot: ResourceSnapshot, since: Long) {
         require(snapshot.ready) { "only a ready snapshot can be applied" }
+        val owner = HoldOwner(entry)
         synchronized(lock) {
             val reported = snapshot.holds.orEmpty().filter { it.holdId != null }.associateBy { it.holdId }
-            for (record in records.values.filter { it.hold.serviceId == serviceId }) {
+            for (record in records.values.filter { it.hold.owner == owner }) {
                 val settled = record.dispatched && record.change <= since
                 if (settled && record.hold.holdId !in reported) remove(record.hold.holdId, "checked", persist = false)
             }
             for ((holdId, item) in reported) {
                 val known = records[holdId]
                 if (holdId in released || (known != null && known.change > since)) continue
-                val credible = if (known != null) known.hold.serviceId == serviceId else serviceId in unreported
+                val credible = if (known != null) known.hold.owner == owner else owner in unreported
                 if (!credible) continue
                 val state = wireValueOrNull<HoldState>(item.holdState)?.takeIf { it != HoldState.RELEASED } ?: HoldState.ACTIVE
                 val hold = known?.hold?.copy(state = state) ?: Hold(
                     holdId, item.resourceId ?: continue, Holder(item.callerId ?: continue, item.sessionId ?: continue),
-                    serviceId, packageName, state,
+                    owner.serviceId, owner.packageName, state, owner.signerDigest,
                 )
                 put(hold, generation, confirmed = true)
             }
-            reported(serviceId)
+            reported(owner)
         }
     }
 
     /** The process of the Service is gone for good. Its unconfirmed holds end, and it cannot bring them back. */
-    fun releaseLost(serviceId: String) = synchronized(lock) {
-        records.values.filter { it.hold.serviceId == serviceId && !it.confirmed }
+    fun releaseLost(owner: HoldOwner, since: Long) = synchronized(lock) {
+        records.values.filter { it.hold.owner == owner && !it.confirmed && it.change <= since }
             .forEach { remove(it.hold.holdId, "service_lost", persist = false) }
-        reported(serviceId)
+        reported(owner)
     }
 
-    /** Requires a report from each of [serviceIds] before anything is granted. */
-    fun requireReports(serviceIds: Collection<String>) = synchronized(lock) {
-        unreported += serviceIds
+    /** Pin the reporters before the first check. An interrupted recovery retains those identities. */
+    fun requireReports(entries: Collection<CatalogEntry>): Set<String> = synchronized(lock) {
+        if (store.initial.awaiting.isEmpty()) {
+            val known = records.values.mapTo(mutableSetOf()) { it.hold.owner }
+            unreported += known
+            val pinned = known.mapTo(mutableSetOf()) { it.serviceId }
+            entries.filter { it.serviceId !in pinned }.mapTo(unreported, ::HoldOwner)
+        }
         complete = unreported.isEmpty()
         save()
+        servicesToCheck()
     }
 
-    private fun reported(serviceId: String) {
-        if (unreported.remove(serviceId) && unreported.isEmpty()) complete = true
+    private fun reported(owner: HoldOwner) {
+        if (unreported.remove(owner) && unreported.isEmpty()) complete = true
         save()
     }
 
     fun holds(): List<Hold> = synchronized(lock) { records.values.map { it.hold } }
 
-    fun holdsOf(serviceId: String): List<Hold> = holds().filter { it.serviceId == serviceId }
-
-    fun needsCheck(serviceId: String): Boolean = synchronized(lock) {
-        serviceId in unreported || records.values.any { it.hold.serviceId == serviceId && !it.confirmed }
+    fun ownersOf(serviceId: String, uncertainOnly: Boolean = false): Set<HoldOwner> = synchronized(lock) {
+        val owners = unreported.filterTo(mutableSetOf()) { it.serviceId == serviceId }
+        records.values.filter { it.hold.serviceId == serviceId && (!uncertainOnly || !it.confirmed) }.mapTo(owners) { it.hold.owner }
     }
 
     /** Services whose answer is needed before the resource can be granted again. */
     fun servicesToCheck(): Set<String> = synchronized(lock) {
-        records.values.filter { !it.confirmed }.mapTo(unreported.toMutableSet()) { it.hold.serviceId }
+        records.values.filter { !it.confirmed }.mapTo(unreported.mapTo(mutableSetOf()) { it.serviceId }) { it.hold.serviceId }
     }
 
     /** Services with holds that have not changed for [millis]. */
@@ -222,13 +265,13 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
 
     fun describe(): List<String> = synchronized(lock) {
         records.values.map { "${it.hold.resourceId} ${it.hold.holdId} ${it.hold.serviceId} ${it.hold.state.wire} confirmed=${it.confirmed}" } +
-            unreported.map { "waiting for a report from $it" }
+            unreported.map { "waiting for a report from ${it.serviceId}" }
     }
 
     data class Status(val holds: List<Pair<Hold, Boolean>>, val awaitingReports: Set<String>)
 
     fun status(): Status = synchronized(lock) {
-        Status(records.values.map { it.hold to it.confirmed }, unreported.toSet())
+        Status(records.values.map { it.hold to it.confirmed }, unreported.mapTo(mutableSetOf()) { it.serviceId })
     }
 
     private fun put(hold: Hold, generation: Long?, confirmed: Boolean, dispatched: Boolean = true) {
@@ -254,7 +297,7 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
 
     private fun write() {
         val start = System.nanoTime()
-        store.save(records.values.map { it.hold }, complete)
+        store.save(records.values.map { it.hold }, complete, unreported.toSet())
         telemetry.time("hold_record_write", System.nanoTime() - start)
     }
 

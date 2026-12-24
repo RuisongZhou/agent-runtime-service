@@ -12,6 +12,8 @@ class SignerTrust(
     @Volatile
     private var certificates = managed
 
+    fun contains(digest: String) = digest in certificates
+
     fun matches(hasCertificate: (ByteArray) -> Boolean) = certificates.values.any(hasCertificate)
 
     fun reload(): Boolean {
