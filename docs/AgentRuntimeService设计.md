@@ -166,6 +166,12 @@ Service 发布版本、统一 Service 接口版本、单项能力版本和对外
 | C15 | `describe`、`getHealth` 和 `getResourceHolds` 必须只读内存。初始化应当快速完成，失败后自动重试。 | 首次绑定和这些方法都有时限，超时后该 Service 会被视为不可用 | 20、22 |
 | C16 | 同一对象最多登记一个重试或唤醒，触发时先确认还有工作。请求结束后立即释放队列位置、计时器和回调。 | 残留的重试和名额会在满负荷时挤掉正常请求 | 23、30 |
 
+**业务授权**
+
+| 编号 | 约束 | 原因 | 自查 |
+|---|---|---|---|
+| C17 | Service 必须按调用方校验可访问的对象和允许的操作，不能凭接入授权放开全部业务权限。 | Runtime 只决定智能体能用哪些 Service，业务权限由 Service 管理，见 §19 | 3、13 |
+
 ## 5. 接口设计
 
 ### 5.1 对上接口：客户端到平台
@@ -386,12 +392,34 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 | 设置 | 打开设置页、修改允许的设置 | Unary | 受保护的设置交由用户操作 |
 | 备忘录 | 读取、修改 | Unary | 写入携带预期版本，冲突时返回当前版本 |
 | 日历 | 查询、创建、修改、变更通知 | Unary、Job、Subscription | 需要系统确认时转到原生界面 |
+| 应用功能（规划） | 查询功能、查看用法、执行 | Unary | 按智能体和目标应用授权，见 §8.2 |
 
 ### 8.1 相机
 
 - **camera.open** 打开 Android 原生相机，成功表示启动请求已交给系统，随即释放界面占用，不返回照片。
 - **camera.capture** 请求用户在原生相机中拍摄，完成后返回照片的 ResourceRef，用户取消时返回取消结果。拍摄期间保持界面占用。
 - 预览画面始终留在原生相机界面，不经 Service、平台或虚拟机转发。
+
+### 8.2 应用功能（规划，尚未实现）
+
+调用路径为“智能体 → Runtime → 应用功能 Service → 系统 AppFunctions → 第三方应用”。应用功能 Service 持有系统调用权限。自研 Service 仍通过 §5.2 的 SPI（AIDL）接入。Harness 优先用 AppFunctions，只有确认应用未接入时才由已获授权的 PhoneUseService 操作界面，不能借此绕过拒绝或重做结果未知的操作。查询为空、包不可见、功能停用或登记延迟都不能证明应用未接入。
+
+**固定能力。** 应用功能 Service 只声明三项能力，分别查询有哪些功能、查看指定功能的参数和用法、执行指定功能。应用装卸只改变查询结果，Runtime 目录不变，两端都无需更新。逐项展开成工具需要 Runtime 支持动态能力，工具列表也会过长。
+
+**授权与确认**
+
+- 首次收到某个 `callerId` 的调用时，Service 将该智能体记为待授权。用户在 Service 自带的设置页按 `callerId` 勾选应用，默认全关，新装应用也不勾选。“Runtime 管理”只提供跳转入口。同一受信应用内共用 `callerId` 的智能体共用勾选项，分开授权须有各自的 `callerId`。重新配对或恢复接入按 §19 处理。
+- 授权记录包括 `callerId`、目标应用的包名和签名证书、获准的功能及其定义。卸载后清除该应用的授权。升级新增的功能，以及标识相同但参数或操作含义变化的功能，都要先标为待确认，不随原授权放开。
+- 查询和查看用法只返回已授权应用中已获准的功能，直接指定功能也要检查授权。发送、删除、支付等敏感操作由 Service 向用户逐次确认目标和参数，执行能力按 §7.3 声明 `system.ui`。交给系统执行前按 C4、C5 复核 Service 内的授权、应用身份、版本、功能定义和本次确认的内容。Runtime 撤权对已派发调用的影响见 §19。
+- 执行能力声明 `unsafe`。派发后超时不能推断未执行，按 §5.4 处理结果未知的情况，写操作不自动重试。
+
+**发现与登记。** 每次查询都以系统当前登记为准。查询和执行前核对安装状态、签名和版本，漏收广播时也按下表处理。安装广播和功能变化通知只触发复查，不能从安装包自行解析功能列表来绕过系统登记。接口版本见 §15.1。以下时间均为暂定值，实测后再定。
+
+| 情况 | Service 的处理 |
+|---|---|
+| 收到安装广播 | 按 §15.1 检查服务声明，匹配的应用先标为“登记中”。复查间隔从 0.5 秒、1 秒、2 秒逐步延长。约 1 分钟仍未查到，标为“登记未完成”，下次打开设置页或智能体查询时再查 |
+| 应用版本变化 | 标为“更新中”，暂停该应用的新调用。清单刷新后按授权恢复。功能未变时可能看不出刷新，最长等约 1 分钟，届时按系统当前登记恢复。仍无登记则标为“登记未完成”。登记可能仍是旧版时，不能只凭功能标识执行。定义或风险无法核实的功能保持待确认，核实并获准后才能执行 |
+| 查询已授权且正在重新登记的应用 | 在调用截止时间内最多等 1～2 秒，仍未就绪就返回“正在登记，稍后再试”，不能报成“没有这个功能” |
 
 ## 9. 已确认的设计决策
 
@@ -416,7 +444,9 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 | 同一连接上的请求按什么顺序处理 | 按到达顺序处理到登记为止，等待目录时也不越位，不保证执行和完成顺序 | §7.2、§13.4 |
 | 平台满负荷时如何处理请求 | 立即答复 `RESOURCE_EXHAUSTED`，不排队、不静默丢弃，不影响已排队的请求 | §7.2、§13.4 |
 | 断开或撤权后，已派发的工作由谁停止 | Service。平台停止订阅，不取消已派发的调用和长任务 | §4.5、§7.2 |
-| 新 Service 须满足哪些约束 | §4.5 的 C1 至 C16，评审时按编号核对 | §4.5 |
+| 新 Service 须满足哪些约束 | C1 至 C17，评审时按编号核对 | §4.5 |
+| 谁决定智能体能做什么 | Runtime 控制可用的 Service，各 Service 控制可访问的对象和允许的操作 | §4.5、§19 |
+| 第三方应用如何接入（规划） | 应用功能 Service 统一转接 AppFunctions，Runtime 目录只列该 Service 的三项固定能力 | §8.2、§15.1 |
 | Harness 未运行时的事件 | 平台不保存，也不启动虚拟机，恢复后重新订阅并读取当前状态 | §6.2 |
 
 # 第二部分 · 实现方案
@@ -712,6 +742,14 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 | 设置 | 用公开 Settings Intent 打开页面，写入限公开 API、权限及用户确认 |
 | 备忘录 | 通过应用开放接口读写，UI 仅适用于已授权的可见操作。写入带 expectedVersion |
 | 日历 | 通过 Calendar Provider 的授权接口或系统编辑 Intent，变更详情按授权重新读取 |
+| 应用功能（规划） | [AppFunctions](https://developer.android.com/ai/appfunctions) 适用于 Android 16（API 36）及以上，官方概览仍标为实验性预览 |
+
+**应用功能的版本与权限（规划）**
+
+- API 36 起，按 [AppFunctionService](https://developer.android.com/reference/android/app/appfunctions/AppFunctionService#SERVICE_INTERFACE) 的 Action `android.app.appfunctions.AppFunctionService` 和绑定权限 `BIND_APP_FUNCTION_SERVICE` 识别候选服务。声明不能证明功能已登记。
+- 系统 [AppFunctionManager](https://developer.android.com/reference/android/app/appfunctions/AppFunctionManager) 从 API 36 提供 `executeAppFunction`，从 API 37 才提供 `searchAppFunctions` 和 `observeAppFunctions`（`AppFunctionObserver`、`AppFunctionObservation`）。API 36 计划通过 [AndroidX 的 AppSearch 查询实现](https://android.googlesource.com/platform/frameworks/support/+/5ea3a810bcc930220d48736513fae71a73fc8cbe/appfunctions/appfunctions/src/main/java/androidx/appfunctions/AppFunctionManager.kt#729) 读取登记，安装广播后定时复查。API 37 起可另行订阅系统变化通知，收到后立即复查。
+- AOSP [Android 16 初版](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-16.0.0_r1/core/res/AndroidManifest.xml#8509) 的 `EXECUTE_APP_FUNCTIONS` 为 `internal|privileged`，普通安装无法取得。按特权应用预装时还要配置[特权权限白名单](https://source.android.com/docs/core/permissions/perms-allowlist)。该版[跨应用调用校验](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-16.0.0_r1/services/appfunctions/java/com/android/server/appfunctions/CallerValidatorImpl.java#76)未另查调用方白名单。
+- [Android 16 QPR2](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-qpr2-release/core/res/AndroidManifest.xml#8761) 启用 `app_function_access_api_enabled` 时，权限级别改为 `normal`。同时启用 `app_function_access_service_enabled` 时，[跨应用执行](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-qpr2-release/services/appfunctions/java/com/android/server/appfunctions/CallerValidatorImpl.java#163)还要检查访问授权，受设备白名单和用户决定约束。目标系统按 §21 核实。
 
 ### 15.2 相机
 
@@ -744,6 +782,8 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 - 统一 Action 只提供枚举入口。Runtime 按部署信任策略验证 Service 的发布身份、所属用户及组件声明，可采用平台信任的签名或受管签名策略，新增合规包无需更新包名列表。
 - Service 组件使用由受信宿主持有的签名级绑定权限，并在 SPI 边界核验约定的 Runtime 调用身份。Service 只接受 Runtime 转发的调用，仍须校验业务对象与操作权限。
 - Runtime 对发现、详情、调用和取消分别应用调用方授权，目录和诊断输出按调用方权限过滤。
+- Runtime 不维护 Service 内的应用名单和操作权限。以 §8.2 的规划为例，允许使用应用功能 Service 后，仍须单独勾选目标应用。
+- **Service 内授权的沿用（规划）。** 重新配对或恢复接入后，新的 `callerId` 默认须重新勾选。只有新旧来源在同一用户下均有经核实且相同的 `callerPackageName`（§12.1）时，才可提示用户核对并确认沿用。包名仅供提示，不能自动授权，也不能凭可能自报的名称沿用。沿用仅涉及用户确认的勾选项，不转移 C13 所列对象。
 - Runtime 根据 Android 本机调用身份或宿主管理的 Guest 连接确认 callerId。目前信任受控 Harness 分配的 sessionId。sessionId 与 projectId 只表明上下文，不能单独授予权限。
 - 其他应用里的 Agent 由用户按配对或整个应用授权，范围以 Service 为单位，对发现、健康查询、调用和取消同时生效。Runtime 为每次授权生成新的 callerId，不授予诊断权限。撤销或缩小范围后，新请求和尚未发出的事件立即停止，已派发的调用可以完成。之后重新允许，不恢复原来的订阅。请求进入 Runtime 时记下当时的授权代次，处理和派发时核对，停用期间收到的请求不会因为重新允许而执行。决定按顺序执行，前一项在所有连接上生效后才处理下一项。Runtime 只保存口令摘要，记录损坏或版本不明时按未授权处理。
 - 只有持有 `MANAGE_AGENTS` 的管理应用能通过 `IAgentAccess.restore` 恢复已撤销的授权。Runtime 按原编号查找撤销记录，沿用已核对的口令摘要、UID、名称和最后勾选的 Service，分配新的 callerId 和每项 Service 的授权代次。旧编号和同一口令的待处理申请同时失效。重新配对获批也会取代撤销记录。首次拒绝不产生可恢复记录。
@@ -769,6 +809,7 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 | 长任务与恢复 | Service 持久化任务后丢弃首次 accepted 回执。重启 Runtime，使用新请求编号和原幂等键重提，只产生一个任务并返回原 JobRef。同键不同参数返回冲突。 |
 | 组合与数据通道 | 组合能力部分完成时，调用方收到执行影响和业务结果。跨 VM 大文件引用与流量路径在目标设备验证 |
 | 记忆索引 | 使用现有数据验证索引可重建，结果按记录版本和访问范围校验 |
+| 应用功能授权（规划） | 用不同 `callerId` 验证列表、用法和直接执行均隔离，共用编号时勾选一致。重配或恢复后不自动沿用。目标包名相同但签名不同、确认期间撤销 Service 内授权均拒绝执行。敏感操作逐次确认，写入超时不重发 |
 
 - **请求顺序与取消。** 暂停目录刷新，在同一连接上依次发出调用和取消，恢复后确认调用被撤销且 Service 未收到。在等待期间撤销授权再重新允许，确认原请求被拒绝。
 - **满负荷。** 占满调用线程池后发送请求，确认每个请求都收到一次 `RESOURCE_EXHAUSTED`，已排队的请求全部完成，名额恢复后连接可正常使用。建立并关闭多个有等待请求的连接，确认没有残留的定时任务。
@@ -789,6 +830,7 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 3. **独立兼容升级**。保持 Runtime 进程，将 OCR 替换为兼容版本并加入能力，确认旧能力可调用、新能力经目录刷新出现。再移除该新增能力，旧缓存调用返回确定性不可用。分别验证通知路径与主动重新发现路径，并核对构建标识。
 4. **失效刷新与重建**。分别禁用、重新启用和卸载 OCR，检查目录、Schema、旧绑定和旧请求失效。忽略一次包变更事件，用全量重扫复核目录。单独重启 Runtime，确认重建目录和按需绑定，零 Service 时仍可服务。
 5. **故障隔离**。并行调用 OCR 与另一个 Service，分别使 OCR 在派发前及派发后不可用。核对确定性错误与结果未知、旧回调隔离、其他 Service 正常响应。分别验证不受信任包、重复 ID、损坏描述符和不兼容 SPI 不会进入路由，诊断可定位原因。
+6. **应用功能登记（规划）**。保持 Runtime 和应用功能 Service 不变，安装、升级和卸载第三方应用，核对 Runtime 目录不变。模拟漏收广播、延迟登记和升级前后清单相同，验证 §8.2 的等待上限、提示和恢复。新增功能延迟出现、同一标识的功能定义改变均须先确认，空结果不触发界面操作。
 
 ### 20.3 性能测量
 
@@ -813,6 +855,7 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 - 测量并发、转发、绑定等待、取消与超时开销，确定在途上限、报文和事件缓冲预算。
 - 确定占用核对时限和重试上限。验证释放通知与快照并发到达时的一致性，以及进程退出后等待 Service 恢复的时限。
 - 相机接入时验证前台启动、原生确认、输出 URI 授权与清理、ResourceRef 最小授权交接，以及相机 Activity 在 Service 退出后的状态核对。
+- 应用功能 Service 预装后，核对 §15.1 的权限实际授予情况、所需白名单和用户授权，验证能否发现并执行第三方应用的功能。检查包可见性、安装后能否自动查到登记、API 36 的 AndroidX 查询和 API 37 起的系统变化通知是否可用。实测安装、升级到登记可见的时延，确定 §8.2 的复查间隔和等待上限。
 - 验证 virtiofs、统一连接上的事件转发、订阅缺口与续接规则。确定引用有效期、回收规则及 MemoryService 索引滞后期间的读行为。
 
 ## 附录 A · 现有架构依据
