@@ -64,6 +64,7 @@ class CallRouter(
     private val events: EventHub,
     private val bindingOf: (CatalogEntry) -> ServiceBinding?,
     private val callingUid: () -> Int,
+    private val draining: (BoundService) -> Boolean,
 ) {
     val table = CallTable(config)
     private val ids = AtomicLong()
@@ -184,7 +185,7 @@ class CallRouter(
             }
             if (resource != null && holder != null) {
                 val acquired = try {
-                    holds.acquire(resource, holder, entry.serviceId, entry.identity.packageName, bound.generation)
+                    holds.acquire(resource, holder, entry.serviceId, entry.identity.packageName, entry.identity.signerDigest, bound.generation)
                 } catch (e: IOException) {
                     telemetry.failure("hold_acquire", e)
                     return refuse(invocation, ErrorCodes.INTERNAL, "the hold could not be recorded")
@@ -300,7 +301,7 @@ class CallRouter(
     /** Runs before the result is forwarded, so the caller never sees an answer with an outdated hold. */
     private fun updateHold(invocation: Invocation, bound: BoundService, holdState: String?) {
         val holdId = invocation.holdId ?: return
-        val current = bindingOf(bound.entry)?.isCurrent(bound.generation) == true
+        val current = bindingOf(bound.entry)?.isCurrent(bound.generation) == true || draining(bound)
         if (current && !holds.onTerminal(holdId, bound.generation, wireValueOrNull<HoldState>(holdState))) {
             telemetry.event("hold_state_missing", "invocation" to invocation.id, "hold" to holdId)
             reconciler.checkRoutine(bound.entry.serviceId)

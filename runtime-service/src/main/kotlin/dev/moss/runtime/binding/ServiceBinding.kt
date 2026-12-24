@@ -165,9 +165,14 @@ class ServiceBinding(
         }
         telemetry.event("binding_started", "service" to entry.serviceId, "generation" to current)
         val started = System.nanoTime()
+        if (!runCatching { isInstalled(entry) }.getOrDefault(false)) {
+            events.onOutdated(entry)
+            fail(current, "the installed package changed")
+            return
+        }
         val opened = binder.bind(entry, object : ServiceBinder.Listener {
             override fun onConnected(service: IAgentService, process: ServiceProcess) {
-                processes.onConnected(entry.serviceId, process)
+                processes.onConnected(entry, process)
                 verify(current, service, started)
             }
 
@@ -283,11 +288,11 @@ class ServiceBinding(
         fail(current, reason)
     }
 
-    fun health(callback: (SyncLane.Outcome<ServiceHealth>) -> Unit) {
+    fun health(allowed: () -> Boolean, callback: (SyncLane.Outcome<ServiceHealth>) -> Unit) {
         val current = boundOrNull()
         if (current == null) callback(SyncLane.Outcome.Failed("the Service is not bound"))
         else lane.submit({
-            check(isCurrent(current.generation))
+            check(isCurrent(current.generation) && allowed())
             current.service.health
         }) { outcome ->
             synchronized(lock) {

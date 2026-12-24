@@ -35,6 +35,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
 import org.junit.Test
 
+internal fun manage(block: (IAgentAccess) -> Unit) {
+    val remote = CompletableFuture<IAgentAccess>()
+    val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            remote.complete(IAgentAccess.Stub.asInterface(service))
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) = Unit
+    }
+    val intent = Intent().setClassName(RUNTIME, ContractNames.AGENT_ACCESS_COMPONENT)
+    try {
+        Device.context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        block(remote.get(10, TimeUnit.SECONDS))
+    } finally {
+        Device.context.unbindService(connection)
+    }
+}
+
+internal fun IAgentAccess.revision() = json(snapshot).text("serviceRevision")
+
 /** An agent in an ordinary app: this test app has the platform signature, but the socket only sees its UID. */
 class AgentAccessTest {
     private class Agent : AutoCloseable {
@@ -82,24 +102,6 @@ class AgentAccessTest {
         }
 
         override fun close() = socket.close()
-    }
-
-    private fun manage(block: (IAgentAccess) -> Unit) {
-        val remote = CompletableFuture<IAgentAccess>()
-        val connection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName, service: IBinder) {
-                remote.complete(IAgentAccess.Stub.asInterface(service))
-            }
-
-            override fun onServiceDisconnected(name: ComponentName) = Unit
-        }
-        val intent = Intent().setClassName(RUNTIME, ContractNames.AGENT_ACCESS_COMPONENT)
-        try {
-            Device.context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
-            block(remote.get(10, TimeUnit.SECONDS))
-        } finally {
-            Device.context.unbindService(connection)
-        }
     }
 
     private fun IAgentAccess.list(key: String) = json(snapshot).getValue(key).jsonArray.map { it.jsonObject }
@@ -190,15 +192,17 @@ class AgentAccessTest {
             val selected = arrayOf("fixture.alpha")
             fun fresh() = UUID.randomUUID().toString().replace("-", "").repeat(2)
             manage { access ->
+                fun trust(name: String, uid: Int, certificate: String, services: Array<String>) =
+                    access.editAgent(access.revision(), "trust", name, "", uid, certificate, services)
                 fun records() = access.list("agents") + access.list("revoked")
                 check(records().none { it.text("uid") == uid.toString() || it["packageName"]?.toString() == "\"$name\"" })
-                assertEquals("gone", access.trust(name, uid, "0".repeat(64), selected))
-                assertEquals("gone", access.trust("example.other", uid, fingerprint, selected))
-                assertEquals("gone", access.trust(name, Process.SHELL_UID, fingerprint, selected))
-                assertEquals("invalid", access.trust(name, uid, fingerprint, emptyArray()))
+                assertEquals("gone", trust(name, uid, "0".repeat(64), selected))
+                assertEquals("gone", trust("example.other", uid, fingerprint, selected))
+                assertEquals("gone", trust(name, Process.SHELL_UID, fingerprint, selected))
+                assertEquals("invalid", trust(name, uid, fingerprint, emptyArray()))
                 val first = fresh()
                 assertEquals("pending", Agent().use { it.present(first) }.text("status"))
-                assertEquals("done", access.trust(name, uid, fingerprint, selected))
+                assertEquals("done", trust(name, uid, fingerprint, selected))
                 fun current() = records().single { it.text("uid") == uid.toString() }
                 try {
                     val trusted = current()
@@ -220,11 +224,11 @@ class AgentAccessTest {
                         assertTrue(agent.ended())
                     }
                     assertEquals("revoked", Agent().use { it.present(fresh()) }.text("status"))
-                    assertEquals("gone", access.trust(name, uid, fingerprint, selected))
+                    assertEquals("gone", trust(name, uid, fingerprint, selected))
                     assertEquals("done", access.restore(id))
                     assertTrue(id != current().text("id"))
                     assertEquals("allowed", Agent().use { it.present(fresh()) }.text("status"))
-                    assertEquals("done", access.change(current().text("id"), arrayOf("fixture.beta")))
+                    assertEquals("done", access.editAgent(access.revision(), "change", current().text("id"), "", -1, "", arrayOf("fixture.beta")))
                     assertEquals("[\"fixture.beta\"]", current().getValue("services").toString())
                 } finally {
                     assertEquals("done", access.removeTrust(current().text("id")))
@@ -254,8 +258,8 @@ class AgentAccessTest {
                 val request = access.list("requests").single { it.text("code") == code }
                 val id = request.text("id")
                 assertEquals(Process.myUid().toString(), request.text("uid"))
-                assertEquals("invalid", access.allow(id, code, arrayOf("fixture.unknown")))
-                assertEquals("done", access.allow(id, code, arrayOf("fixture.alpha")))
+                assertEquals("invalid", access.editAgent(access.revision(), "allow", id, code, -1, "", arrayOf("fixture.unknown")))
+                assertEquals("done", access.editAgent(access.revision(), "allow", id, code, -1, "", arrayOf("fixture.alpha")))
                 var current = id
                 try {
                     Agent().use { agent ->
@@ -291,7 +295,7 @@ class AgentAccessTest {
                         assertEquals("allowed", agent.expect(Frames.PAIR_RESULT).text("status"))
                         val services = agent.hello().request("discover", """"detail":"summary"""").getValue("result").jsonObject.getValue("services").jsonArray
                         assertEquals(listOf("fixture.alpha"), services.map { it.jsonObject.text("serviceId") })
-                        assertEquals("done", access.change(current, arrayOf("fixture.beta")))
+                        assertEquals("done", access.editAgent(access.revision(), "change", current, "", -1, "", arrayOf("fixture.beta")))
                     }
                 } finally {
                     access.revoke(current)

@@ -1,0 +1,339 @@
+package dev.moss.runtime
+
+import dev.moss.runtime.catalog.Candidate
+import dev.moss.runtime.catalog.ComponentIdentity
+import dev.moss.runtime.catalog.PackageScanner
+import dev.moss.runtime.catalog.ServiceApprovals
+import dev.moss.runtime.catalog.ServiceTrust
+import dev.moss.runtime.catalog.owner
+import dev.moss.runtime.contract.BoundedJson
+import dev.moss.runtime.contract.Operation
+import dev.moss.runtime.contract.sha256
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Caller
+import dev.moss.runtime.policy.Pairings
+import java.io.Closeable
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class ServiceApprovalsTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val telemetry = Telemetry { _, _ -> }
+    private val agents get() = File(folder.root, "agents.json")
+    private val records get() = File(folder.root, "services.json")
+    private val base = FakeService("base", capability("read"))
+    private val first = thirdParty("pkg.first")
+    private val second = thirdParty("pkg.second")
+    private fun thirdParty(name: String) = FakeService("ocr", capability("read"), packageName = name).apply {
+        trust = ServiceTrust.USER
+        signer = secret(2)
+    }
+
+    private fun policy() = Pairings(agents, telemetry, serviceFile = records)
+    private fun Pairings.seed(vararg services: String): Caller {
+        val code = present(10001, secret(5), "Sample", false, stream = Closeable {}).code!!
+        val id = requests().single().id()
+        assertEquals(Pairings.Outcome.DONE, allow(id, code, services.toSet(), services.toSet()))
+        return Caller(id, Caller.Kind.AGENT, false)
+    }
+
+    private inner class Run(val policy: Pairings, vararg apps: FakeService) : AutoCloseable {
+        val harness = Harness(*apps, policy = policy)
+        val catalog = harness.core.catalog
+        init {
+            policy.onChange = harness.core::policyChanged
+            catalog.manage { Unit }
+        }
+        fun decide(app: FakeService, action: String, vararg ids: String, revision: String? = null) = catalog.manage {
+            val entry = app.entry()
+            decide(revision ?: approvals.revision, ServiceApprovals.Decision(action, entry.owner, entry.identity.uid, ids.toSet()), policy)
+        }
+        fun visible() = catalog.manage { snapshot.entries.keys }
+        fun selected() = policy.agents().single().getValue("services").toString()
+        override fun close() = harness.close()
+    }
+
+    @Test
+    fun anInterruptedMigrationNeverReinterpretsAnAbsentOwnerOrAcceptsDecisions() {
+        val caller = Pairings(agents, telemetry).seed("base", "ocr", "missing")
+        val configured = thirdParty("pkg.configured").apply { trust = ServiceTrust.CONFIGURED }
+        val block = File(agents.path + ".tmp").apply { mkdir() }
+        Run(policy(), base, configured).use { run ->
+            assertTrue(run.visible().isEmpty())
+            val before = records.readText()
+            assertEquals("failed", run.decide(configured, "remove"))
+            assertEquals("failed", run.decide(base, "disable"))
+            assertEquals(before, records.readText())
+        }
+        block.delete()
+        Run(policy(), base, configured, FakeService("ocr", capability("read")), FakeService("missing", capability("read"))).use { run ->
+            assertEquals("[\"base\"]", run.selected())
+            assertFalse(run.policy.allows(caller, Operation.CALL, configured.entry(), null))
+            assertEquals(configured.entry(), run.catalog.snapshot.entries["ocr"])
+        }
+    }
+
+    @Test
+    fun removingAnAutomaticallyEnabledApplicationStillEndsSubscriptionsAndQueuedCalls() {
+        Run(policy(), base).use { run ->
+            val client = run.harness.local()
+            val request = client.call("base", "read")
+            base.next().subscribe("changes")
+            assertEquals("ok", client.answer(request).status())
+            val gate = CountDownLatch(1)
+            client.connection.lane.execute { gate.await(5, TimeUnit.SECONDS) }
+            val queued = client.call("base", "read")
+            assertEquals("done", run.decide(base, "remove"))
+            gate.countDown()
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(queued).code())
+            assertTrue(client.channel.closedSubscriptions.poll(2, TimeUnit.SECONDS) != null)
+            assertEquals(setOf("base"), run.visible())
+            assertEquals(1, base.invokeCount.get())
+        }
+    }
+
+    @Test
+    fun queuedHealthDoesNotUseTheDrainingBinding() {
+        Run(policy(), base).use { run ->
+            val client = run.harness.local()
+            val work = client.call("base", "read")
+            val active = base.next()
+            val count = AtomicInteger()
+            val gate = CountDownLatch(1)
+            base.onHealth = { count.incrementAndGet(); gate.await(3, TimeUnit.SECONDS) }
+            fun health() = client.send(Operation.GET_HEALTH, fields = """{"serviceId":"base"}""")
+            val firstCheck = health()
+            eventually("first check dispatched") { count.get() == 1 }
+            val queued = health()
+            client.settle()
+            assertEquals("done", run.decide(base, "disable"))
+            gate.countDown()
+            client.answer(firstCheck)
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(queued).code())
+            assertEquals(1, count.get())
+            active.complete()
+            assertEquals("ok", client.answer(work).status())
+        }
+    }
+
+    @Test
+    fun oneApprovalCoversTheWholePackageWithoutDisplacingExistingServicesAtTheLimit() {
+        val scanner = object : PackageScanner {
+            override fun scanAll() = emptyList<Candidate>()
+            override fun scanPackage(packageName: String) = scanAll()
+            override fun isInstalled(packageName: String) = true
+            override fun isCurrent(identity: ComponentIdentity) = true
+        }
+        val approvals = ServiceApprovals(scanner, policy(), telemetry)
+        val original = first.entry()
+        val entries = (1..512).map { index ->
+            original.copy(identity = original.identity.copy(className = "Component$index"),
+                declaration = original.declaration.copy(serviceId = "id$index"))
+        } + second.entry()
+        fun allow(app: FakeService) = ServiceApprovals.Decision("allow", app.entry().owner, app.entry().identity.uid, emptySet())
+        assertEquals("done", approvals.update(entries, mutableListOf(), null))
+        assertTrue(approvals.entries().isEmpty())
+        assertEquals("done", approvals.update(entries, mutableListOf(), allow(first)))
+        assertEquals(512, approvals.entries().size)
+        assertEquals("full", approvals.update(entries, mutableListOf(), allow(second)))
+        val restored = ServiceApprovals(scanner, policy(), telemetry)
+        assertEquals("done", restored.update(entries, mutableListOf(), null))
+        assertEquals(approvals.entries(), restored.entries())
+    }
+
+    @Test
+    fun aTerminalReleaseWhileDisabledIsStillAuthoritativeForItsGeneration() {
+        val exclusive = FakeService("exclusive", capability("open", exclusive = true))
+        val other = FakeService("other", capability("open", exclusive = true))
+        Run(policy(), exclusive, other).use { run ->
+            val client = run.harness.local()
+            val request = client.call("exclusive", "open")
+            val work = exclusive.next()
+            assertEquals("done", run.decide(exclusive, "disable"))
+            val blocked = client.answer(client.call("other", "open"))
+            assertTrue(blocked.code() in setOf("RESOURCE_BUSY", "RESOURCE_UNCONFIRMED"))
+            work.complete(hold = "released")
+            assertEquals("ok", client.answer(request).status())
+            val now = client.call("other", "open")
+            other.next().complete(hold = "released")
+            assertEquals("ok", client.answer(now).status())
+        }
+    }
+
+    @Test
+    fun thePackageLimitDoesNotDisplaceExistingOwners() {
+        val automatic = (1..128).map { FakeService("s$it", capability("read")) }.toTypedArray()
+        Run(policy(), *automatic, first).use { run ->
+            assertEquals(128, run.visible().size)
+            assertEquals("full", run.decide(first, "allow"))
+            assertEquals(128, run.visible().size)
+        }
+    }
+
+    @Test
+    fun migrationPinsOnlyUnambiguousInstalledServicesBeforeConsideringOtherPackages() {
+        val caller = Pairings(agents, telemetry).seed("base", "absent")
+        val collision = FakeService("base", capability("read"), packageName = "aaa").apply { trust = ServiceTrust.USER }
+        Run(policy(), collision, base).use { run ->
+            assertEquals(base.entry(), run.catalog.snapshot.entries["base"])
+            assertEquals("[\"base\"]", run.selected())
+            assertEquals("done", run.decide(collision, "allow"))
+            val client = TestClient(run.harness, caller)
+            val request = client.call("base", "read")
+            base.next().complete()
+            assertEquals("ok", client.answer(request).status())
+            assertEquals(0, collision.binds.get())
+        }
+        Run(policy(), FakeService("absent", capability("read")), collision).use { run ->
+            assertEquals(setOf("absent"), run.visible())
+            assertEquals("[\"base\"]", run.selected())
+            assertFalse(run.policy.allows(caller, Operation.CALL, collision.entry(), null))
+        }
+    }
+
+    @Test
+    fun uninstallReservesTheIdButRemovalClearsEvenRestorableSelections() {
+        val caller = Pairings(agents, telemetry).seed("base")
+        Run(policy(), base, first, second).use { run ->
+            assertEquals(setOf("base"), run.visible())
+            assertEquals("done", run.decide(first, "allow", caller.callerId))
+            assertEquals("done", run.decide(second, "allow"))
+            assertEquals(first.entry(), run.catalog.snapshot.entries["ocr"])
+            run.harness.uninstall(first)
+            assertEquals(setOf("base"), run.visible())
+            assertFalse(run.policy.allows(caller, Operation.CALL, second.entry(), null))
+        }
+        Run(policy(), base, first, second).use { run ->
+            assertEquals(first.entry(), run.catalog.snapshot.entries["ocr"])
+            assertTrue(run.policy.allows(caller, Operation.CALL, first.entry(), null))
+            assertEquals(Pairings.Outcome.DONE, run.policy.revoke(caller.callerId))
+            assertEquals("done", run.decide(first, "remove"))
+            assertEquals(second.entry(), run.catalog.snapshot.entries["ocr"])
+            assertEquals(Pairings.Outcome.DONE, run.policy.restore(caller.callerId))
+            assertEquals("[\"base\"]", run.selected())
+        }
+    }
+
+    @Test
+    fun confirmationDoesNotFollowAReplacementEvenBeforeTheBroadcast() {
+        Run(policy(), first).use { run ->
+            val revision = run.catalog.approvals.revision
+            val replacement = thirdParty(first.packageName).apply { signer = secret(3) }
+            run.harness.installed[first.packageName] = replacement
+            assertEquals("gone", run.decide(first, "allow", revision = revision))
+            assertTrue(run.visible().isEmpty())
+            assertEquals("gone", run.decide(replacement, "allow", revision = revision))
+            assertEquals(0, replacement.binds.get())
+        }
+    }
+
+    @Test
+    fun sameSignerUpdateKeepsGrantsButNewCertificateMustBeApprovedAndSelectedAgain() {
+        val caller = Pairings(agents, telemetry).seed("base")
+        Run(policy(), base, first).use { run ->
+            assertEquals("done", run.decide(first, "allow", caller.callerId))
+            val updated = FakeService("ocr", capability("extra"), packageName = first.packageName).apply {
+                trust = ServiceTrust.USER
+                signer = first.signer
+                versionCode++
+            }
+            run.harness.install(updated)
+            run.visible()
+            assertEquals(updated.entry(), run.catalog.snapshot.entries["ocr"])
+            val permit = run.policy.permit(caller)
+            assertTrue(permit.allows(Operation.CALL, updated.entry(), null))
+            updated.signer = secret(8)
+            run.harness.install(updated)
+            assertEquals(setOf("base"), run.visible())
+            assertEquals("[\"base\"]", run.selected())
+            assertEquals("done", run.decide(updated, "allow"))
+            assertEquals(updated.entry(), run.catalog.snapshot.entries["ocr"])
+            assertFalse(run.policy.allows(caller, Operation.CALL, updated.entry(), null))
+            assertFalse(permit.allows(Operation.CALL, updated.entry(), null))
+        }
+    }
+
+    @Test
+    fun aStoppedServiceCanFinishButOldRequestsCannotStartAfterReactivation() {
+        Run(policy(), first).use { run ->
+            val client = run.harness.local()
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("ocr", "read")).code())
+            assertEquals(0, first.binds.get())
+            assertEquals("done", run.decide(first, "allow"))
+            val work = client.call("ocr", "read")
+            val pending = first.next()
+            val gate = CountDownLatch(1)
+            client.connection.lane.execute { gate.await(5, TimeUnit.SECONDS) }
+            val before = client.call("ocr", "read")
+            assertEquals("done", run.decide(first, "disable"))
+            pending.complete()
+            assertEquals("ok", client.answer(work).status())
+            val during = client.call("ocr", "read")
+            assertEquals("done", run.decide(first, "enable"))
+            gate.countDown()
+            for (id in listOf(before, during)) assertEquals("CAPABILITY_UNAVAILABLE", client.answer(id).code())
+            assertEquals(1, first.invokeCount.get())
+        }
+    }
+
+    @Test
+    fun laterFileFailureCannotGrantAnAgentOrReleaseAnId() {
+        val caller = Pairings(agents, telemetry).seed("base")
+        Run(policy(), base, first).use { run ->
+            val block = File(agents.path + ".tmp").apply { mkdir() }
+            assertEquals("partial", run.decide(first, "allow", caller.callerId))
+            assertEquals("[\"base\"]", run.selected())
+            assertTrue("ocr" in run.visible())
+            block.delete()
+            assertEquals(Pairings.Outcome.DONE, run.policy.change(caller.callerId, run.visible(), run.visible()))
+            block.mkdir()
+            assertEquals("failed", run.decide(first, "remove"))
+            block.delete()
+        }
+        Run(policy(), base, second).use { run ->
+            assertEquals("done", run.decide(second, "allow"))
+            assertEquals(setOf("base"), run.visible())
+            assertFalse(run.policy.allows(caller, Operation.CALL, second.entry(), null))
+        }
+    }
+
+    @Test
+    fun failedEnablesAndCorruptOrUnknownRecordsNeverResurrectAnApproval() {
+        Run(policy(), first).use { run ->
+            assertEquals("done", run.decide(first, "allow"))
+            assertEquals("done", run.decide(first, "disable"))
+            val block = File(records.path + ".tmp").apply { mkdir() }
+            assertEquals("failed", run.decide(first, "enable"))
+            block.delete()
+        }
+        Run(policy(), first).use { run ->
+            assertTrue(run.visible().isEmpty())
+            assertEquals("done", run.decide(first, "enable"))
+        }
+        val record = BoundedJson.parseObject(records.readBytes()).getValue("record").jsonObject
+        val later = JsonObject(record + ("version" to JsonPrimitive(99)))
+        records.writeText(buildJsonObject {
+            put("record", later)
+            put("sha256", sha256(BoundedJson.canonical(later)))
+        }.toString())
+        Run(policy(), first).use { run ->
+            assertTrue(run.visible().isEmpty())
+            assertEquals("done", run.decide(first, "allow"))
+        }
+        records.writeText("{")
+        Run(policy(), first).use { assertTrue(it.visible().isEmpty()) }
+    }
+}

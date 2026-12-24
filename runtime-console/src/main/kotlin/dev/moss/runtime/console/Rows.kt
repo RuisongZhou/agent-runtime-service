@@ -8,12 +8,13 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 
 /** The [key] stays the same while the text of a row changes. */
 internal data class Row(val title: String, val detail: String = "", val warning: Boolean = false, val key: String = title)
 
-internal fun JsonObject.value(key: String) = (get(key) as? JsonPrimitive)?.content
+internal fun JsonObject.value(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
 internal fun JsonObject.number(key: String) = (get(key) as? JsonPrimitive)?.longOrNull
 private fun JsonObject.flag(key: String) = (get(key) as? JsonPrimitive)?.booleanOrNull
 private fun JsonObject.rows(key: String) = (get(key) as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
@@ -44,8 +45,8 @@ private fun MutableList<Row>.omitted(snapshot: JsonObject, key: String, label: S
 }
 
 private val issueTitles = mapOf(
-    "UNTRUSTED" to "签名不受信任", "PERMISSION_MISMATCH" to "绑定权限不符", "INVALID_DESCRIPTOR" to "描述文件无效",
-    "UNSUPPORTED_SPI" to "接口版本不兼容", "DUPLICATE_SERVICE_ID" to "服务标识重复", "UNKNOWN_RESOURCE" to "资源未注册",
+    "UNTRUSTED" to "服务未启用", "PERMISSION_MISMATCH" to "绑定权限不符", "INVALID_DESCRIPTOR" to "描述文件无效",
+    "UNSUPPORTED_SPI" to "接口版本不兼容", "DUPLICATE_SERVICE_ID" to "标识已被占用", "UNKNOWN_RESOURCE" to "资源未注册",
     "CONTRACT_CONFLICT" to "实际能力与声明不符",
 )
 
@@ -84,8 +85,9 @@ internal fun catalogRows(snapshot: JsonObject) = buildList {
     for (issue in snapshot.rows("issues")) {
         val code = issue.value("code")
         val label = issue.value("serviceId") ?: issue.value("packageName")
+        val reason = issue.value("reason")?.takeUnless { it == "not enabled" || it == "the Service ID is occupied" }
         val details = listOfNotNull(issue.value("packageName")?.takeUnless { it == label }, issue.value("capabilityId"),
-            issueTitles[code] ?: code, issue.value("reason")).joinToString(" · ")
+            issueTitles[code] ?: code, reason).joinToString(" · ")
         val key = listOf("packageName", "serviceId", "capabilityId", "code").joinToString(":") { issue.value(it).orEmpty() }
         add(Row("未接入  $label", details, true, "issue:$key"))
     }

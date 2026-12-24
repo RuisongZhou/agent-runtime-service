@@ -2,11 +2,20 @@ package dev.moss.runtime
 
 import android.os.DeadObjectException
 import dev.moss.runtime.binding.ServiceProcesses
+import dev.moss.runtime.catalog.ServiceApprovals
+import dev.moss.runtime.catalog.ServiceTrust
+import dev.moss.runtime.catalog.owner
 import dev.moss.runtime.contract.HoldState
+import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.Pairings
+import dev.moss.runtime.resource.AcquireResult
 import dev.moss.runtime.resource.FileHoldStore
 import dev.moss.runtime.resource.Hold
+import dev.moss.runtime.resource.HoldOwner
+import dev.moss.runtime.resource.HoldRegistry
 import dev.moss.runtime.resource.Holder
 import dev.moss.runtime.spi.ResourceSnapshot
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -240,7 +249,203 @@ class HoldTest {
     }
 
     private fun stored(service: FakeService, session: String = "a") =
-        Hold("hold-old", UI, Holder("guest:vm", session), service.serviceId, service.packageName, HoldState.ACTIVE)
+        Hold("hold-old", UI, Holder("guest:vm", session), service.serviceId, service.packageName, HoldState.ACTIVE, service.signer)
+
+    private val telemetry = Telemetry { _, _ -> }
+
+    @Test
+    fun stoppingWhileAnActionRunsDoesNotLetTheNextOwnerFreeIt() {
+        val policy = Pairings(folder.root.resolve("agents.json"), telemetry, serviceFile = folder.root.resolve("services.json"))
+        first.trust = ServiceTrust.USER
+        val replacement = FakeService("first", capability("read"), packageName = "other.app").apply {
+            trust = ServiceTrust.USER
+            signer = secret(2)
+        }
+        Harness(first, replacement, second, config = patient, policy = policy).use { harness ->
+            fun change(app: FakeService, action: String) = harness.core.catalog.manage {
+                val entry = app.entry()
+                assertEquals("done", decide(approvals.revision, ServiceApprovals.Decision(action, entry.owner, entry.identity.uid, emptySet()), policy))
+            }
+            change(first, "allow")
+            change(replacement, "allow")
+            val client = harness.guest()
+            val request = client.call("first", "act", session = "a")
+            val pending = first.next()
+            val original = harness.store.saved.single()
+            change(first, "disable")
+            eventually("the stopped owner is unavailable") { harness.core.dump().contains("suspended first") }
+            assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+            assertEquals(0, first.unbinds.get())
+            pending.complete(hold = "active")
+            assertEquals("ok", client.answer(request).status())
+            eventually("the call has settled") { first.unbinds.get() == 1 }
+            change(first, "remove")
+            assertEquals(0, replacement.binds.get())
+            val read = client.call("first", "read")
+            replacement.next().complete()
+            assertEquals("ok", client.answer(read).status())
+            replacement.control!!.onResourceReleased(original.holdId)
+            eventually("a foreign release is ignored") { harness.core.dump().contains("hold_release_ignored") }
+            harness.uninstall(first, processEnds = false)
+            assertEquals("RESOURCE_UNCONFIRMED", client.outcome("second", "b").code())
+            assertEquals(listOf(original), harness.store.saved)
+            first.endProcess()
+            eventually("only the original process needed to end") { harness.store.saved.isEmpty() }
+            assertTrue(obtains(client, second))
+        }
+    }
+
+    @Test
+    fun anUnwritableOwnerRecordCannotGrantAnAction() {
+        val file = folder.root.resolve("holds.json")
+        FileHoldStore(file, "boot").save(emptyList(), complete = true)
+        val registry = HoldRegistry(FileHoldStore(file, "boot"), telemetry)
+        assertTrue(folder.root.resolve("holds.json.tmp").mkdir())
+        val result = runCatching { registry.acquire(UI, Holder("guest:vm", "a"), first.serviceId, first.packageName, first.signer, 1) }
+        assertTrue(result.exceptionOrNull() is IOException)
+        assertTrue(registry.holds().isEmpty())
+        assertTrue(FileHoldStore(file, "boot").initial.holds.isEmpty())
+    }
+
+    @Test
+    fun lateEvidenceCannotUndoAStopOrFreeANewerHold() {
+        val registry = HoldRegistry(MemoryHoldStore(), telemetry)
+        val owner = HoldOwner(first.entry())
+        fun acquire(generation: Long): String {
+            val result = registry.acquire(UI, Holder("guest:vm", "a"), first.serviceId, first.packageName, first.signer, generation)
+            return (result as AcquireResult.Granted).holdId.also(registry::onDispatched)
+        }
+        val old = acquire(1)
+        val snapshot = registry.beginCheck()
+        val stopped = registry.markUnconfirmed(owner)
+        registry.applySnapshot(first.entry(), 1, readySnapshot(), snapshot)
+        assertEquals(false, registry.status().holds.single().second)
+        assertTrue(registry.onTerminal(old, 1, HoldState.RELEASED))
+        val next = acquire(2)
+        registry.markUnconfirmed(owner)
+        registry.releaseLost(owner, stopped)
+        assertEquals(next, registry.holds().single().holdId)
+    }
+
+    @Test
+    fun aNewOwnerCannotContinueAReservationOrSettleItWithASnapshotOrNotification() {
+        val registry = HoldRegistry(MemoryHoldStore(), telemetry)
+        val holder = Holder("guest:vm", "a")
+        val granted = registry.acquire(UI, holder, first.serviceId, first.packageName, first.signer, 1) as AcquireResult.Granted
+        registry.onDispatched(granted.holdId)
+        registry.onTerminal(granted.holdId, 1, HoldState.RESERVED)
+        val reserved = registry.holds().single()
+        val entry = first.entry()
+        for (identity in listOf(entry.identity.copy(packageName = "other.app"), entry.identity.copy(signerDigest = secret(2)))) {
+            val other = entry.copy(identity = identity)
+            assertEquals(AcquireResult.Refused(true), registry.acquire(UI, holder, first.serviceId, identity.packageName, identity.signerDigest, 2))
+            assertFalse(registry.onReleased(granted.holdId, other))
+            registry.applySnapshot(other, 2, readySnapshot(), registry.beginCheck())
+            val forged = dev.moss.runtime.spi.ResourceHold().apply { holdId = granted.holdId; holdState = "active" }
+            registry.applySnapshot(other, 2, readySnapshot(forged), registry.beginCheck())
+            registry.onTerminal(granted.holdId, 2, HoldState.RELEASED)
+            assertEquals(listOf(reserved to true), registry.status().holds)
+        }
+        first.versionCode++
+        assertTrue(registry.onReleased(granted.holdId, first.entry()))
+    }
+
+    @Test
+    fun aRuntimeRestartNeverAsksTheReplacementSignerToCheckThePreviousHold() {
+        val file = folder.root.resolve("holds.json")
+        val old = stored(first)
+        FileHoldStore(file, "boot").save(listOf(old), complete = true)
+        first.signer = secret(2)
+        val store = MemoryHoldStore(FileHoldStore(file, "boot").initial.holds)
+        val snapshots = AtomicInteger()
+        first.snapshot = { snapshots.incrementAndGet(); readySnapshot() }
+        Harness(first, second, config = patient, store = store).use { harness ->
+            val client = harness.guest()
+            eventually("the previous signer cannot be reached") { harness.core.dump().contains("suspended first") }
+            assertEquals(0, first.binds.get())
+            assertEquals("RESOURCE_UNCONFIRMED", client.outcome("first", "a").code())
+            val read = client.call("first", "read")
+            first.next().complete()
+            assertEquals("ok", client.answer(read).status())
+            first.control!!.onResourceReleased(old.holdId)
+            eventually("a release from the replacement is rejected") { harness.core.dump().contains("hold_release_ignored") }
+            assertEquals(0, snapshots.get())
+            assertEquals(listOf(old), store.saved)
+            harness.uninstall(first)
+            eventually("the package is gone") { store.saved.isEmpty() }
+            assertTrue(obtains(client, second))
+        }
+    }
+
+    @Test
+    fun anUninstalledPackageAfterARestartNeedsNoAnswerFromTheNewPackage() {
+        val replacement = FakeService("first", capability("act", exclusive = true), packageName = "other.app")
+        Harness(replacement, config = patient, store = MemoryHoldStore(listOf(stored(first)))).use { harness ->
+            eventually("the original package is gone") { harness.store.saved.isEmpty() }
+            assertEquals(0, replacement.binds.get())
+            assertTrue(obtains(harness.guest(), replacement))
+        }
+    }
+
+    @Test
+    fun anInterruptedRecoveryStillRequiresTheOriginalReporter() {
+        val file = folder.root.resolve("holds.json")
+        val original = first.entry()
+        val registry = HoldRegistry(FileHoldStore(file, "boot"), telemetry)
+        registry.requireReports(listOf(original, second.entry()))
+        registry.applySnapshot(second.entry(), 1, readySnapshot(), registry.beginCheck())
+        first.signer = secret(2)
+        val restarted = HoldRegistry(FileHoldStore(file, "boot"), telemetry)
+        assertEquals(setOf("first"), restarted.requireReports(listOf(first.entry(), second.entry())))
+        restarted.applySnapshot(first.entry(), 2, readySnapshot(), restarted.beginCheck())
+        assertEquals(setOf(HoldOwner(original)), restarted.ownersOf("first"))
+        assertEquals(AcquireResult.Refused(true), restarted.wouldRefuse(UI, Holder("guest:vm", "a"), "second"))
+        assertTrue(FileHoldStore(file, "boot").initial.lost)
+        restarted.applySnapshot(original, 3, readySnapshot(), restarted.beginCheck())
+        assertFalse(FileHoldStore(file, "boot").initial.lost)
+    }
+
+    @Test
+    fun aLegacyRecordOnlyAcceptsTheOriginalPackageSignedByTheRuntime() {
+        val file = folder.root.resolve("holds.json")
+        val legacy = stored(first).copy(signerDigest = null)
+        FileHoldStore(file, "boot").save(listOf(legacy), complete = true)
+        assertFalse(file.readText().contains("signerDigest"))
+        val registry = HoldRegistry(FileHoldStore(file, "boot"), telemetry)
+        val entry = first.entry()
+        for (other in listOf(entry.copy(trust = ServiceTrust.USER), entry.copy(trust = ServiceTrust.CONFIGURED),
+            entry.copy(identity = entry.identity.copy(packageName = "other.app")))) {
+            assertEquals(legacy.owner, registry.pinLegacy(legacy.owner, other))
+            registry.applySnapshot(other, 1, readySnapshot(), registry.beginCheck())
+            assertFalse(registry.onReleased(legacy.holdId, other))
+            assertEquals(listOf(legacy), registry.holds())
+        }
+        val blocker = folder.root.resolve("holds.json.tmp")
+        assertTrue(blocker.mkdir())
+        assertEquals(legacy.owner, registry.pinLegacy(legacy.owner, entry))
+        assertEquals(listOf(legacy), registry.holds())
+        assertTrue(blocker.delete())
+        assertEquals(HoldOwner(entry), registry.pinLegacy(legacy.owner, entry))
+        assertEquals(listOf(stored(first)), FileHoldStore(file, "boot").initial.holds)
+        registry.applySnapshot(entry, 2, readySnapshot(), registry.beginCheck())
+        assertTrue(registry.holds().isEmpty())
+    }
+
+    @Test
+    fun aLegacyRecordDoesNotCauseABindToAConfiguredSigner() {
+        first.trust = ServiceTrust.CONFIGURED
+        val legacy = stored(first).copy(signerDigest = null)
+        Harness(first, store = MemoryHoldStore(listOf(legacy))).use { harness ->
+            eventually("no verified signer for the legacy hold") { harness.core.dump().contains("suspended first") }
+            assertEquals(0, first.binds.get())
+            assertEquals(listOf(legacy), harness.store.saved)
+        }
+        first.trust = ServiceTrust.SAME_SIGNER
+        Harness(first, store = MemoryHoldStore(listOf(legacy))).use { harness ->
+            eventually("the Runtime-signed Service confirmed the release") { harness.store.saved.isEmpty() }
+            assertEquals(1, first.binds.get())
+        }
+    }
 
     @Test
     fun aRestartWithAnEmptyRecordContactsNobody(): Unit = Harness(first, second, store = MemoryHoldStore()).use { harness ->
@@ -541,11 +746,37 @@ class HoldTest {
     @Test
     fun onlyTheLatestConnectionToAServiceIsWatched() {
         val processes = ServiceProcesses()
-        assertEquals(ServiceProcesses.State.UNKNOWN, processes.stateOf("first"))
-        val connections = List(3) { FakeService.Process().also { processes.onConnected("first", it) } }
+        val owner = HoldOwner(first.entry())
+        assertEquals(ServiceProcesses.State.UNKNOWN, processes.stateOf(owner))
+        val connections = List(3) { FakeService.Process().also { processes.onConnected(first.entry(), it) } }
         assertEquals(listOf(true, true, false), connections.map { it.forgotten })
         connections.last().alive = false
-        assertEquals(ServiceProcesses.State.ENDED, processes.stateOf("first"))
+        assertEquals(ServiceProcesses.State.ENDED, processes.stateOf(owner))
+    }
+
+    @Test
+    fun theReplacementProcessCannotHideThePreviousProcessOrSignalItsDeath() {
+        val processes = ServiceProcesses()
+        val original = first.entry()
+        val old = FakeService.Process()
+        processes.onConnected(original, old)
+        first.signer = secret(2)
+        val replacement = FakeService.Process()
+        processes.onConnected(first.entry(), replacement)
+        assertFalse(old.forgotten)
+        replacement.alive = false
+        assertEquals(ServiceProcesses.State.RUNNING, processes.stateOf(HoldOwner(original)))
+        assertEquals(ServiceProcesses.State.ENDED, processes.stateOf(HoldOwner(first.entry())))
+        old.alive = false
+        assertEquals(ServiceProcesses.State.ENDED, processes.stateOf(HoldOwner(original)))
+        processes.forgetUnused("first") { it == HoldOwner(first.entry()) }
+        assertTrue(old.forgotten)
+        assertFalse(replacement.forgotten)
+        processes.close()
+        assertTrue(old.forgotten && replacement.forgotten)
+        val late = FakeService.Process()
+        processes.onConnected(original, late)
+        assertTrue(late.forgotten)
     }
 
     @Test

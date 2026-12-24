@@ -60,6 +60,9 @@ class ControlProvider : ContentProvider() {
                 val attempts = listOf(
                     { remote.snapshot }, { remote.revoke(arg) }, { remote.restore(arg) }, { remote.allow(arg, "", arrayOf("memory")) },
                     { remote.trust("example.agent", 10123, "0".repeat(64), arrayOf("memory")) }, { remote.removeTrust(arg) },
+                    { remote.snapshotPart("stale", 0) },
+                    { remote.decideService("stale", "allow", "example.service", 10123, "0".repeat(64), emptyArray()) },
+                    { remote.editAgent("stale", "change", arg, "", -1, "", arrayOf("fixture.alpha")) },
                 )
                 result.putBoolean("denied", attempts.all { attempt ->
                     try {

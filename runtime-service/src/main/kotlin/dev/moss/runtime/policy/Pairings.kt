@@ -49,14 +49,20 @@ internal class Pairings(
     private val resolve: (Int) -> AppIdentity? = { null },
     private val installedUid: (String) -> Int? = { null },
     private val label: (String, Int) -> String? = { _, _ -> null },
+    internal val serviceFile: File? = null,
 ) : CallerPolicy {
+    private data class Selection(val addition: Long, val owner: AppIdentity?) {
+        fun matches(entry: CatalogEntry) = owner == null ||
+            owner.packageName == entry.identity.packageName && owner.certificate == entry.identity.signerDigest
+    }
+
     /** Each Service has a number that is new whenever the user adds it, also when it was there before. */
     private data class Agent(
         val id: String,
         val name: String,
         val uid: Int,
         val digest: String?,
-        val services: Map<String, Long>,
+        val services: Map<String, Selection>,
         val owner: AppIdentity? = null,
     ) {
         val trusted get() = digest == null
@@ -121,6 +127,8 @@ internal class Pairings(
 
     /** Not stored, because no request outlives the process. */
     private var additions = 0L
+    private var serviceOwners: Map<String, AppIdentity>? = null
+    val hasOwnerRecord get() = serviceOwners != null
 
     /**
      * Told after the grant of an agent changed, so that open connections follow. [withdrawn] are the
@@ -135,14 +143,14 @@ internal class Pairings(
     }
 
     override fun allows(caller: Caller, operation: Operation, entry: CatalogEntry, capability: CapabilityDeclaration?): Boolean =
-        caller.kind != Caller.Kind.AGENT || grants[caller.callerId]?.services?.containsKey(entry.serviceId) == true
+        caller.kind != Caller.Kind.AGENT || grants[caller.callerId]?.services?.get(entry.serviceId)?.matches(entry) == true
 
     override fun permit(caller: Caller): Permit {
         if (caller.kind != Caller.Kind.AGENT) return super.permit(caller)
         val then = grants[caller.callerId]?.services.orEmpty()
         return Permit { _, entry, _ ->
             val addition = then[entry.serviceId]
-            addition != null && addition == grants[caller.callerId]?.services?.get(entry.serviceId)
+            addition != null && addition.matches(entry) && addition == grants[caller.callerId]?.services?.get(entry.serviceId)
         }
     }
 
@@ -377,7 +385,7 @@ internal class Pairings(
         }
         // Without the inner lock, because connections take their own.
         if (grants !== before) {
-            val changed = (before.keys - grants.keys) + setOfNotNull(id)
+            val changed = before.keys.filter { before[it] != grants[it] }.toSet() + setOfNotNull(id)
             changed.forEach { caller -> onChange(caller, before[caller]?.services?.keys.orEmpty() - grants[caller]?.services?.keys.orEmpty()) }
         }
         outcome
@@ -385,7 +393,34 @@ internal class Pairings(
 
     private fun requestOf(id: String, code: String) = requests.values.find { it.agent.id == id && it.code == code }
 
-    private fun Agent.with(selected: Set<String>) = copy(services = selected.associateWith { services[it] ?: ++additions })
+    private fun Agent.with(selected: Set<String>) = copy(services = selected.associateWith {
+        services[it] ?: Selection(++additions, serviceOwners?.getValue(it))
+    })
+
+    fun reconcileOwners(owners: Map<String, AppIdentity>, legacy: Map<String, AppIdentity> = emptyMap()): Outcome = decide(null) {
+        if (serviceOwners == owners) return@decide Outcome.DONE
+        fun reconcile(agent: Agent): Agent {
+            val selections = agent.services.filter { (id, selection) ->
+                id in owners && (selection.owner ?: legacy[id]) == owners[id]
+            }.mapValues { (id, selection) -> selection.copy(owner = owners.getValue(id)) }
+            return agent.copy(services = selections)
+        }
+        val next = grants.mapValues { reconcile(it.value) }
+        val retained = revoked.mapValues { reconcile(it.value) }
+        val previous = serviceOwners
+        serviceOwners = owners
+        if ((previous == null || next != grants || retained != revoked) && !save(next, retained)) {
+            serviceOwners = previous
+            return@decide Outcome.FAILED
+        }
+        Outcome.DONE
+    }
+
+    fun addServices(ids: Set<String>, services: Set<String>): Outcome = decide(null) {
+        if (!grants.keys.containsAll(ids) || services.isEmpty()) return@decide Outcome.GONE
+        val next = grants.mapValues { (id, agent) -> if (id in ids) agent.with(agent.services.keys + services) else agent }
+        if (save(next)) Outcome.DONE else Outcome.FAILED
+    }
 
     private fun expire() {
         val time = now()
@@ -469,7 +504,17 @@ internal class Pairings(
         val inactive = encode(retained.values)
         if (pairedBytes > MAX_AGENT_BYTES || trustedBytes > MAX_TRUSTED_BYTES) return false
         val record = buildJsonObject {
-            put("version", RECORD_VERSION)
+            put("version", if (serviceOwners == null) 3 else RECORD_VERSION)
+            serviceOwners?.let { owners ->
+                val selected = (next.values + retained.values).flatMap { it.services.keys }.toSet()
+                put("serviceOwners", JsonObject(selected.associateWith { id ->
+                    val owner = owners.getValue(id)
+                    buildJsonObject {
+                        put("packageName", owner.packageName)
+                        put("certificate", owner.certificate)
+                    }
+                }))
+            }
             put("agents", active)
             put("revoked", inactive)
             put("closed", JsonObject(closed.filterValues { it != Status.EXPIRED }.mapValues { JsonPrimitive(it.value.name) }))
@@ -521,10 +566,17 @@ internal class Pairings(
             if (json.string("sha256") != sha256(BoundedJson.canonical(record))) throw MalformedJsonException("wrong digest")
             // The first records did not name their version.
             val version = record["version"]
-            if (version !in listOf(null, JsonPrimitive(1), JsonPrimitive(2), JsonPrimitive(RECORD_VERSION))) {
+            if (version !in listOf(null, JsonPrimitive(1), JsonPrimitive(2), JsonPrimitive(3), JsonPrimitive(RECORD_VERSION))) {
                 throw MalformedJsonException("unknown version")
             }
-            val supportsApps = version == JsonPrimitive(RECORD_VERSION)
+            if (version == JsonPrimitive(RECORD_VERSION)) {
+                serviceOwners = (record.getValue("serviceOwners") as JsonObject).mapValues { (id, row) ->
+                    require(EnvelopeCodec.isValidId(id))
+                    row as JsonObject
+                    AppIdentity(requireNotNull(row.string("packageName")), requireNotNull(row.string("certificate")))
+                }
+            }
+            val supportsApps = version == JsonPrimitive(3) || serviceOwners != null
             val active = (record["agents"] as JsonArray).map { decode(it as JsonObject, supportsApps) }
             require(active.count { !it.trusted } <= MAX_AGENTS)
             var agents = active.associateBy { it.id }
@@ -557,7 +609,7 @@ internal class Pairings(
     private fun decode(json: JsonObject, supportsApps: Boolean): Agent {
         fun field(name: String) = json.string(name) ?: throw MalformedJsonException("$name is missing")
         val services = (json["services"] as JsonArray).map { (it as JsonPrimitive).content }.toSet()
-        if (services.isEmpty() || !services.all(EnvelopeCodec::isValidId)) throw MalformedJsonException("services are invalid")
+        if (services.isEmpty() && serviceOwners == null || !services.all(EnvelopeCodec::isValidId)) throw MalformedJsonException("services are invalid")
         val uid = (json["uid"] as? JsonPrimitive)?.intOrNull ?: throw MalformedJsonException("uid is missing")
         val owner = if (supportsApps && "packageName" in json) {
             AppIdentity(field("packageName"), field("certificate").also { require(SECRET.matches(it)) })
@@ -566,7 +618,7 @@ internal class Pairings(
             require(owner != null && "digest" !in json)
             null
         } else field("digest").also { require(SECRET.matches(it)) }
-        return Agent(field("id"), field("name"), uid, digest, services.associateWith { 0L }, owner)
+        return Agent(field("id"), field("name"), uid, digest, services.associateWith { Selection(0, serviceOwners?.getValue(it)) }, owner)
     }
 
     private companion object {
@@ -590,9 +642,9 @@ internal class Pairings(
         const val MAX_NAMES = 128
         const val MAX_AGENT_BYTES = 128 * 1024
         const val MAX_TRUSTED_BYTES = 64 * 1024
-        const val MAX_BYTES = MAX_AGENT_BYTES + MAX_TRUSTED_BYTES + 64 * 1024 + 24 * 1024
+        const val MAX_BYTES = MAX_AGENT_BYTES + MAX_TRUSTED_BYTES + 64 * 1024 + 24 * 1024 + 384 * 1024
         const val MAX_TRUSTED = 32
-        const val RECORD_VERSION = 3
+        const val RECORD_VERSION = 4
     }
 }
 

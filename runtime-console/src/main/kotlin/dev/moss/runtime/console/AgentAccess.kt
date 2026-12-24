@@ -12,7 +12,15 @@ internal data class AppChoice(val packageName: String, val uid: Int, val certifi
     val fingerprint get() = certificate.uppercase().chunked(8).joinToString(" ")
 }
 
-internal data class ServiceChoice(val id: String, val name: String, val description: String?)
+internal data class ServiceChoice(
+    val id: String,
+    val name: String,
+    val description: String?,
+    val packageName: String? = null,
+    val certificate: String? = null,
+)
+
+internal data class Choice(val id: String, val name: String, val detail: String)
 
 /** Names are what agents call themselves. Only the code tells the user which one is asking. */
 internal data class AgentRequest(val id: String, val uid: Int, val code: String)
@@ -33,6 +41,9 @@ internal data class AgentAccess(
     val trusted: Map<String, AppChoice> = emptyMap(),
     val paired: Map<String, AppChoice> = emptyMap(),
     val unverified: Set<String> = emptySet(),
+    val serviceRevision: String? = null,
+    val serviceError: String? = null,
+    val serviceApps: List<ServiceApp> = emptyList(),
 ) {
     /** Names are not unique, so equal ones get as much of the end of their ID as it takes to tell them apart. */
     fun label(id: String): String {
@@ -46,25 +57,59 @@ internal data class AgentAccess(
 
     private fun nameOf(id: String) = names[id]?.ifBlank { null } ?: UNNAMED
 
-    fun serviceName(id: String) = services.find { it.id == id }?.name ?: "$id（未安装）"
+    fun serviceName(id: String): String {
+        val service = services.find { it.id == id }
+        if (service == null) {
+            if (serviceRevision == null) return "$id（未安装）"
+            val disabled = serviceApps.filter { it.state == ServiceApp.State.DISABLED }.flatMap { it.services }
+                .singleOrNull { it.id == id && !it.occupied }
+            return if (disabled == null) "$id（暂不可用）" else "${disabled.name}（已停用）"
+        }
+        return if (service.packageName != null && services.any { it.id != id && it.name == service.name }) {
+            "${service.name}（${service.packageName}）"
+        } else service.name
+    }
+
+    fun provider(decision: Decision) = serviceApps.singleOrNull { it.app == decision.app && it.app.packageName == decision.id }
 
     /**
      * What the dialog offers, always in the same order. A Service the agent already has stays in the list
      * while it is not installed, or saving would silently drop it.
      */
-    fun offered(decision: Decision): List<ServiceChoice> {
-        val held = agents.find { it.id == decision.id }?.services.orEmpty()
-        val missing = held.filter { id -> services.none { it.id == id } }.map { ServiceChoice(it, serviceName(it), null) }
-        return (services + missing).sortedBy { it.id }
+    fun offered(decision: Decision): List<Choice> {
+        if (decision.kind == Decision.Kind.SERVICE_ALLOW) {
+            if (!offersAgents(decision)) return emptyList()
+            return agents.map { agent ->
+                val owner = trusted[agent.id] ?: paired[agent.id]
+                val source = owner?.packageName ?: "UID ${agent.uid}"
+                val warning = if (agent.id in unverified) "（当前安装身份不符或无法核实）" else ""
+                Choice(agent.id, label(agent.id), source + warning)
+            }.sortedBy { it.id }
+        }
+        if (!decision.selectsServices) return emptyList()
+        val held = if (decision.kind == Decision.Kind.CHANGE) agents.find { it.id == decision.id }?.services.orEmpty() else emptyList()
+        val missing = held.filter { id -> services.none { it.id == id } }.map { Choice(it, serviceName(it), "保留勾选可在服务恢复后继续使用。") }
+        val available = services.map { service ->
+            val detail = listOfNotNull(service.packageName, service.description,
+                service.certificate?.let { "签名证书 SHA-256  " + it.uppercase().chunked(8).joinToString(" ") }).joinToString("\n")
+            Choice(service.id, service.name, detail.ifBlank { service.id })
+        }
+        return (available + missing).sortedBy { it.id }
     }
 
+    fun offersAgents(decision: Decision) = decision.kind == Decision.Kind.SERVICE_ALLOW && enabled &&
+        provider(decision)?.services.orEmpty().any { !it.occupied }
+
     /** Whether the user can still decide, and about the same request as when the dialog was opened. */
-    fun accepts(decision: Decision) = when (decision.kind) {
+    fun accepts(decision: Decision) = decision.revision == serviceRevision && when (decision.kind) {
+        Decision.Kind.SERVICE_ALLOW, Decision.Kind.SERVICE_DISABLE, Decision.Kind.SERVICE_ENABLE, Decision.Kind.SERVICE_REMOVE ->
+            serviceRevision != null && decision.kind in provider(decision)?.actions.orEmpty()
         Decision.Kind.TRUST -> enabled && supportsTrust && decision.app?.packageName == decision.id && trusted.values.none { it.packageName == decision.id }
         Decision.Kind.RESTORE -> supportsTrust && decision.id in trusted && revoked.orEmpty().any { it.id == decision.id }
         Decision.Kind.REMOVE -> supportsTrust && decision.id in trusted
-        Decision.Kind.ALLOW -> requests.any { it.id == decision.id && it.code == decision.code }
-        Decision.Kind.CHANGE, Decision.Kind.REVOKE -> agents.any { it.id == decision.id }
+        Decision.Kind.ALLOW -> enabled && requests.any { it.id == decision.id && it.code == decision.code }
+        Decision.Kind.CHANGE -> enabled && agents.any { it.id == decision.id }
+        Decision.Kind.REVOKE -> agents.any { it.id == decision.id }
     }
 
     private companion object {
@@ -82,17 +127,22 @@ internal data class Decision(
     val code: String = "",
     val selected: Set<String> = emptySet(),
     val app: AppChoice? = null,
+    val revision: String? = null,
 ) {
-    enum class Kind { ALLOW, CHANGE, REVOKE, TRUST, REMOVE, RESTORE }
+    enum class Kind(val confirm: String, val serviceAction: String? = null) {
+        ALLOW("允许"), CHANGE("保存"), REVOKE("撤销接入"), TRUST("设为受信"), REMOVE("移出名单"), RESTORE("恢复接入"),
+        SERVICE_ALLOW("允许", "allow"), SERVICE_DISABLE("停用", "disable"), SERVICE_ENABLE("重新启用", "enable"), SERVICE_REMOVE("移除记录", "remove"),
+    }
 
     val selectsServices get() = kind == Kind.ALLOW || kind == Kind.CHANGE || kind == Kind.TRUST
 
-    fun toggle(service: String, on: Boolean) = copy(selected = if (on) selected + service else selected - service)
+    fun toggle(choice: String, on: Boolean) = copy(selected = if (on) selected + choice else selected - choice)
 
     fun encode() = buildJsonObject {
         put("kind", kind.name)
         put("id", id)
         put("code", code)
+        revision?.let { put("revision", it) }
         app?.let {
             put("packageName", it.packageName)
             put("uid", it.uid)
@@ -102,13 +152,14 @@ internal data class Decision(
         put("selected", JsonArray(selected.map(::JsonPrimitive)))
     }.toString()
 
-    fun isReady(access: AgentAccess?) = access?.accepts(this) == true && (!selectsServices || selected.isNotEmpty())
+    fun isReady(access: AgentAccess?) = access?.accepts(this) == true && (!selectsServices || selected.isNotEmpty()) &&
+        (revision == null || selected.isEmpty() || access.offered(this).map { it.id }.containsAll(selected))
 }
 
 internal fun decodeDecision(text: String): Decision? = runCatching {
     val json = Json.parseToJsonElement(text) as JsonObject
     val selected = (json.getValue("selected") as JsonArray).map { (it as JsonPrimitive).content }.toSet()
-    Decision(Decision.Kind.valueOf(json.value("kind")!!), json.value("id")!!, json.value("code")!!, selected, json.appChoice())
+    Decision(Decision.Kind.valueOf(json.value("kind")!!), json.value("id")!!, json.value("code")!!, selected, json.appChoice(), json.value("revision"))
 }.getOrNull()
 
 private fun JsonObject.appChoice(field: String = "packageName") = value(field)?.let { AppChoice(it, number("uid")!!.toInt(), value("certificate")!!, value("name")!!) }
@@ -116,7 +167,8 @@ private fun JsonObject.appChoice(field: String = "packageName") = value(field)?.
 internal fun parseAccess(text: String?): AgentAccess? = runCatching {
     val json = Json.parseToJsonElement(text!!) as JsonObject
     val schema = json.number("schemaVersion")
-    require(schema == 1L || schema == ContractNames.AGENT_ACCESS_SCHEMA.toLong())
+    require(schema == 1L || schema == 2L || schema == 3L)
+    val managesServices = schema == 3L
     fun rows(key: String) = (json.getValue(key) as JsonArray).map { it as JsonObject }
     fun JsonObject.id() = value("id")!!
     fun JsonObject.uid() = number("uid")!!.toInt()
@@ -124,11 +176,17 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
     val records = rows("agents") + json["revoked"]?.let { rows("revoked") }.orEmpty()
     fun owners(field: String) = records.mapNotNull { agent -> agent.appChoice(field)?.let { agent.id() to it } }.toMap()
     AgentAccess(
-        supportsTrust = schema == ContractNames.AGENT_ACCESS_SCHEMA.toLong() && json.value("supportsTrust") == "true",
+        supportsTrust = schema >= 2L && json.value("supportsTrust") == "true",
+        serviceRevision = if (managesServices) json.requiredText("serviceRevision") else null,
+        serviceError = if (managesServices) json.value("serviceError") else null,
+        serviceApps = if (managesServices) rows("serviceApps").map { it.serviceApp() } else emptyList(),
         trusted = owners("packageName"),
         paired = owners("pairedPackageName"),
         enabled = json.value("enabled") == "true",
-        services = rows("services").map { ServiceChoice(it.id(), it.value("name") ?: it.id(), it.value("description")) },
+        services = rows("services").map {
+            ServiceChoice(it.id(), it.value("name")?.displayText()?.ifBlank { null } ?: it.id(), it.value("description")?.displayText(),
+                if (managesServices) it.requiredText("packageName") else null, if (managesServices) it.requiredText("certificate") else null)
+        },
         requests = rows("requests").map { AgentRequest(it.id(), it.uid(), it.value("code")!!) },
         agents = rows("agents").map { agent ->
             AllowedAgent(agent.id(), agent.uid(), agent.number("streams")!!.toInt(), agent.serviceIds())

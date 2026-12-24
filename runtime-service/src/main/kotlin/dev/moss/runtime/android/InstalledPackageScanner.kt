@@ -12,6 +12,7 @@ import dev.moss.runtime.catalog.CatalogEntry
 import dev.moss.runtime.catalog.CatalogIssue
 import dev.moss.runtime.catalog.ComponentIdentity
 import dev.moss.runtime.catalog.PackageScanner
+import dev.moss.runtime.catalog.ServiceTrust
 import dev.moss.runtime.contract.ContractNames
 import dev.moss.runtime.contract.ContractVersion
 import dev.moss.runtime.contract.DescriptorException
@@ -24,6 +25,7 @@ import java.io.IOException
 /** Finds Services by the shared action and reads their declarations from the APK. Starts no process. */
 class InstalledPackageScanner(private val context: Context, private val trust: SignerTrust) : PackageScanner {
     private val packages: PackageManager = context.packageManager
+    private val runtimeSigner by lazy { digest(packageInfo(context.packageName)) }
 
     /** Validated results of the previous scan, so a full rescan only reads what changed. */
     private var known = emptyMap<ComponentIdentity, Candidate>()
@@ -40,8 +42,9 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
 
     override fun isCurrent(identity: ComponentIdentity): Boolean = try {
         // Fails when the component is disabled or gone.
-        packages.getServiceInfo(ComponentName(identity.packageName, identity.className), PackageManager.ComponentInfoFlags.of(0))
-        identity == identityOf(packageInfo(identity.packageName), identity.className) && isTrusted(identity.packageName)
+        val service = packages.getServiceInfo(ComponentName(identity.packageName, identity.className), PackageManager.ComponentInfoFlags.of(0))
+        service.exported && service.permission == ContractNames.PERMISSION_BIND_AGENT_SERVICE &&
+            identity == identityOf(packageInfo(identity.packageName), identity.className)
     } catch (e: PackageManager.NameNotFoundException) {
         false
     }
@@ -67,21 +70,32 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
             return null
         }
         val identity = identityOf(info, service.name)
-        val candidate = known[identity] ?: validate(service, identity)
+        if (service.applicationInfo.uid != identity.uid || service.applicationInfo.sourceDir != info.applicationInfo?.sourceDir) return null
+        val candidate = known[identity] ?: try {
+            validate(service, identity)
+        } catch (_: RuntimeException) {
+            Candidate.Rejected(CatalogIssue(service.packageName, service.name, null, null,
+                CatalogIssue.Code.INVALID_DESCRIPTOR, "cannot read the declaration"))
+        }
         fresh?.put(identity, candidate)
         return candidate
     }
 
-    private fun isTrusted(packageName: String): Boolean =
-        packages.checkSignatures(context.packageName, packageName) == PackageManager.SIGNATURE_MATCH ||
-            trust.matches { packages.hasSigningCertificate(packageName, it, PackageManager.CERT_INPUT_SHA256) }
+    override fun signerOf(packageName: String): String? = try {
+        digest(packageInfo(packageName))
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    }
+
+    private fun digest(info: PackageInfo) = info.signingInfo?.apkContentsSigners.orEmpty()
+        .map { sha256(it.toByteArray()) }.sorted().joinToString(",")
 
     private fun validate(service: ServiceInfo, identity: ComponentIdentity): Candidate {
         fun reject(code: CatalogIssue.Code, reason: String, serviceId: String? = null) =
             Candidate.Rejected(CatalogIssue(identity.packageName, identity.className, serviceId, null, code, reason))
 
-        if (!isTrusted(identity.packageName)) {
-            return reject(CatalogIssue.Code.UNTRUSTED, "the signer is not trusted")
+        if (identity.signerDigest.isEmpty()) {
+            return reject(CatalogIssue.Code.UNTRUSTED, "no signing certificate")
         }
         if (!service.exported || service.permission != ContractNames.PERMISSION_BIND_AGENT_SERVICE) {
             return reject(CatalogIssue.Code.PERMISSION_MISMATCH, "the component must be exported and require ${ContractNames.PERMISSION_BIND_AGENT_SERVICE}")
@@ -102,7 +116,12 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
                 "SPI ${declaration.spiVersion} is not compatible with ${ContractVersion.SPI}", declaration.serviceId,
             )
         }
-        return Candidate.Valid(CatalogEntry(identity, declaration))
+        val source = when {
+            identity.signerDigest == runtimeSigner -> ServiceTrust.SAME_SIGNER
+            trust.contains(identity.signerDigest) -> ServiceTrust.CONFIGURED
+            else -> ServiceTrust.USER
+        }
+        return Candidate.Valid(CatalogEntry(identity, declaration, source))
     }
 
     private fun packageInfo(packageName: String): PackageInfo =
@@ -114,7 +133,7 @@ class InstalledPackageScanner(private val context: Context, private val trust: S
         uid = info.applicationInfo!!.uid,
         versionCode = info.longVersionCode,
         lastUpdateTime = info.lastUpdateTime,
-        signerDigest = info.signingInfo?.apkContentsSigners.orEmpty().map { sha256(it.toByteArray()) }.sorted().joinToString(","),
+        signerDigest = digest(info),
     )
 
     private class AssetFiles(private val assets: AssetManager) : PackageFiles {

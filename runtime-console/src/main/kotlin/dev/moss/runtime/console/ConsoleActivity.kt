@@ -39,6 +39,7 @@ class ConsoleActivity : Activity() {
         button("添加受信应用", true).apply { setOnClickListener { chooseApp() } }
     }
     private val agents by lazy { ItemList("智能体接入", addTrust) }
+    private val providers by lazy { ItemList("提供服务的应用") }
     private val services by lazy { ItemList("Service 目录") }
     private val activity by lazy { ItemList("当前活动") }
     private val events by lazy { ItemList("最近事件") }
@@ -73,6 +74,7 @@ class ConsoleActivity : Activity() {
             val columns = LinearLayout(this)
             val left = column()
             left.addView(agents)
+            left.addView(providers, spaced())
             left.addView(services, spaced())
             columns.addView(left, LayoutParams(0, -2, 1.15f).apply { rightMargin = dp(20) })
             val right = column()
@@ -82,6 +84,7 @@ class ConsoleActivity : Activity() {
             content.addView(columns, spaced())
         } else {
             content.addView(agents, spaced())
+            content.addView(providers, spaced())
             content.addView(services, spaced())
             content.addView(activity, spaced())
             content.addView(events, spaced())
@@ -209,21 +212,43 @@ class ConsoleActivity : Activity() {
         services.update((snapshot?.let(::catalogRows) ?: unavailable).map(::Item))
         activity.update((snapshot?.let { activityRows(it, caller) } ?: unavailable).map(::Item))
         events.update((snapshot?.let { eventRows(it, caller) } ?: unavailable).map(::Item))
+        renderProviders(agentAccess.access)
         renderAgents(agentAccess.access)
     }
 
+    private fun renderProviders(access: AgentAccess?) {
+        if (access?.serviceRevision == null) {
+            val message = if (access == null) agentAccess.message else "当前 Runtime 仅支持查看。请更新 Runtime 后再管理服务和智能体。"
+            return providers.update(listOf(Item(Row("", message, key = "unavailable"))))
+        }
+        val items = buildList {
+            serviceWarning(access.serviceError)?.let { add(Item(Row(it, warning = true, key = "serviceError"))) }
+            for (provider in access.serviceApps.sortedBy { it.state }) {
+                val actions = provider.actions.map { kind ->
+                    val label = if (kind == Decision.Kind.SERVICE_ALLOW) "查看并允许" else kind.confirm
+                    Action(label, kind == Decision.Kind.SERVICE_ALLOW || kind == Decision.Kind.SERVICE_ENABLE) {
+                        open(Decision(kind, provider.app.packageName, app = provider.app, revision = access.serviceRevision))
+                    }
+                }
+                add(Item(provider.row(), actions))
+            }
+        }
+        providers.update(items.ifEmpty { listOf(Item(Row("还没有发现提供服务的应用。"))) })
+    }
+
     private fun renderAgents(access: AgentAccess?) {
+        val revision = access?.serviceRevision?.takeIf { access.enabled }
         val waiting = access?.requests.orEmpty().map { request ->
             val source = "配对码  ${readableCode(request.code)}    ·    来源应用  ${sourceApp(request.uid)}"
-            Item(Row("${access!!.label(request.id)}  申请接入", source, true, request.id + request.code), listOf(Action("处理申请", true) {
-                open(Decision(Decision.Kind.ALLOW, request.id, request.code))
+            Item(Row("${access!!.label(request.id)}  申请接入", source, true, request.id + request.code), if (revision == null) emptyList() else listOf(Action("处理申请", true) {
+                open(Decision(Decision.Kind.ALLOW, request.id, request.code, revision = revision))
             }))
         }
         requests.visibility = if (waiting.isEmpty()) View.GONE else View.VISIBLE
         requests.update(waiting)
-        addTrust.visibility = if (access?.enabled == true && access.supportsTrust) View.VISIBLE else View.GONE
+        addTrust.visibility = if (revision != null && access.supportsTrust) View.VISIBLE else View.GONE
         fun extra(id: String) = if (access?.trusted?.containsKey(id) == true) {
-            listOf(Action("移出名单", false) { open(Decision(Decision.Kind.REMOVE, id)) })
+            listOf(Action("移出名单", false) { open(Decision(Decision.Kind.REMOVE, id, revision = revision)) })
         } else emptyList()
         fun AgentAccess.source(id: String, uid: Int): String {
             val app = trusted[id] ?: paired[id] ?: return "来源应用  " + sourceApp(uid)
@@ -239,15 +264,15 @@ class ConsoleActivity : Activity() {
                 else -> "已连接（" + agent.streams + " 条）"
             }
             val detail = "可用服务  " + agent.services.joinToString("、", transform = access!!::serviceName) + "\n" + access.source(agent.id, agent.uid)
-            Item(Row(title(agent.id) + "    " + state, detail, key = agent.id), listOf(
-                Action("修改服务", true) { open(Decision(Decision.Kind.CHANGE, agent.id, selected = agent.services.toSet())) },
-                Action("撤销接入", false) { open(Decision(Decision.Kind.REVOKE, agent.id)) },
+            Item(Row(title(agent.id) + "    " + state, detail, key = agent.id), if (revision == null) emptyList() else listOf(
+                Action("修改服务", true) { open(Decision(Decision.Kind.CHANGE, agent.id, selected = agent.services.toSet(), revision = revision)) },
+                Action("撤销接入", false) { open(Decision(Decision.Kind.REVOKE, agent.id, revision = revision)) },
             ) + extra(agent.id))
         }
         val revoked = access?.revoked.orEmpty().map { agent ->
             val detail = "恢复后可用  " + agent.services.joinToString("、", transform = access!!::serviceName) + "\n" + access.source(agent.id, agent.uid)
             val row = Row(title(agent.id) + "    已撤销", detail, true, "revoked:" + agent.id)
-            Item(row, listOf(Action("恢复接入", true) { restoreAccess(agent.id) }) + extra(agent.id))
+            Item(row, if (revision == null) emptyList() else listOf(Action("恢复接入", true) { restoreAccess(agent.id, revision) }) + extra(agent.id))
         }
         val empty = when {
             access == null -> agentAccess.message
@@ -268,17 +293,20 @@ class ConsoleActivity : Activity() {
         access.apps { choices ->
             addTrust.isEnabled = true
             val latest = agentAccess.access ?: return@apps
+            val revision = latest.serviceRevision ?: return@apps
             if (!access.ready || !latest.supportsTrust || isDestroyed || isFinishing) return@apps
             val listed = latest.trusted.values.map { it.packageName }.toSet()
             picker = pickApp(choices.filterNot { it.packageName in listed }) { app ->
-                open(Decision(Decision.Kind.TRUST, app.packageName, app = app))
+                open(Decision(Decision.Kind.TRUST, app.packageName, app = app, revision = revision))
             }
         }
     }
 
-    private fun restoreAccess(id: String) {
-        val app = agentAccess.access?.trusted?.get(id)
-        if (app != null) return open(Decision(Decision.Kind.RESTORE, id, app = app))
+    private fun restoreAccess(id: String, revision: String) {
+        val state = agentAccess.access ?: return
+        if (!access.ready || state.serviceRevision != revision) return
+        val app = state.trusted[id]
+        if (app != null) return open(Decision(Decision.Kind.RESTORE, id, app = app, revision = revision))
         access.decide({ it.restore(id) }) { outcome ->
             val message = when (outcome) {
                 "done" -> return@decide
@@ -320,7 +348,7 @@ class ConsoleActivity : Activity() {
     /** A row stays in place while its text changes, so neither the focus nor a screen reader loses it. */
     private inner class ItemList(title: String, action: Button? = null) : LinearLayout(this@ConsoleActivity) {
         private val rows = KeyedChildren<Item, ItemView>(
-            key = { it.row.key },
+            key = { item -> item.row.key + "|" + item.actions.joinToString { it.label } },
             create = { ItemView(it.actions) },
             update = { view, item -> view.update(item) },
             insert = { view, index -> addView(view, index + 1) },

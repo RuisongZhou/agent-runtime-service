@@ -12,7 +12,13 @@ data class ComponentIdentity(
     val signerDigest: String,
 )
 
-data class CatalogEntry(val identity: ComponentIdentity, val declaration: ServiceDeclaration) {
+enum class ServiceTrust { SAME_SIGNER, CONFIGURED, USER }
+
+data class CatalogEntry(
+    val identity: ComponentIdentity,
+    val declaration: ServiceDeclaration,
+    val trust: ServiceTrust = ServiceTrust.SAME_SIGNER,
+) {
     val serviceId: String get() = declaration.serviceId
 }
 
@@ -58,6 +64,7 @@ interface PackageScanner {
 
     /** False only when the package is not installed, not when it is disabled or rejected. */
     fun isInstalled(packageName: String): Boolean
+    fun signerOf(packageName: String): String? = null
 }
 
 /** Immutable view of everything that can be routed. */
@@ -65,4 +72,5 @@ class CatalogSnapshot(
     val revision: String,
     val entries: Map<String, CatalogEntry>,
     val issues: List<CatalogIssue>,
+    internal val activations: Map<String, Long> = emptyMap(),
 )

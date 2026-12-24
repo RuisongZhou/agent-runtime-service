@@ -127,17 +127,19 @@ class CatalogTest {
             harness.core.catalog.refreshAll()
             val client = harness.local()
             val before = client.discover("""{"diagnostics":true}""")
-            assertEquals(listOf("good", "liar"), before.serviceIds())
+            assertEquals(listOf("good", "liar", "same"), before.serviceIds())
             assertEquals(setOf("DUPLICATE_SERVICE_ID", "UNTRUSTED"), before.diagnostics().toSet())
-            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("same", "read")).code())
-            assertEquals(0, one.binds.get() + two.binds.get())
+            val call = client.call("same", "read")
+            one.next().complete()
+            assertEquals("ok", client.answer(call).status())
+            assertEquals(0, two.binds.get())
 
             assertEquals("not_started", client.answer(client.call("liar", "read")).execution())
-            eventually("the liar is isolated") { client.discover().serviceIds() == listOf("good") }
+            eventually("the liar is isolated") { client.discover().serviceIds() == listOf("good", "same") }
             assertTrue("CONTRACT_CONFLICT" in client.discover("""{"diagnostics":true}""").diagnostics())
 
             harness.core.catalog.refreshPackage(liar.packageName)
-            assertEquals("a late package event does not clear the finding", listOf("good"), client.discover().serviceIds())
+            assertEquals("a late package event does not clear the finding", listOf("good", "same"), client.discover().serviceIds())
             assertTrue("a full rescan evaluates it again", "liar" in client.discover("""{"refresh":true}""").serviceIds())
 
             harness.uninstall(two)

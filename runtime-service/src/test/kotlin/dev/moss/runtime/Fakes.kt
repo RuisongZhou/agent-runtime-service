@@ -87,6 +87,8 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     class Received(val request: InvokeRequest, val callback: IAgentCallback)
 
     var versionCode = 1L
+    var signer = secret(1)
+    var trust = dev.moss.runtime.catalog.ServiceTrust.SAME_SIGNER
     val binds = AtomicInteger()
     val unbinds = AtomicInteger()
     val invocations: BlockingQueue<Received> = LinkedBlockingQueue()
@@ -98,6 +100,7 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
 
     @Volatile var cancelAnswer: Boolean? = true
     @Volatile var health = "ready"
+    @Volatile var onHealth: () -> Unit = {}
     @Volatile var describe: () -> ServiceDescriptor = { entry().declaration.toSpi() }
     @Volatile var snapshot: () -> ResourceSnapshot = { ResourceSnapshot().also { it.ready = true; it.holds = emptyArray() } }
     @Volatile var dead = false
@@ -123,8 +126,9 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
     @Volatile var listener: ServiceBinder.Listener? = null
 
     fun entry() = CatalogEntry(
-        ComponentIdentity(packageName, "Service", SERVICE_UID, versionCode, versionCode, "signer"),
+        ComponentIdentity(packageName, "Service", SERVICE_UID, versionCode, versionCode, signer),
         ServiceDeclaration(serviceId, "$versionCode.0.0", ContractVersion(1, 0), serviceId, null, capabilities.asList(), emptyList()),
+        trust,
     )
 
     /** What a real process does: a new Binder object for every bind. */
@@ -133,7 +137,10 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
 
         override fun asBinder() = null
         override fun describe(): ServiceDescriptor = answer(this@FakeService.describe)
-        override fun getHealth(): ServiceHealth = answer { ServiceHealth().also { it.status = this@FakeService.health } }
+        override fun getHealth(): ServiceHealth = answer {
+            onHealth()
+            ServiceHealth().also { it.status = this@FakeService.health }
+        }
         override fun getResourceHolds(): ResourceSnapshot = answer(snapshot)
         override fun setRuntimeCallbacks(control: IRuntimeControlCallback, events: IRuntimeEventCallback) {
             this@FakeService.control = control

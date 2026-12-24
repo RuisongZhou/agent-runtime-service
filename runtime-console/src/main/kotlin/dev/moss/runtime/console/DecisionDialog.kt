@@ -12,10 +12,6 @@ import android.widget.CheckBox
 import android.widget.LinearLayout
 import dev.moss.runtime.api.IAgentAccess
 
-/**
- * Asks the user about one agent. While it is open, the list may change: the dialog keeps what the user
- * selected, and it can no longer be confirmed once its request or agent is gone.
- */
 internal class DecisionDialog(
     private val page: ConsoleActivity,
     private val connection: AccessConnection,
@@ -30,18 +26,19 @@ internal class DecisionDialog(
     private val label = open.decision.app?.label ?: access.label(open.decision.id)
     private val choices = LinearLayout(page).apply { orientation = LinearLayout.VERTICAL }
     private val boxes = mutableMapOf<String, CheckBox>()
-    private val none = page.label("还没有安装任何服务。", 16, ConsoleActivity.MUTED)
+    private val selectsAgents = access.offersAgents(open.decision)
+    private val none = page.label(if (selectsAgents) "暂无可勾选的智能体。" else "暂无可用服务。", 16, ConsoleActivity.MUTED)
     private val problem = page.label("", 16, ConsoleActivity.AMBER).apply {
         setPadding(page.dp(24), page.dp(8), page.dp(24), page.dp(4))
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
-    private val services = KeyedChildren<ServiceChoice, CheckBox>(
+    private val options = KeyedChildren<Choice, CheckBox>(
         key = { it.id },
-        create = { service -> CheckBox(page).also { prepare(it, service.id) } },
-        update = { box, service ->
-            val text = describe(service)
+        create = { choice -> CheckBox(page).also { prepare(it, choice.id) } },
+        update = { box, choice ->
+            val text = describe(choice)
             if (box.text.toString() != text.toString()) box.text = text
-            box.isChecked = service.id in open.decision.selected
+            box.isChecked = choice.id in open.decision.selected
         },
         insert = choices::addView,
         remove = { box ->
@@ -66,8 +63,12 @@ internal class DecisionDialog(
             body.addView(page.label("配对码  ${readableCode(open.decision.code)}", 24, ConsoleActivity.GREEN, true).apply { setPadding(0, 0, 0, page.dp(8)) })
         }
         body.addView(page.label(explanation(), 16, ConsoleActivity.MUTED).apply { setLineSpacing(page.dp(5).toFloat(), 1f) })
-        if (open.decision.selectsServices) {
-            body.addView(page.label("可以使用的服务", 17, ConsoleActivity.INK, true), page.spaced())
+        if (open.decision.selectsServices || selectsAgents) {
+            val heading = if (selectsAgents) "同时允许哪些智能体使用（可不选）" else "可以使用的服务"
+            body.addView(page.label(heading, 17, ConsoleActivity.INK, true), page.spaced())
+            if (selectsAgents) {
+                body.addView(page.label("勾选后，智能体可以使用这个应用内的所有可用服务。", 16, ConsoleActivity.MUTED))
+            }
             body.addView(none, page.spaced())
             body.addView(choices)
         }
@@ -80,6 +81,10 @@ internal class DecisionDialog(
             addView(problem, LinearLayout.LayoutParams(width, height))
         }
         val title = when (kind) {
+            Decision.Kind.SERVICE_ALLOW -> "允许这个应用提供服务？"
+            Decision.Kind.SERVICE_DISABLE -> "停用这个应用的所有服务？"
+            Decision.Kind.SERVICE_ENABLE -> "重新启用这个应用的服务？"
+            Decision.Kind.SERVICE_REMOVE -> "移除这个应用的服务记录？"
             Decision.Kind.TRUST -> "添加受信应用"
             Decision.Kind.REMOVE -> "移出受信名单？"
             Decision.Kind.RESTORE -> "恢复整个应用的接入？"
@@ -88,7 +93,7 @@ internal class DecisionDialog(
             Decision.Kind.REVOKE -> "撤销「$label」的接入？"
         }
         dialog = AlertDialog.Builder(page).setTitle(title).setView(content)
-            .setPositiveButton(CONFIRM.getValue(kind), null)
+            .setPositiveButton(kind.confirm, null)
             .setNegativeButton("取消", null)
             .apply { if (kind == Decision.Kind.ALLOW) setNeutralButton("拒绝", null) }
             .setOnDismissListener { closed() }
@@ -100,12 +105,16 @@ internal class DecisionDialog(
         confirm.setOnClickListener { confirm() }
         cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
         deny = dialog.getButton(AlertDialog.BUTTON_NEUTRAL).takeIf { kind == Decision.Kind.ALLOW }
-        deny?.setOnClickListener { open.decision.let { d -> send { it.deny(d.id, d.code) } } }
+        deny?.setOnClickListener {
+            if (open.canDeny(current)) open.decision.let { decision -> send { it.deny(decision.id, decision.code) } }
+        }
         open.changed = ::show
         update(access)
     }
 
     private fun explanation(): String = when (kind) {
+        Decision.Kind.SERVICE_ALLOW, Decision.Kind.SERVICE_DISABLE, Decision.Kind.SERVICE_ENABLE, Decision.Kind.SERVICE_REMOVE ->
+            open.decision.serviceExplanation(access.provider(open.decision))
         Decision.Kind.TRUST -> requireNotNull(open.decision.app).let { app ->
             listOf(
                 app.label, app.packageName, "签名证书 SHA-256", app.fingerprint,
@@ -131,22 +140,22 @@ internal class DecisionDialog(
             else "当前 Runtime 需要智能体重新申请并核对配对码。"
     }
 
-    private fun prepare(box: CheckBox, service: String) = box.run {
-        boxes[service] = this
+    private fun prepare(box: CheckBox, id: String) = box.run {
+        boxes[id] = this
         textSize = 17f
         typeface = Typeface.DEFAULT
         setTextColor(ConsoleActivity.INK)
         setPadding(page.dp(8), page.dp(8), 0, page.dp(8))
-        isChecked = service in open.decision.selected
+        isChecked = id in open.decision.selected
         setOnCheckedChangeListener { _, on ->
-            open.select(service, on)
+            open.select(id, on)
             show()
         }
     }
 
-    private fun describe(service: ServiceChoice) = SpannableStringBuilder(service.name).apply {
+    private fun describe(choice: Choice) = SpannableStringBuilder(choice.name).apply {
         val start = length
-        append("\n").append(service.description ?: service.id)
+        append("\n").append(choice.detail)
         setSpan(RelativeSizeSpan(0.85f), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         setSpan(ForegroundColorSpan(ConsoleActivity.MUTED), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
@@ -156,10 +165,10 @@ internal class DecisionDialog(
         // In a new window the last state is shown before the connection is back.
         current = next?.takeIf { connection.ready }
         if (next != null) access = next
-        val offered = access.offered(open.decision)
+        val offered = if (access.serviceRevision == open.decision.revision) access.offered(open.decision) else emptyList()
         open.follow(next, offered)
-        if (open.decision.selectsServices) {
-            services.show(offered)
+        if (open.decision.selectsServices || selectsAgents) {
+            options.show(offered)
             none.visibility = if (offered.isEmpty()) View.VISIBLE else View.GONE
         }
         show()
@@ -172,7 +181,9 @@ internal class DecisionDialog(
         confirm.isEnabled = open.canConfirm(current)
         deny?.isEnabled = open.canDeny(current)
         cancel.isEnabled = !open.sending
-        boxes.values.forEach { it.isEnabled = !open.sending }
+        boxes.values.forEach { it.isEnabled = !open.closed }
+        val cancelText = if (open.closed && !open.sending) "关闭" else "取消"
+        if (cancel.text != cancelText) cancel.text = cancelText
         val message = open.problem.orEmpty()
         if (problem.text.toString() != message) problem.text = message
         problem.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
@@ -183,16 +194,9 @@ internal class DecisionDialog(
     }
 
     private fun confirm() {
+        if (!open.canConfirm(current)) return
         val decision = open.decision
-        val services = decision.selected.toTypedArray()
-        when (decision.kind) {
-            Decision.Kind.TRUST -> requireNotNull(decision.app).let { app -> send { it.trust(app.packageName, app.uid, app.certificate, services) } }
-            Decision.Kind.RESTORE -> send { it.restore(decision.id) }
-            Decision.Kind.REMOVE -> send { it.removeTrust(decision.id) }
-            Decision.Kind.ALLOW -> send { it.allow(decision.id, decision.code, services) }
-            Decision.Kind.CHANGE -> send { it.change(decision.id, services) }
-            Decision.Kind.REVOKE -> send { it.revoke(decision.id) }
-        }
+        send(decision::submit)
     }
 
     private fun send(action: (IAgentAccess) -> String) {
@@ -207,11 +211,21 @@ internal class DecisionDialog(
         open.changed = {}
         dialog.dismiss()
     }
+}
 
-    private companion object {
-        val CONFIRM = mapOf(
-            Decision.Kind.ALLOW to "允许", Decision.Kind.CHANGE to "保存", Decision.Kind.REVOKE to "撤销接入",
-            Decision.Kind.TRUST to "设为受信", Decision.Kind.REMOVE to "移出名单", Decision.Kind.RESTORE to "恢复接入",
-        )
+internal fun Decision.submit(target: IAgentAccess): String {
+    val original = revision ?: return "gone"
+    val ids = selected.toTypedArray()
+    return when (kind) {
+        Decision.Kind.SERVICE_ALLOW, Decision.Kind.SERVICE_DISABLE, Decision.Kind.SERVICE_ENABLE, Decision.Kind.SERVICE_REMOVE -> {
+            val identity = requireNotNull(app)
+            target.decideService(original, requireNotNull(kind.serviceAction), identity.packageName, identity.uid, identity.certificate, ids)
+        }
+        Decision.Kind.TRUST -> target.editAgent(original, "trust", id, "", requireNotNull(app).uid, app.certificate, ids)
+        Decision.Kind.ALLOW -> target.editAgent(original, "allow", id, code, -1, "", ids)
+        Decision.Kind.CHANGE -> target.editAgent(original, "change", id, "", -1, "", ids)
+        Decision.Kind.RESTORE -> target.restore(id)
+        Decision.Kind.REMOVE -> target.removeTrust(id)
+        Decision.Kind.REVOKE -> target.revoke(id)
     }
 }

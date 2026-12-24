@@ -20,4 +20,7 @@ interface IAgentAccess {
     String restore(String revokedId);
     String trust(String packageName, int uid, String certificate, in String[] serviceIds);
     String removeTrust(String agentId);
+    String decideService(String revision, String action, String packageName, int uid, String certificate, in String[] agentIds);
+    String editAgent(String revision, String action, String id, String code, int uid, String certificate, in String[] serviceIds);
+    String snapshotPart(String token, int offset);
 }

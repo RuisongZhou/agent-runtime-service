@@ -1,6 +1,7 @@
 package dev.moss.runtime.resource
 
 import dev.moss.runtime.contract.BoundedJson
+import dev.moss.runtime.contract.ContractLimits
 import dev.moss.runtime.contract.HoldState
 import dev.moss.runtime.contract.MalformedJsonException
 import dev.moss.runtime.contract.sha256
@@ -13,6 +14,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -25,13 +27,15 @@ interface HoldStore {
      * [lost] is true when the record was missing or damaged, or when an earlier process had not yet
      * heard from every Service after such a loss. [holds] may then be incomplete.
      */
-    class Initial(val holds: List<Hold>, val lost: Boolean)
+    class Initial(val holds: List<Hold>, val lost: Boolean, val awaiting: Set<HoldOwner> = emptySet())
 
     /** State found at start-up. */
     val initial: Initial
 
     /** [complete] is false until every Service has reported after a lost record. */
     fun save(holds: List<Hold>, complete: Boolean)
+
+    fun save(holds: List<Hold>, complete: Boolean, awaiting: Set<HoldOwner>) = save(holds, complete)
 }
 
 /**
@@ -47,7 +51,7 @@ class FileHoldStore(private val file: File, private val bootMarker: String) : Ho
         val lost = HoldStore.Initial(emptyList(), lost = true)
         val bytes = try {
             if (!file.exists()) return lost
-            file.readBytes()
+            file.inputStream().use { it.readNBytes(ContractLimits.MAX_MESSAGE_BYTES + 1) }
         } catch (e: IOException) {
             return lost
         }
@@ -55,26 +59,38 @@ class FileHoldStore(private val file: File, private val bootMarker: String) : Ho
             val json = BoundedJson.parseObject(bytes)
             val body = json["record"] as? JsonObject ?: return lost
             if (json.string("sha256") != sha256(BoundedJson.canonical(body))) return lost
-            if (body.string("boot") != bootMarker) return HoldStore.Initial(emptyList(), lost = false)
+            val boot = body.string("boot") ?: return lost
+            if (boot != bootMarker) return HoldStore.Initial(emptyList(), lost = false)
             val complete = (body["complete"] as? JsonPrimitive)?.booleanOrNull == true
-            HoldStore.Initial((body["holds"] as JsonArray).map { decode(it as JsonObject) }, lost = !complete)
+            val holds = (body["holds"] as? JsonArray ?: return lost).map { decode(it as? JsonObject ?: return lost) }
+            val awaiting = if ("awaiting" in body) {
+                (body["awaiting"] as? JsonArray ?: return lost).mapTo(mutableSetOf()) { owner(it as? JsonObject ?: return lost) }
+            } else emptySet()
+            HoldStore.Initial(holds, lost = !complete || awaiting.isNotEmpty(), awaiting)
         } catch (e: MalformedJsonException) {
             lost
         }
     }
 
-    override fun save(holds: List<Hold>, complete: Boolean) {
+    override fun save(holds: List<Hold>, complete: Boolean) = save(holds, complete, emptySet())
+
+    override fun save(holds: List<Hold>, complete: Boolean, awaiting: Set<HoldOwner>) {
         val body = buildJsonObject {
             put("boot", bootMarker)
             put("complete", complete)
             put("holds", buildJsonArray { holds.forEach { add(encode(it)) } })
+            if (awaiting.isNotEmpty()) put("awaiting", buildJsonArray {
+                awaiting.forEach { add(buildJsonObject { putOwner(it) }) }
+            })
         }
         val json = buildJsonObject {
             put("sha256", sha256(BoundedJson.canonical(body)))
             put("record", body)
         }
         val temporary = File(file.path + ".tmp")
-        temporary.writeBytes(json.toUtf8())
+        val bytes = json.toUtf8()
+        if (bytes.size > ContractLimits.MAX_MESSAGE_BYTES) throw IOException("the hold record exceeds the recovery limit")
+        temporary.writeBytes(bytes)
         Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
@@ -83,17 +99,31 @@ class FileHoldStore(private val file: File, private val bootMarker: String) : Ho
         put("resourceId", hold.resourceId)
         put("callerId", hold.holder.callerId)
         put("sessionId", hold.holder.sessionId)
-        put("serviceId", hold.serviceId)
-        put("package", hold.packageName)
+        putOwner(hold.owner)
         put("state", hold.state.wire)
     }
 
+    private fun JsonObjectBuilder.putOwner(owner: HoldOwner) {
+        put("serviceId", owner.serviceId)
+        put("package", owner.packageName)
+        owner.signerDigest?.let { put("signerDigest", it) }
+    }
+
+    private fun owner(json: JsonObject) = HoldOwner(
+        json.string("serviceId") ?: throw MalformedJsonException("serviceId is missing"),
+        json.string("package") ?: throw MalformedJsonException("package is missing"),
+        if ("signerDigest" in json) json.string("signerDigest")?.takeIf { it.isNotBlank() }
+            ?: throw MalformedJsonException("signerDigest is invalid") else null,
+    )
+
     private fun decode(json: JsonObject): Hold {
         fun field(name: String) = json.string(name) ?: throw MalformedJsonException("$name is missing")
+        val owner = owner(json)
         return Hold(
             field("holdId"), field("resourceId"), Holder(field("callerId"), field("sessionId")),
-            field("serviceId"), field("package"),
+            owner.serviceId, owner.packageName,
             wireValueOrNull<HoldState>(field("state")) ?: throw MalformedJsonException("state is invalid"),
+            owner.signerDigest,
         )
     }
 }
