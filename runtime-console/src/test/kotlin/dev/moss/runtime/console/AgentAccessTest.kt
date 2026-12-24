@@ -50,6 +50,18 @@ class AgentAccessTest {
     }
 
     @Test
+    fun onlyANewerRuntimeCanOfferRestoration() {
+        assertNull(access().revoked)
+        val state = parseAccess("""{
+            "schemaVersion":1,"enabled":true,"services":[],"requests":[],"agents":[],"names":{"agent:abc":"Test"},
+            "revoked":[{"id":"agent:abc","uid":42,"services":["memory","gone"]}]
+        }""")!!
+        assertEquals(RevokedAgent("agent:abc", 42, listOf("memory", "gone")), state.revoked!!.single())
+        assertEquals("Test", state.label("agent:abc"))
+        assertFalse(state.accepts(Decision(Decision.Kind.CHANGE, "agent:abc")))
+    }
+
+    @Test
     fun anUnsavedRevocationIsReportedByNewerRuntimesOnly() {
         assertNull(access().unsaved)
         fun reported(value: Boolean) = parseAccess("""{"schemaVersion":1,"enabled":true,"unsaved":$value,"services":[],"requests":[],"agents":[],"names":{}}""")!!.unsaved

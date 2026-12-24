@@ -51,6 +51,8 @@ class AgentAccessService : Service() {
 
         override fun revoke(agentId: String) = pairings().revoke(agentId).wire()
 
+        override fun restore(revokedId: String) = pairings().restore(revokedId).wire()
+
         private fun Pairings.Outcome.wire() = name.lowercase()
     }
 }

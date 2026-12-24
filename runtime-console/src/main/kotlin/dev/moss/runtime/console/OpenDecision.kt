@@ -104,6 +104,7 @@ internal class OpenDecision(decision: Decision, private var outcome: String? = n
         private const val FAILED = "failed"
         private val PROBLEMS = mapOf(
             GONE to "这项申请或授权已经失效。请关闭后查看最新状态。",
+            "full" to "已达到授权数量上限，请先撤销其他智能体的接入。",
             "invalid" to "所选服务已经变化，请重新选择。",
             LOST to "与 Runtime 的连接中断。请核对当前状态后再操作。",
         )

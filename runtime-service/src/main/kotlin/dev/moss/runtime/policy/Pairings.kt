@@ -28,6 +28,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
 /**
@@ -66,6 +67,8 @@ internal class Pairings(
         /** Nothing or an unknown Service was selected. */
         INVALID,
 
+        FULL,
+
         /** The decision could not be stored. Only a revocation takes effect anyway, and storing it is tried again. */
         FAILED,
     }
@@ -77,6 +80,8 @@ internal class Pairings(
 
     /** How earlier requests and grants ended. Expired ones are forgotten with the process. */
     private val closed = LinkedHashMap<String, Status>()
+
+    private var revoked: Map<String, Agent> = emptyMap()
 
     /** When a UID made its latest new requests. */
     private val attempts = HashMap<Int, ArrayDeque<Long>>()
@@ -125,15 +130,17 @@ internal class Pairings(
 
     override fun admits(caller: Caller): Boolean = caller.kind != Caller.Kind.AGENT || caller.callerId in grants
 
+    private fun newId() = "${ContractNames.AGENT_CALLER_PREFIX}${UUID.randomUUID()}"
+
     /** [renew] asks again after a request or a grant ended. Without it the agent only learns how it ended. */
     @Synchronized
-    fun present(uid: Int, secret: String, name: String, renew: Boolean, stream: Closeable): Reply {
+    fun present(uid: Int, secret: String, name: String, renew: Boolean, checkOnly: Boolean = false, stream: Closeable): Reply {
         if (!SECRET.matches(secret)) return Reply(Status.INVALID)
         expire()
         val digest = sha256(secret)
         val grant = grants.values.find { it.digest == digest }
         val request = requests[digest]
-        if ((grant ?: request?.agent)?.let { it.uid != uid } == true) return Reply(Status.INVALID)
+        if ((grant ?: revoked[digest] ?: request?.agent)?.let { it.uid != uid } == true) return Reply(Status.INVALID)
         if (grant != null) {
             val own = streams[grant.id].orEmpty()
             if (own.size >= MAX_STREAMS_PER_AGENT || streams.values.sumOf { it.size } >= MAX_STREAMS) return Reply(Status.BUSY)
@@ -141,9 +148,13 @@ internal class Pairings(
             return Reply(Status.ALLOWED, caller = Caller(grant.id, Caller.Kind.AGENT, diagnostics = false))
         }
         if (request != null) return Reply(Status.PENDING, request.code)
-        if (!renew) closed[digest]?.let { return Reply(it) }
+        if (!renew || checkOnly) {
+            if (digest in revoked) return Reply(Status.REVOKED)
+            closed[digest]?.let { return Reply(it) }
+            if (checkOnly) return Reply(Status.REVOKED)
+        }
         if (!mayAsk(uid)) return Reply(Status.BUSY)
-        val agent = Agent("${ContractNames.AGENT_CALLER_PREFIX}${UUID.randomUUID()}", readable(name), uid, digest, emptyMap())
+        val agent = Agent(newId(), readable(name), uid, digest, emptyMap())
         val code = generateSequence { random.nextInt(1_000_000).toString().padStart(6, '0') }
             .first { code -> requests.values.none { it.code == code } }
         closed.remove(digest)
@@ -180,10 +191,15 @@ internal class Pairings(
     fun allow(id: String, code: String, services: Set<String>, available: Set<String>): Outcome = decide(id) {
         val agent = requestOf(id, code)?.agent ?: return@decide Outcome.GONE
         if (services.isEmpty() || !available.containsAll(services)) return@decide Outcome.INVALID
-        if (grants.size >= MAX_AGENTS || !save(grants + (id to agent.with(services)))) return@decide Outcome.FAILED
+        grant(agent.with(services), "agent_allowed")
+    }
+
+    private fun grant(agent: Agent, event: String): Outcome {
+        if (grants.size >= MAX_AGENTS) return Outcome.FULL
+        if (!save(grants + (agent.id to agent), revoked - agent.digest)) return Outcome.FAILED
         requests.remove(agent.digest)
-        report("agent_allowed", agent)
-        Outcome.DONE
+        report(event, agent)
+        return Outcome.DONE
     }
 
     fun deny(id: String, code: String): Outcome = decide(id) {
@@ -207,15 +223,29 @@ internal class Pairings(
 
     fun revoke(id: String): Outcome = decide(id) {
         val agent = grants[id] ?: return@decide Outcome.GONE
-        close(agent, Status.REVOKED)
-        val rest = grants - id
-        val saved = save(rest)
-        // Ends now, whatever the storage does.
-        grants = rest
+        grants = grants - id
+        revoked = revoked + (agent.digest to agent)
+        if (revoked.size > MAX_REVOKED) {
+            val oldest = revoked.values.first()
+            revoked = revoked - oldest.digest
+            close(oldest, Status.REVOKED)
+        }
+        val saved = save(grants)
         report("agent_revoked", agent)
         if (saved) return@decide Outcome.DONE
         saveLater()
         Outcome.FAILED
+    }
+
+    fun restore(id: String): Outcome = decide(id) {
+        val previous = revoked.values.find { it.id == id } ?: return@decide Outcome.GONE
+        val agent = Agent(newId(), previous.name, previous.uid, previous.digest, emptyMap())
+        grant(agent.with(previous.services.keys), "agent_restored")
+    }
+
+    fun forgetRevoked(id: String): Outcome = decide(id) {
+        val previous = revoked.values.find { it.id == id } ?: return@decide Outcome.GONE
+        if (save(grants, revoked - previous.digest)) Outcome.DONE else Outcome.FAILED
     }
 
     /** A revocation must not be undone by a restart, so it does not wait for the next decision. */
@@ -253,6 +283,7 @@ internal class Pairings(
     }
 
     private fun close(agent: Agent, status: Status) {
+        if (agent.digest in revoked) return
         closed.remove(agent.digest)
         closed[agent.digest] = status
         // Requests expire without the user, so they must not displace what the user decided.
@@ -284,26 +315,34 @@ internal class Pairings(
                     put("services", JsonArray(it.services.keys.sorted().map(::JsonPrimitive)))
                 }
             }))
+            put("revoked", JsonArray(revoked.values.map {
+                describe(it) { put("services", JsonArray(it.services.keys.sorted().map(::JsonPrimitive))) }
+            }))
             put("unsaved", unsaved)
-            put("names", JsonObject((names + grants.mapValues { it.value.name }).mapValues { JsonPrimitive(it.value) }))
+            put("names", JsonObject((names + revoked.values.associate { it.id to it.name } + grants.mapValues { it.value.name }).mapValues { JsonPrimitive(it.value) }))
         }
     }
 
     /** Synced, because a revocation has to survive a power loss. */
-    private fun save(next: Map<String, Agent>): Boolean {
+    private fun save(next: Map<String, Agent>, retained: Map<String, Agent> = revoked): Boolean {
+        fun encode(agents: Collection<Agent>) = buildJsonArray {
+            agents.forEach { agent ->
+                add(buildJsonObject {
+                    put("id", agent.id)
+                    put("name", agent.name)
+                    put("uid", agent.uid)
+                    put("digest", agent.digest)
+                    put("services", JsonArray(agent.services.keys.map(::JsonPrimitive)))
+                })
+            }
+        }
+        val active = encode(next.values)
+        val inactive = encode(retained.values)
+        if ((active + inactive).sumOf { it.jsonObject.toUtf8().size } > MAX_AGENT_BYTES) return false
         val record = buildJsonObject {
             put("version", RECORD_VERSION)
-            put("agents", buildJsonArray {
-                next.values.forEach { agent ->
-                    add(buildJsonObject {
-                        put("id", agent.id)
-                        put("name", agent.name)
-                        put("uid", agent.uid)
-                        put("digest", agent.digest)
-                        put("services", JsonArray(agent.services.keys.map(::JsonPrimitive)))
-                    })
-                }
-            })
+            put("agents", active)
+            put("revoked", inactive)
             put("closed", JsonObject(closed.filterValues { it != Status.EXPIRED }.mapValues { JsonPrimitive(it.value.name) }))
         }
         val bytes = buildJsonObject {
@@ -329,6 +368,7 @@ internal class Pairings(
             // The new record is in place, so the decision counts.
             telemetry.failure("agent_store", e)
         }
+        revoked = retained
         grants = next
         unsaved = false
         return true
@@ -344,9 +384,24 @@ internal class Pairings(
             if (json.string("sha256") != sha256(BoundedJson.canonical(record))) throw MalformedJsonException("wrong digest")
             // The first records did not name their version.
             val version = record["version"]
-            if (version != null && version != JsonPrimitive(RECORD_VERSION)) throw MalformedJsonException("unknown version")
-            val agents = (record["agents"] as JsonArray).map { decode(it as JsonObject) }.associateBy { it.id }
-            (record["closed"] as JsonObject).forEach { (digest, status) -> closed[digest] = Status.valueOf((status as JsonPrimitive).content) }
+            if (version != null && version != JsonPrimitive(1) && version != JsonPrimitive(RECORD_VERSION)) throw MalformedJsonException("unknown version")
+            val active = (record["agents"] as JsonArray).map { decode(it as JsonObject) }
+            require(active.size <= MAX_AGENTS)
+            val agents = active.associateBy { it.id }
+            val decisions = record["closed"] as JsonObject
+            require(decisions.size <= MAX_CLOSED)
+            decisions.forEach { (digest, status) ->
+                val result = Status.valueOf((status as JsonPrimitive).content)
+                require(SECRET.matches(digest) && result in setOf(Status.DENIED, Status.REVOKED))
+                closed[digest] = result
+            }
+            if (version == JsonPrimitive(RECORD_VERSION)) {
+                val saved = (record["revoked"] as JsonArray).map { decode(it as JsonObject) }
+                require(saved.size <= MAX_REVOKED)
+                val all = active + saved
+                require(all.distinctBy { it.digest }.size == all.size && all.distinctBy { it.id }.size == all.size)
+                revoked = saved.associateBy { it.digest }
+            }
             grants = agents
         } catch (e: Exception) {
             closed.clear()
@@ -372,6 +427,7 @@ internal class Pairings(
         const val ATTEMPT_WINDOW_MILLIS = 10 * 60_000L
         const val MAX_ATTEMPTS = 6
         const val MAX_AGENTS = 64
+        const val MAX_REVOKED = 64
         const val MAX_STREAMS = 16
         const val MAX_STREAMS_PER_AGENT = 4
         const val MAX_CLOSED = 128
@@ -381,7 +437,8 @@ internal class Pairings(
 
         /** Hangul fillers: letters to Unicode, but nothing on the screen. */
         const val BLANK_LETTERS = "\u115F\u1160\u3164\uFFA0"
-        const val MAX_BYTES = 128 * 1024
-        const val RECORD_VERSION = 1
+        const val MAX_AGENT_BYTES = 128 * 1024
+        const val MAX_BYTES = MAX_AGENT_BYTES + 16 * 1024
+        const val RECORD_VERSION = 2
     }
 }

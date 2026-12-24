@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.LinearLayout.LayoutParams
 import android.widget.TextView
+import android.widget.Toast
 
 class ConsoleActivity : Activity() {
     private lateinit var connection: StatusConnection
@@ -222,6 +223,11 @@ class ConsoleActivity : Activity() {
                 Action("撤销接入", false) { open(Decision(Decision.Kind.REVOKE, agent.id)) },
             ))
         }
+        val revoked = access?.revoked.orEmpty().map { agent ->
+            val detail = "恢复后可用  ${agent.services.joinToString("、", transform = access!!::serviceName)}\n来源应用  ${sourceApp(agent.uid)}"
+            val row = Row("${access.label(agent.id)}    已撤销", detail, true, "revoked:${agent.id}")
+            Item(row, listOf(Action("恢复接入", true) { restoreAccess(agent.id) }))
+        }
         val empty = when {
             access == null -> agentAccess.message
             !access.enabled -> "当前 Runtime 没有开放智能体接入。"
@@ -230,10 +236,23 @@ class ConsoleActivity : Activity() {
         val unsaved = Item(Row(
             "撤销还没有保存", "撤销已经生效，但 Runtime 没能写入存储，正在自动重试。保存成功后这条提示会消失，在此之前请不要重启设备。", true, "unsaved",
         ))
-        agents.update(listOfNotNull(unsaved.takeIf { access?.unsaved == true }) + allowed.ifEmpty { listOf(Item(Row("", empty, key = "empty"))) })
+        agents.update(listOfNotNull(unsaved.takeIf { access?.unsaved == true }) + (allowed + revoked).ifEmpty { listOf(Item(Row("", empty, key = "empty"))) })
         dialog?.update(access)
         // Only with the current state, because the request may have ended meanwhile.
         if (access != null && dialog == null) restored?.let(::open)
+    }
+
+    private fun restoreAccess(id: String) {
+        access.decide({ it.restore(id) }) { outcome ->
+            val message = when (outcome) {
+                "done" -> return@decide
+                "gone" -> "这条撤销记录已失效，请查看最新状态。"
+                "full" -> "已达到授权数量上限，请先撤销其他智能体的接入。"
+                OpenDecision.LOST -> "与 Runtime 的连接中断，请核对接入状态。"
+                else -> "未能保存，接入没有恢复，请重试。"
+            }
+            Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun open(decision: Decision) = open(OpenDecision(decision))

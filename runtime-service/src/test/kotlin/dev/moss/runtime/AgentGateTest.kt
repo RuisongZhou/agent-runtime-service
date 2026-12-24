@@ -254,13 +254,17 @@ class AgentGateTest {
         assertEquals("CAPABILITY_UNAVAILABLE", agent.call("memory", "read").code())
         assertEquals("CAPABILITY_UNAVAILABLE", agent.request("getHealth", """"serviceId":"memory"""").code())
         assertEquals(2, memory.invokeCount.get())
+        assertEquals("revoked", Agent().present().string("status"))
+        assertEquals(Pairings.Outcome.DONE, pairings.restore(id))
+        memory.event("s1", 3)
+        assertEquals("CAPABILITY_UNAVAILABLE", agent.call("memory", "read").code())
 
         running.complete()
         val last = agent.expect("response").body
         assertEquals("running", last.string("requestId"))
         assertEquals("ok", last.status())
         assertTrue("then the connection ends", agent.ended())
-        assertEquals("revoked", Agent().present().string("status"))
+        assertEquals("allowed", Agent().present().string("status"))
     }
 
     @Test
@@ -469,6 +473,7 @@ class AgentGateTest {
         agent.startCall("memory", "read", "waiting")
         eventually("the Service is starting") { memory.binds.get() == 1 }
         pairings.revoke(id)
+        assertEquals(Pairings.Outcome.DONE, pairings.restore(id))
         memory.connectGate!!.countDown()
         val answer = agent.expect("response").body
         assertEquals("PERMISSION_DENIED", answer.code())

@@ -131,11 +131,11 @@ private val eventTitles = mapOf(
     "call_refused" to "调用被拒绝", "cancel_not_delivered" to "取消发送失败", "hold_state_missing" to "占用状态缺失",
     "hold_acquired" to "取得占用", "hold_released" to "释放占用", "hold_check_finished" to "占用核对结束",
     "agent_requested" to "智能体申请接入", "agent_allowed" to "已允许智能体接入", "agent_denied" to "已拒绝智能体接入",
-    "agent_changed" to "已修改智能体的服务", "agent_revoked" to "已撤销智能体接入",
+    "agent_changed" to "已修改智能体的服务", "agent_revoked" to "已撤销智能体接入", "agent_restored" to "已恢复智能体接入",
 )
 private val routineEvents = setOf(
     "hold_acquired", "hold_released", "hold_check_finished", "disconnected",
-    "agent_requested", "agent_allowed", "agent_denied", "agent_changed", "agent_revoked",
+    "agent_requested", "agent_allowed", "agent_denied", "agent_changed", "agent_revoked", "agent_restored",
 )
 
 internal fun eventRows(snapshot: JsonObject, caller: (String) -> String = { it }) = buildList {

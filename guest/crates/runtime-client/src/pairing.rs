@@ -19,6 +19,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 const SECRET_LENGTH: usize = 64;
 
 /// Secret of this agent. Everything that can read the file can use what the user allowed.
+#[derive(PartialEq, Eq)]
 pub struct Credential(String);
 
 impl fmt::Debug for Credential {
@@ -36,13 +37,25 @@ impl Credential {
 
     /// Reads the secret, or creates it on first use. Processes that start together get the same one.
     pub fn open(path: &Path) -> io::Result<Self> {
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Self::open_or_create(path).map(|(credential, _)| credential)
+    }
+
+    pub fn open_or_create(path: &Path) -> io::Result<(Self, bool)> {
+        Self::read(path, true)
+    }
+
+    pub fn existing(path: &Path) -> io::Result<Self> {
+        Self::read(path, false).map(|(credential, _)| credential)
+    }
+
+    fn read(path: &Path, create: bool) -> io::Result<(Self, bool)> {
+        if create && let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
         }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .mode(0o600)
             .open(path)?;
@@ -53,7 +66,7 @@ impl Credential {
             .take(SECRET_LENGTH as u64 + 2)
             .read_to_string(&mut content)?;
         let private = || file.set_permissions(Permissions::from_mode(0o600));
-        if content.is_empty() {
+        if create && content.is_empty() {
             private()?;
             let secret = crate::random_hex::<{ SECRET_LENGTH / 2 }>();
             let stored = (&file)
@@ -64,7 +77,7 @@ impl Credential {
                 let _ = file.set_len(0);
                 return Err(error);
             }
-            return Ok(Self(secret));
+            return Ok((Self(secret), true));
         }
         let secret = content.strip_suffix('\n').unwrap_or(&content);
         if secret.len() != SECRET_LENGTH || !secret.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -76,7 +89,7 @@ impl Credential {
         if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
             private()?;
         }
-        Ok(Self(secret.to_owned()))
+        Ok((Self(secret.to_owned()), false))
     }
 }
 
@@ -101,8 +114,19 @@ pub enum Access {
 /// `name` is shown to the user. `renew` makes a new request after an earlier one or a grant ended, so it
 /// should only follow a wish of the user.
 pub fn present(stream: &mut Stream, credential: &Credential, name: &str, renew: bool) -> io::Result<Access> {
+    exchange(stream, json!({"secret": credential.0, "name": name, "renew": renew}))
+}
+
+pub fn check_access(stream: &mut Stream, credential: &Credential, name: &str) -> io::Result<Access> {
+    exchange(
+        stream,
+        json!({"secret": credential.0, "name": name, "renew": false, "checkOnly": true}),
+    )
+}
+
+fn exchange(stream: &mut Stream, body: serde_json::Value) -> io::Result<Access> {
     stream.set_read_timeout(ANSWER_TIMEOUT)?;
-    Frame::new(frame::PAIR, json!({"secret": credential.0, "name": name, "renew": renew})).write(stream)?;
+    Frame::new(frame::PAIR, body).write(stream)?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "the Runtime gave no valid answer");
     let answer =
         Frame::read(stream)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the Runtime does not accept agents"))?;

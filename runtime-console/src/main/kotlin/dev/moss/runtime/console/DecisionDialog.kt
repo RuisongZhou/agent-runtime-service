@@ -110,7 +110,9 @@ internal class DecisionDialog(
             "名称由对方填写，来源应用由系统识别，都仅供参考。",
         ).joinToString("\n")
         Decision.Kind.CHANGE -> "取消勾选的服务会立即停止提供。"
-        Decision.Kind.REVOKE -> "它会立即失去所有服务，正在执行的调用可以完成。以后要重新接入，需要再次申请并核对配对码。"
+        Decision.Kind.REVOKE -> "它会立即失去所有服务，正在执行的调用可以完成。" +
+            if (access.revoked != null) "以后可以在「智能体接入」里点「恢复接入」，恢复原来勾选的服务。"
+            else "当前 Runtime 需要智能体重新申请并核对配对码。"
     }
 
     private fun prepare(box: CheckBox, service: String) = box.run {

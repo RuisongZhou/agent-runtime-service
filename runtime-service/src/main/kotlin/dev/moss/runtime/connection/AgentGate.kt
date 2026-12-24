@@ -76,7 +76,8 @@ internal class AgentGate(
         val frame = frames.next()
         if (frame?.type != Frames.PAIR) return null
         val renew = (frame.body["renew"] as? JsonPrimitive)?.booleanOrNull == true
-        return pairings.present(uid, frame.body.string("secret").orEmpty(), frame.body.string("name").orEmpty(), renew, stream)
+        val checkOnly = (frame.body["checkOnly"] as? JsonPrimitive)?.booleanOrNull == true
+        return pairings.present(uid, frame.body.string("secret").orEmpty(), frame.body.string("name").orEmpty(), renew, checkOnly, stream)
     }
 
     private fun enter(uid: Int): Boolean = synchronized(waiting) {

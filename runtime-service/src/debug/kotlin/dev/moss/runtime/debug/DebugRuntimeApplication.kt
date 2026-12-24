@@ -6,6 +6,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import dev.moss.runtime.android.RuntimeApplication
+import dev.moss.runtime.contract.ContractNames
+import dev.moss.runtime.policy.Pairings
 import java.util.concurrent.atomic.AtomicInteger
 
 class DebugRuntimeApplication : RuntimeApplication() {
@@ -24,6 +26,10 @@ class TestControlProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val app = context!!.applicationContext as DebugRuntimeApplication
         when (method) {
+            "forgetRevoked" -> {
+                app.enforceCallingPermission(ContractNames.PERMISSION_MANAGE_AGENTS, "agent access")
+                check(app.pairings.forgetRevoked(arg!!) == Pairings.Outcome.DONE)
+            }
             "losePackageEvents" -> app.packageEventsToLose.set(arg!!.toInt())
             else -> throw IllegalArgumentException("unknown method $method")
         }

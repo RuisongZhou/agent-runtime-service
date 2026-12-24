@@ -12,6 +12,7 @@ internal data class ServiceChoice(val id: String, val name: String, val descript
 
 /** Names are what agents call themselves. Only the code tells the user which one is asking. */
 internal data class AgentRequest(val id: String, val uid: Int, val code: String)
+internal data class RevokedAgent(val id: String, val uid: Int, val services: List<String>)
 internal data class AllowedAgent(val id: String, val uid: Int, val streams: Int, val services: List<String>)
 
 /** What the user can decide about, as the Runtime reported it last. */
@@ -23,6 +24,7 @@ internal data class AgentAccess(
     /** A revocation is in effect, but would not survive a restart yet. Null when the Runtime does not tell. */
     val unsaved: Boolean?,
     private val names: Map<String, String>,
+    val revoked: List<RevokedAgent>? = null,
 ) {
     /** Names are not unique, so equal ones get as much of the end of their ID as it takes to tell them apart. */
     fun label(id: String): String {
@@ -90,13 +92,16 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
     fun rows(key: String) = (json.getValue(key) as JsonArray).map { it as JsonObject }
     fun JsonObject.id() = value("id")!!
     fun JsonObject.uid() = number("uid")!!.toInt()
+    fun JsonObject.serviceIds() = (getValue("services") as JsonArray).map { (it as JsonPrimitive).content }
     AgentAccess(
         enabled = json.value("enabled") == "true",
         services = rows("services").map { ServiceChoice(it.id(), it.value("name") ?: it.id(), it.value("description")) },
         requests = rows("requests").map { AgentRequest(it.id(), it.uid(), it.value("code")!!) },
         agents = rows("agents").map { agent ->
-            val services = (agent.getValue("services") as JsonArray).map { (it as JsonPrimitive).content }
-            AllowedAgent(agent.id(), agent.uid(), agent.number("streams")!!.toInt(), services)
+            AllowedAgent(agent.id(), agent.uid(), agent.number("streams")!!.toInt(), agent.serviceIds())
+        },
+        revoked = json["revoked"]?.let {
+            rows("revoked").map { agent -> RevokedAgent(agent.id(), agent.uid(), agent.serviceIds()) }
         },
         unsaved = json.value("unsaved")?.toBooleanStrictOrNull(),
         names = (json.getValue("names") as JsonObject).mapValues { (it.value as JsonPrimitive).content },

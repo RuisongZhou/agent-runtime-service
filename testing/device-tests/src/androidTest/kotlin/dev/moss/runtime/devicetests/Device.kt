@@ -65,6 +65,10 @@ object Device {
         eventually("the process of $id ends") { fixturePid(id) != before }
     }
 
+    fun forgetRevoked(id: String) {
+        provider("dev.moss.runtime.testcontrol", "forgetRevoked", id, null)
+    }
+
     fun losePackageEvents(count: Int) {
         provider("dev.moss.runtime.testcontrol", "losePackageEvents", count.toString(), null)
     }

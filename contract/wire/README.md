@@ -11,7 +11,7 @@ JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发
 | type | 方向 | body |
 |---|---|---|
 | `guest` | 网关 → Runtime | `guestId`。只在宿主网关接入时作为首帧，由宿主侧组件担保 |
-| `pair` | 其他应用里的 Agent → Runtime | `secret`、`name`、可选 `renew`。只作为首帧，见[配对](#配对) |
+| `pair` | 其他应用里的 Agent → Runtime | `secret`、`name`、可选 `renew` 和 `checkOnly`。只作为首帧，见[配对](#配对) |
 | `pairResult` | Runtime → Agent | `status`，等待用户处理时带 `code` |
 | `hello` | 客户端 → Runtime | `protocolVersions`、`client` |
 | `welcome` | Runtime → 客户端 | `protocolVersion`、`instanceId`、`buildId`、`catalogRevision`、`maxInFlight`、`maxMessageBytes`、`time` |
@@ -36,13 +36,15 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 - `secret` 是 Agent 自己生成并保存的随机口令，格式为 64 个小写十六进制字符（32 字节）。每条连接都用同一个口令。
 - `name` 显示给用户。Runtime 只保留文字、数字、空格和 `._-`，最多 48 个字符。
+- `checkOnly` 为 `true` 时只检查接入状态，优先于 `renew`。有授权就连接，查不到记录时返回 `revoked`，绝不生成新申请。恢复授权只能由管理应用经 Binder 提交。
 - `renew` 为 `true` 时，在申请过期、被拒绝或授权被撤销之后重新申请。只应在用户要求时使用。
 
 | `status` | 含义 | Agent 应该 |
 |---|---|---|
 | `allowed` | 已允许。连接保留，接着发 `hello` | 正常使用 |
 | `pending` | 等待用户处理，`code` 是 6 位配对码 | 显示配对码，隔几秒用新连接再问 |
-| `denied`、`revoked`、`expired` | 用户拒绝、撤销，或申请超过 5 分钟没有处理 | 停止询问，用户要求时带 `renew` 重新申请 |
+| `revoked` | 用户已撤销，或检查时已无记录 | 每 5 秒带 `checkOnly` 检查一次。用户也可以要求带 `renew` 主动重新申请 |
+| `denied`、`expired` | 用户拒绝，或申请超过 5 分钟没有处理 | 停止询问，用户要求时带 `renew` 重新申请 |
 | `invalid` | 口令格式错误，或属于另一个 UID | 停止询问，换用新口令 |
 | `busy` | 申请或连接太多 | 逐步拉长间隔再试 |
 
