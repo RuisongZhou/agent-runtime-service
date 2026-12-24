@@ -19,6 +19,7 @@ struct Script {
     answer: Value,
     /// Replaces `answer` once the agent asks again on purpose.
     renewed: Option<Value>,
+    pause_pair: Option<Receiver<()>>,
     presented: Vec<Value>,
     calls: u32,
     /// How many of the next discoveries fail, and how many there were.
@@ -39,6 +40,7 @@ impl Script {
         Self {
             answer,
             renewed: None,
+            pause_pair: None,
             presented: Vec::new(),
             calls: 0,
             failing_discoveries: 0,
@@ -119,7 +121,7 @@ impl Runtime {
 fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
     let Ok(Some(first)) = Frame::read(&mut stream) else { return };
     assert_eq!(first.kind, frame::PAIR);
-    let answer = {
+    let (answer, pause) = {
         let mut script = script.lock().unwrap();
         if first.body["renew"] == true
             && let Some(renewed) = script.renewed.take()
@@ -127,8 +129,11 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
             script.answer = renewed;
         }
         script.presented.push(Value::Object(first.body));
-        script.answer.clone()
+        (script.answer.clone(), script.pause_pair.take())
     };
+    if let Some(pause) = pause {
+        let _ = pause.recv_timeout(SOON);
+    }
     Frame::new(frame::PAIR_RESULT, answer.clone()).write(&mut stream).unwrap();
     if answer["status"] != "allowed" {
         return;
@@ -201,6 +206,10 @@ impl Agent {
 
     fn with(endpoint: &Endpoint, name: Option<&str>) -> Self {
         let folder = std::env::temp_dir().join(format!("runtime-mcp-{}", runtime_client::new_id()));
+        Self::in_folder(endpoint, name, folder)
+    }
+
+    fn in_folder(endpoint: &Endpoint, name: Option<&str>, folder: PathBuf) -> Self {
         let pairing = Pairing {
             credential: folder.join("credential"),
             name: name.map(str::to_owned),
@@ -455,7 +464,7 @@ fn many_questions_at_once_lead_to_few_attempts() {
 }
 
 #[test]
-fn a_refusal_is_final_until_the_user_wants_to_ask_again() {
+fn only_an_explicit_retry_can_repeat_a_request() {
     for (status, word) in [("denied", "拒绝"), ("revoked", "撤销")] {
         let runtime = Runtime::new(json!({"status": status}));
         runtime.script.lock().unwrap().renewed = Some(pending("777888"));
@@ -472,6 +481,26 @@ fn a_refusal_is_final_until_the_user_wants_to_ask_again() {
         let (message, _) = agent.call("runtime_access", json!({"retry": true}));
         assert!(message.contains("777 888"), "{message}");
     }
+}
+
+#[test]
+fn a_revoked_agent_checks_quietly_and_reconnects_without_another_request() {
+    let runtime = Runtime::new(json!({"status": "revoked"}));
+    let mut agent = Agent::new(&runtime);
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    agent.assert_quiet(Duration::from_secs(6));
+    assert!(runtime.presented().len() >= 2);
+    runtime.answer(json!({"status": "allowed"}));
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["memory__add"]);
+    assert_eq!(runtime.script.lock().unwrap().calls, 0);
+    assert!(!agent.call("memory__add", json!({})).1);
+    let attempts = runtime.presented();
+    assert!(
+        attempts[1..]
+            .iter()
+            .all(|pair| pair["secret"] == attempts[0]["secret"] && pair["checkOnly"] == true && pair["renew"] == false)
+    );
 }
 
 #[test]
@@ -511,11 +540,76 @@ fn a_revocation_takes_the_tools_back() {
 }
 
 #[test]
+fn calls_received_while_reconnecting_do_not_follow_the_new_connection() {
+    let runtime = Runtime::new(json!({"status":"allowed"}));
+    let mut agent = Agent::new(&runtime);
+    assert_eq!(agent.tools(), ["memory__add"]);
+    let (release, pause) = channel();
+    runtime.script.lock().unwrap().pause_pair = Some(pause);
+    runtime.hang_up();
+    let end = Instant::now() + SOON;
+    while runtime.presented().len() < 2 {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(agent.call("memory__add", json!({})).1);
+    release.send(()).unwrap();
+    agent.changes = 0;
+    agent.wait_for_change();
+    assert_eq!(runtime.script.lock().unwrap().calls, 0);
+    assert!(!agent.call("memory__add", json!({})).1);
+}
+
+#[test]
+fn an_existing_credential_only_checks_even_on_startup_and_survives_a_temporary_read_error() {
+    let runtime = Runtime::new(json!({"status":"revoked"}));
+    let folder = std::env::temp_dir().join(format!("runtime-mcp-{}", runtime_client::new_id()));
+    let path = folder.join("credential");
+    runtime_client::pairing::Credential::open(&path).unwrap();
+    let mut agent = Agent::in_folder(&runtime.endpoint, None, folder);
+    assert_eq!(agent.tools(), ["runtime_access"]);
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    assert!(agent.call("runtime_access", json!({"retry":true})).0.contains("口令文件"));
+    agent.assert_quiet(Duration::from_secs(6));
+    assert!(!path.exists());
+    std::fs::rename(&saved, &path).unwrap();
+    runtime.answer(json!({"status":"allowed"}));
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["memory__add"]);
+    assert!(runtime.presented().iter().all(|pair| pair["checkOnly"] == true));
+}
+
+#[test]
+fn a_disconnection_never_replaces_a_missing_credential() {
+    let runtime = Runtime::new(json!({"status":"allowed"}));
+    let mut agent = Agent::new(&runtime);
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["memory__add"]);
+    let path = agent.folder.join("credential");
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    runtime.answer(json!({"status":"revoked"}));
+    runtime.hang_up();
+    agent.wait_for_change();
+    assert!(!path.exists());
+    assert_eq!(runtime.presented().len(), 1);
+    std::fs::rename(&saved, &path).unwrap();
+    runtime.answer(json!({"status":"allowed"}));
+    agent.wait_for_change();
+    assert_eq!(agent.tools(), ["memory__add"]);
+    let attempts = runtime.presented();
+    assert_eq!(attempts[0]["secret"], attempts[1]["secret"]);
+    assert_eq!(attempts[1]["checkOnly"], true);
+}
+
+#[test]
 fn a_restarted_runtime_is_found_again_without_repeating_a_call() {
     let runtime = Runtime::new(json!({"status": "allowed"}));
     let mut agent = Agent::new(&runtime);
     assert_eq!(agent.tools(), ["memory__add"]);
     assert!(!agent.call("memory__add", json!({})).1);
+    agent.changes = 0;
     runtime.hang_up();
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
@@ -523,6 +617,7 @@ fn a_restarted_runtime_is_found_again_without_repeating_a_call() {
         ["memory__add"],
         "the tools stay while the connection comes back"
     );
+    agent.wait_for_change();
     assert!(!agent.call("memory__add", json!({})).1);
     assert_eq!(runtime.script.lock().unwrap().calls, 2);
 
@@ -548,7 +643,9 @@ fn a_lost_connection_is_not_reported_as_one() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(agent.call("memory__add", json!({})).1);
+    agent.changes = 0;
     runtime.answer(json!({"status": "allowed"}));
+    agent.wait_for_change();
     assert!(!agent.call("memory__add", json!({})).1);
 }
 

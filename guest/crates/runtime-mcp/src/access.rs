@@ -17,6 +17,7 @@ pub const TOOL: &str = "runtime_access";
 
 /// How often a waiting agent looks whether the user has decided.
 const POLL: Duration = Duration::from_secs(3);
+const RESTORE_POLL: Duration = Duration::from_secs(5);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(30);
 /// A connection that lasted this long is opened again at once.
@@ -55,6 +56,33 @@ impl State {
             Self::Answered(access) => *access != Access::Busy,
             _ => false,
         }
+    }
+}
+
+enum Identity {
+    Start,
+    FirstRequest(Credential),
+    Existing,
+}
+
+impl Identity {
+    fn read(&mut self, path: &std::path::Path) -> std::io::Result<Credential> {
+        if matches!(self, Self::Start) {
+            let (credential, created) = Credential::open_or_create(path)?;
+            if created {
+                *self = Self::FirstRequest(credential);
+            } else {
+                *self = Self::Existing;
+                return Ok(credential);
+            }
+        }
+        let credential = Credential::existing(path)?;
+        if let Self::FirstRequest(first) = self
+            && *first != credential
+        {
+            *self = Self::Existing;
+        }
+        Ok(credential)
     }
 }
 
@@ -159,13 +187,14 @@ impl Gate {
     }
 
     fn work(&self, server: &Weak<Server>) {
+        let mut identity = Identity::Start;
         while let Some(renew) = self.wait_until_due() {
             let Some(server) = server.upgrade() else { return };
             if server.connected().is_some() {
                 self.look_again(&server);
                 self.progress.lock().unwrap().finish(State::Connected);
             } else {
-                self.attempt(&server, renew);
+                self.attempt(&server, renew, &mut identity);
             }
             self.changed.notify_all();
         }
@@ -222,8 +251,17 @@ impl Gate {
         None
     }
 
-    fn attempt(&self, server: &Arc<Server>, renew: bool) {
-        let state = self.present(server, renew);
+    fn attempt(&self, server: &Arc<Server>, renew: bool, identity: &mut Identity) {
+        let state = match identity.read(&self.pairing.credential) {
+            Ok(credential) => self.present(server, &credential, renew, !renew && matches!(identity, Identity::Existing)),
+            Err(error) => State::Broken(error.to_string()),
+        };
+        match state {
+            State::Answered(Access::Invalid) => *identity = Identity::Start,
+            State::Answered(Access::Busy) => {}
+            State::Connected | State::Answered(_) => *identity = Identity::Existing,
+            _ => {}
+        }
         let mut progress = self.progress.lock().unwrap();
         match &state {
             State::Connected => {
@@ -234,6 +272,10 @@ impl Gate {
             State::Answered(Access::Pending(_)) => {
                 progress.retry = FIRST_RETRY;
                 progress.try_in(POLL);
+            }
+            State::Broken(_) | State::Answered(Access::Revoked) => {
+                progress.retry = FIRST_RETRY;
+                progress.try_in(RESTORE_POLL);
             }
             State::Unreachable(_) | State::Forbidden | State::Answered(Access::Busy) => progress.back_off(),
             // Only the user can change this. Asking again by itself would bother them.
@@ -248,15 +290,15 @@ impl Gate {
         }
     }
 
-    fn present(&self, server: &Arc<Server>, renew: bool) -> State {
-        let credential = match Credential::open(&self.pairing.credential) {
-            Ok(credential) => credential,
-            Err(error) => return State::Broken(error.to_string()),
-        };
+    fn present(&self, server: &Arc<Server>, credential: &Credential, renew: bool, check_only: bool) -> State {
         let own = self.pairing.name.clone();
         let name = own.or_else(|| self.client.lock().unwrap().clone()).unwrap_or_default();
         let answer = server.endpoint.connect().and_then(|mut stream| {
-            let access = pairing::present(&mut stream, &credential, &name, renew)?;
+            let access = if check_only {
+                pairing::check_access(&mut stream, credential, &name)?
+            } else {
+                pairing::present(&mut stream, credential, &name, renew)?
+            };
             Ok((access, stream))
         });
         match answer {
@@ -291,14 +333,6 @@ impl Gate {
         self.wait_for(self.progress.lock().unwrap(), 1);
     }
 
-    /// Before the call of another tool. The connection may just have been lost, but a refusal stays one.
-    pub fn reconnect(&self) {
-        let refused = self.progress.lock().unwrap().state.is_refusal();
-        if !refused {
-            self.hurry(false);
-        }
-    }
-
     /// Whether the services of an earlier connection are still worth showing.
     pub fn is_refused(&self) -> bool {
         self.progress.lock().unwrap().state.is_refusal()
@@ -308,15 +342,18 @@ impl Gate {
     pub fn call(&self, arguments: &Value) -> Value {
         let renew = match self.progress.lock().unwrap().state {
             State::Answered(Access::Expired) => true,
-            State::Answered(Access::Denied | Access::Revoked) => arguments["retry"] == true,
-            _ => false,
+            _ => arguments["retry"] == true,
         };
         self.hurry(renew);
         text(&self.message(), false)
     }
 
     pub fn refusal(&self) -> Value {
-        text(&self.message(), true)
+        if self.is_refused() {
+            text(&self.message(), true)
+        } else {
+            text("收到调用时没有可用连接，未执行。请在连接恢复后重新调用。", true)
+        }
     }
 
     fn message(&self) -> String {
@@ -336,7 +373,7 @@ impl Gate {
             State::Forbidden => "这台设备的系统策略禁止当前应用连接 Runtime，重试没有用。\
                                  需要设备提供方在系统的 SELinux 策略里放行。"
                 .to_owned(),
-            State::Broken(error) => format!("无法使用口令文件 {file}：{error}。请检查这个路径，处理后再次调用 {TOOL}。"),
+            State::Broken(error) => format!("无法使用口令文件 {file}：{error}。请检查这个路径，修复后会自动重试。"),
             State::Answered(Access::Pending(code)) => format!(
                 "等待用户允许，配对码：{}。请用户打开这台设备上的「Runtime 管理」，在「智能体接入」里核对配对码，\
                  选择可以使用的服务，再点「允许」。允许后会自动连接，不需要重启。",
@@ -346,7 +383,7 @@ impl Gate {
                 "用户拒绝了这次接入。请不要自行重复申请。用户明确要求重新接入时，用参数 {{\"retry\": true}} 调用 {TOOL}。"
             ),
             State::Answered(Access::Revoked) => format!(
-                "用户已经撤销这里的接入授权。请不要自行重复申请。用户明确要求重新接入时，用参数 {{\"retry\": true}} 调用 {TOOL}。"
+                "当前没有接入授权。若已撤销，用户可在「Runtime 管理」的「智能体接入」里点「恢复接入」。如果没有这条记录，只有用户明确要求重新申请时才用参数 {{\"retry\": true}} 调用 {TOOL}。"
             ),
             State::Answered(Access::Expired) => {
                 format!("接入申请没有及时处理，已经失效。再次调用 {TOOL} 会重新申请并得到新的配对码。")

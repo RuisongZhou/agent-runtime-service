@@ -54,7 +54,7 @@ class PairingsTest {
     }
 
     private fun Pairings.ask(n: Int, uid: Int = APP, name: String = "agent", renew: Boolean = false, stream: Closeable = Stream()) =
-        present(uid, secret(n), name, renew, stream)
+        present(uid, secret(n), name, renew, stream = stream)
 
     private fun Pairings.allowOnly(vararg services: String): String {
         val request = requests().single()
@@ -178,6 +178,117 @@ class PairingsTest {
         val second = pairings.allowOnly("screen")
         assertNotEquals(first, second)
         assertEquals(listOf(second), open().agents().map { it.id() })
+    }
+
+    @Test
+    fun restorationUsesOnlyTheLastGrantAndRetiresTheOldIdentity() {
+        val id = open().run {
+            ask(1, name = "verified")
+            val first = allowOnly("screen")
+            assertEquals(Outcome.DONE, change(first, setOf("memory"), installed))
+            assertEquals(Outcome.DONE, revoke(first))
+            first
+        }
+        val pairings = open()
+        val state = pairings.snapshot()
+        assertFalse(state.toString().contains(sha256(secret(1))))
+        assertEquals("verified", state.getValue("names").jsonObject.string(id))
+        assertEquals(id, state.getValue("revoked").jsonArray.single().jsonObject.id())
+        assertEquals(Status.INVALID, pairings.ask(1, uid = OTHER_APP, renew = true).status)
+        val code = pairings.ask(1, name = "changed", renew = true).code!!
+        val pending = pairings.requests().single().id()
+        assertEquals(Outcome.DONE, pairings.restore(id))
+        assertEquals(Outcome.GONE, pairings.allow(pending, code, installed, installed))
+        assertEquals(Outcome.GONE, pairings.restore(id))
+        assertEquals(Status.INVALID, pairings.ask(1, uid = OTHER_APP).status)
+        val restored = open()
+        val next = restored.ask(1).caller!!.callerId
+        assertNotEquals(id, next)
+        val active = restored.agents().single()
+        assertEquals("verified", active.string("name"))
+        assertEquals("[\"memory\"]", active.getValue("services").toString())
+        assertEquals(Outcome.DONE, restored.change(next, installed, installed))
+        assertEquals(Outcome.DONE, restored.revoke(next))
+        assertEquals(Outcome.GONE, restored.restore(id))
+        assertEquals(Outcome.DONE, restored.restore(next))
+    }
+
+    @Test
+    fun aCheckCannotApplyEvenAfterEvictionAndDenialDoesNotCreateAGrant() {
+        val pairings = open()
+        val code = pairings.ask(1).code!!
+        val id = pairings.requests().single().id()
+        pairings.deny(id, code)
+        assertEquals(Outcome.GONE, pairings.restore(id))
+        val ids = (2..66).map { n ->
+            pairings.ask(n, uid = APP + n)
+            pairings.allowOnly("memory").also { pairings.revoke(it) }
+        }
+        val again = open()
+        assertEquals(ids.drop(1), again.snapshot().getValue("revoked").jsonArray.map { it.jsonObject.id() })
+        assertEquals(Outcome.GONE, again.restore(ids.first()))
+        assertEquals(Status.REVOKED, again.ask(2, uid = APP + 2).status)
+        assertEquals(Status.REVOKED, again.present(APP, secret(80), "", true, checkOnly = true) {}.status)
+        assertTrue(again.requests().isEmpty())
+    }
+
+    @Test
+    fun aFullRecordCanAlwaysStoreARevocationEvenAfterMoreDenials() {
+        val pairings = open()
+        val services = (1..15).map { it.toString().padStart(128, 'a') }.toSet()
+        val ids = mutableListOf<String>()
+        for (number in 1..64) {
+            val code = pairings.ask(number, uid = APP + number).code!!
+            val id = pairings.requests().single().id()
+            if (pairings.allow(id, code, services, services) == Outcome.FAILED) {
+                pairings.deny(id, code)
+                break
+            }
+            ids.add(id)
+        }
+        assertTrue(ids.size in 55..63)
+        for (number in 100..230) {
+            val code = pairings.ask(number, uid = APP + number).code!!
+            pairings.deny(pairings.requests().single().id(), code)
+        }
+        assertEquals(Outcome.DONE, pairings.revoke(ids.first()))
+        assertFalse(pairings.unsaved())
+        val again = open()
+        assertEquals(ids.drop(1), again.agents().map { it.id() })
+        assertEquals(Outcome.DONE, again.restore(ids.first()))
+    }
+
+    @Test
+    fun aFullGrantListDoesNotConsumeTheRevokedRecord() {
+        val pairings = open()
+        pairings.ask(1)
+        val old = pairings.allowOnly("memory")
+        pairings.revoke(old)
+        val ids = (2..65).map {
+            pairings.ask(it, uid = APP + it)
+            pairings.allowOnly("memory")
+        }
+        assertEquals(Outcome.FULL, pairings.restore(old))
+        pairings.revoke(ids.first())
+        assertEquals(Outcome.DONE, pairings.restore(old))
+    }
+
+    @Test
+    fun aFailedRestoreLeavesTheRevocationForTheWriterAndSuccessSupersedesIt() {
+        val pairings = open()
+        pairings.ask(1)
+        val id = pairings.allowOnly("memory")
+        val blocker = File(file.path + ".tmp").apply { mkdir() }
+        assertEquals(Outcome.FAILED, pairings.revoke(id))
+        assertEquals(Outcome.FAILED, pairings.restore(id))
+        assertTrue(pairings.unsaved())
+        assertEquals(Status.REVOKED, pairings.ask(1).status)
+        blocker.delete()
+        assertEquals(Outcome.DONE, pairings.restore(id))
+        assertFalse(pairings.unsaved())
+        val next = pairings.ask(1).caller!!.callerId
+        Thread.sleep(150)
+        assertEquals(next, open().ask(1).caller!!.callerId)
     }
 
     @Test
@@ -358,11 +469,16 @@ class PairingsTest {
             val record = JsonObject(change(BoundedJson.parseObject(file.readBytes()).getValue("record").jsonObject))
             file.writeText(JsonObject(mapOf("sha256" to JsonPrimitive(sha256(BoundedJson.canonical(record))), "record" to record)).toString())
         }
-        rewrite { it - "version" }
+        rewrite { it - "version" - "revoked" }
         assertEquals(id, open().ask(1).caller?.callerId)
-        rewrite { it + ("version" to JsonPrimitive(1)) }
+        rewrite { it + ("version" to JsonPrimitive(1)) + ("closed" to JsonObject(mapOf(sha256(secret(2)) to JsonPrimitive("REVOKED")))) }
+        val old = open()
+        assertEquals(Status.REVOKED, old.ask(2).status)
+        assertTrue(old.snapshot().getValue("revoked").jsonArray.isEmpty())
+        assertEquals(Status.PENDING, old.ask(2, renew = true).status)
+        old.allowOnly("screen")
         assertEquals(id, open().ask(1).caller?.callerId)
-        for (later in listOf(JsonPrimitive(2), JsonPrimitive("1"), JsonNull)) {
+        for (later in listOf(JsonPrimitive(3), JsonPrimitive("1"), JsonNull)) {
             rewrite { it + ("version" to later) }
             assertTrue(open().agents().isEmpty())
         }

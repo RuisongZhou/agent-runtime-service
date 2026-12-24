@@ -93,7 +93,7 @@ class Telemetry(private val sink: EventSink) {
         const val MAX_COUNTERS = 2_000
         val DIAGNOSTIC_FIELDS = setOf("where", "code", "service", "capability", "reason", "caller", "status", "execution", "suspended", "cause")
         val DIAGNOSTIC_KINDS = setOf(
-            "agent_requested", "agent_allowed", "agent_denied", "agent_changed", "agent_revoked",
+            "agent_requested", "agent_allowed", "agent_denied", "agent_changed", "agent_revoked", "agent_restored",
             "internal_error", "disconnected", "guest_stream_failed", "guest_refused", "binding_lost", "contract_conflict",
             "call_refused", "cancel_not_delivered", "hold_state_missing", "hold_acquired", "hold_released", "hold_check_finished",
         )

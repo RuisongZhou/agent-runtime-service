@@ -193,6 +193,7 @@ class AgentAccessTest {
                 assertEquals(Process.myUid().toString(), request.text("uid"))
                 assertEquals("invalid", access.allow(id, code, arrayOf("fixture.unknown")))
                 assertEquals("done", access.allow(id, code, arrayOf("fixture.alpha")))
+                var current = id
                 try {
                     Agent().use { agent ->
                         assertEquals("allowed", agent.present(secret).text("status"))
@@ -215,8 +216,23 @@ class AgentAccessTest {
                         assertTrue(agent.ended())
                     }
                     assertEquals("revoked", Agent().use { it.present(secret) }.text("status"))
+                    val revoked = access.list("revoked").single { it.text("id") == id }
+                    assertEquals("[\"fixture.alpha\"]", revoked.getValue("services").toString())
+                    assertEquals("done", access.restore(id))
+                    current = access.list("agents").single { it.text("uid") == Process.myUid().toString() }.text("id")
+                    assertTrue(current != id)
+                    assertEquals("gone", access.restore(id))
+                    assertTrue(access.list("revoked").none { it.text("id") == id })
+                    Agent().use { agent ->
+                        agent.send(Frames.PAIR, """{"secret":"$secret","checkOnly":true}""")
+                        assertEquals("allowed", agent.expect(Frames.PAIR_RESULT).text("status"))
+                        val services = agent.hello().request("discover", """"detail":"summary"""").getValue("result").jsonObject.getValue("services").jsonArray
+                        assertEquals(listOf("fixture.alpha"), services.map { it.jsonObject.text("serviceId") })
+                        assertEquals("done", access.change(current, arrayOf("fixture.beta")))
+                    }
                 } finally {
-                    access.revoke(id)
+                    access.revoke(current)
+                    Device.forgetRevoked(current)
                 }
             }
         }

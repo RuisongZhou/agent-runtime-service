@@ -168,10 +168,15 @@ impl Server {
                 .unwrap()
                 .insert(id.to_string(), Running::Preparing { cancelled: false });
         }
+        let received_on = if method == "tools/call" && self.gate.is_some() {
+            self.connected()
+        } else {
+            None
+        };
         // Tool calls can take long, and cancellation has to be read meanwhile.
         let server = Arc::clone(self);
         std::thread::spawn(move || {
-            let answer = match server.handle(&id, &method, &message["params"]) {
+            let answer = match server.handle(&id, &method, &message["params"], received_on) {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 Err((code, text)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}),
             };
@@ -180,7 +185,13 @@ impl Server {
         });
     }
 
-    fn handle(self: &Arc<Self>, id: &Value, method: &str, params: &Value) -> Result<Value, (i32, String)> {
+    fn handle(
+        self: &Arc<Self>,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        received_on: Option<Client>,
+    ) -> Result<Value, (i32, String)> {
         match method {
             "initialize" => {
                 let requested = params["protocolVersion"].as_str().unwrap_or_default();
@@ -199,7 +210,7 @@ impl Server {
                 Some(gate) => Ok(json!({"tools": self.available(gate)})),
                 None => Ok(json!({"tools": self.refresh()?.tools})),
             },
-            "tools/call" => self.call(id, params),
+            "tools/call" => self.call(id, params, received_on),
             _ => Err((-32601, format!("unknown method {method}"))),
         }
     }
@@ -354,21 +365,20 @@ impl Server {
             .ok_or_else(|| (-32602, format!("unknown tool {name}, list the tools again")))
     }
 
-    fn call(self: &Arc<Self>, id: &Value, params: &Value) -> Result<Value, (i32, String)> {
-        if let Some(gate) = &self.gate {
+    fn call(self: &Arc<Self>, id: &Value, params: &Value, received_on: Option<Client>) -> Result<Value, (i32, String)> {
+        let client = if let Some(gate) = &self.gate {
             gate.start(self);
             if params["name"] == access::TOOL {
                 return Ok(gate.call(&params["arguments"]));
             }
-            if self.connected().is_none() {
-                gate.reconnect();
-            }
-            if self.connected().is_none() {
+            let Some(client) = received_on.filter(Client::is_connected) else {
                 return Ok(gate.refusal());
-            }
-        }
+            };
+            client
+        } else {
+            self.client()?
+        };
         let target = self.target(params["name"].as_str().unwrap_or_default())?;
-        let client = self.client()?;
         let key = target.keyed.then(|| {
             params["_meta"][KEY_META]
                 .as_str()
