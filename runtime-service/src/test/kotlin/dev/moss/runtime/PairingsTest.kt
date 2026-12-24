@@ -4,6 +4,7 @@ import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.sha256
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.AppIdentity
 import dev.moss.runtime.policy.Pairings
 import dev.moss.runtime.policy.Pairings.Outcome
 import dev.moss.runtime.policy.Pairings.Status
@@ -60,6 +61,302 @@ class PairingsTest {
         val request = requests().single()
         assertEquals(Outcome.DONE, allow(request.id(), request.string("code")!!, services.toSet(), installed))
         return request.id()
+    }
+
+    private val signed = AppIdentity("example.agent", secret(100))
+    private val packages = mutableMapOf(APP to signed)
+    private fun runtime() = Pairings(file, telemetry, resolve = packages::get)
+    private fun Pairings.trust() = trust(signed, APP, setOf("screen"), installed)
+
+    @Test
+    fun ordinaryPairingPinsAnIdentityFirstVerifiedAtApproval() {
+        val policy = runtime()
+        packages.clear()
+        policy.ask(1)
+        packages[APP] = signed
+        val id = policy.allowOnly("memory")
+        assertEquals(signed.certificate, runtime().agents().single().string("certificate"))
+        assertEquals("false", runtime().agents().single()["trusted"].toString())
+        assertFalse("packageName" in runtime().agents().single())
+        assertEquals(signed.packageName, runtime().agents().single().string("pairedPackageName"))
+        packages[APP] = signed.copy(certificate = secret(9))
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        packages[APP] = signed
+        assertEquals(id, runtime().ask(1).caller!!.callerId)
+    }
+
+    @Test
+    fun aNewSignersDenialAndApprovalBothPreserveTheOriginalRevocation() {
+        val policy = runtime()
+        policy.ask(1)
+        val id = policy.allowOnly("memory")
+        policy.revoke(id)
+        packages[APP] = signed.copy(certificate = secret(9))
+        val code = policy.ask(1, renew = true).code!!
+        assertEquals(Outcome.DONE, policy.deny(policy.requests().single().id(), code))
+        assertEquals(Status.DENIED, runtime().ask(1).status)
+        packages[APP] = signed
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        packages[APP] = signed.copy(certificate = secret(9))
+        policy.ask(1, renew = true)
+        val other = policy.allowOnly("screen")
+        assertEquals(other, runtime().ask(1).caller!!.callerId)
+        assertEquals(id, runtime().snapshot().getValue("revoked").jsonArray.single().jsonObject.id())
+        packages[APP] = signed
+        assertEquals(Outcome.DONE, runtime().trust())
+        assertEquals(Status.REVOKED, runtime().ask(3).status)
+        assertEquals(other, runtime().agents().single().id())
+    }
+
+    @Test
+    fun unresolvedApprovalCannotReplaceAKnownDecision() {
+        val policy = runtime()
+        policy.ask(1)
+        val id = policy.allowOnly("memory")
+        assertEquals(Outcome.DONE, policy.revoke(id))
+        packages.clear()
+        val code = policy.ask(1, renew = true).code!!
+        assertEquals(Outcome.GONE, policy.allow(policy.requests().single().id(), code, installed, installed))
+        assertTrue(policy.agents().isEmpty())
+        packages[APP] = signed
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        assertEquals(Outcome.DONE, runtime().restore(id))
+        assertEquals(Status.ALLOWED, runtime().ask(1).status)
+    }
+
+    @Test
+    fun decisionsForDifferentSignersSurviveRenewalAndRestoration() {
+        val other = signed.copy(certificate = secret(90))
+        val first = runtime()
+        first.ask(1)
+        val original = first.allowOnly("memory")
+        first.revoke(original)
+        packages[APP] = other
+        val code = first.ask(1, renew = true).code!!
+        first.deny(first.requests().single().id(), code)
+        packages[APP] = signed
+        first.ask(1, renew = true)
+        val renewed = first.allowOnly("memory")
+        packages[APP] = other
+        assertEquals(Status.DENIED, runtime().ask(1).status)
+        first.revoke(renewed)
+        first.ask(1, renew = true)
+        val second = first.allowOnly("screen")
+        first.revoke(second)
+        assertEquals(2, runtime().snapshot().getValue("revoked").jsonArray.size)
+        assertEquals(Outcome.GONE, runtime().restore(renewed))
+        assertEquals(Outcome.DONE, runtime().restore(second))
+        assertEquals(Status.ALLOWED, runtime().ask(1).status)
+        packages[APP] = signed
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        assertEquals(Outcome.DONE, runtime().restore(renewed))
+        assertEquals(Status.ALLOWED, runtime().ask(1).status)
+        assertTrue(runtime().snapshot().getValue("revoked").jsonArray.isEmpty())
+    }
+
+    @Test
+    fun anOlderSignerCannotProvideAnAlternatePathAfterRevocation() {
+        val policy = runtime()
+        packages[APP] = signed.copy(certificate = secret(90))
+        policy.ask(1)
+        val previous = policy.allowOnly("memory")
+        packages[APP] = signed
+        policy.trust()
+        val trusted = policy.ask(2).caller!!.callerId
+        policy.revoke(trusted)
+        packages.clear()
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        packages[APP] = signed
+        policy.removeTrust(trusted)
+        assertEquals(Status.REVOKED, policy.ask(1).status)
+        assertEquals(Status.PENDING, policy.ask(1, renew = true).status)
+        val current = policy.allowOnly("screen")
+        assertNotEquals(previous, current)
+        assertEquals(current, runtime().agents().single().id())
+    }
+
+    @Test
+    fun anUnknownOwnerCannotReuseAnOlderGrantWhileWaitingOrAfterDenial() {
+        val policy = runtime()
+        val old = signed.copy(certificate = secret(90))
+        packages[APP] = old
+        policy.ask(1)
+        val id = policy.allowOnly("memory")
+        packages[APP] = signed
+        policy.trust()
+        val trusted = policy.ask(2).caller!!.callerId
+        policy.revoke(trusted)
+        policy.removeTrust(trusted)
+        val code = policy.ask(1, renew = true).code!!
+        packages.clear()
+        assertEquals(Status.PENDING, policy.ask(1).status)
+        assertEquals(Outcome.DONE, policy.deny(policy.requests().single().id(), code))
+        assertEquals(Status.DENIED, runtime().ask(1).status)
+        packages[APP] = old
+        assertEquals(id, runtime().ask(1).caller!!.callerId)
+    }
+
+    @Test
+    fun aMovedAppDoesNotReserveItsOldUidForPairing() {
+        val policy = Pairings(file, telemetry, resolve = packages::get, installedUid = { OTHER_APP })
+        policy.trust()
+        packages.clear()
+        policy.ask(5)
+        val ordinary = policy.allowOnly("screen")
+        assertEquals(ordinary, policy.ask(5).caller!!.callerId)
+        policy.revoke(ordinary)
+        assertEquals(Outcome.DONE, policy.restore(ordinary))
+    }
+
+    @Test
+    fun aDamagedOrMissingPermitCannotGrantAccess() {
+        val policy = runtime()
+        policy.trust()
+        val id = policy.agents().single().id()
+        val permit = File(file.path + ".permit-" + sha256(id))
+        permit.writeText(id.dropLast(1) + if (id.last() == 'a') "b" else "a")
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        assertEquals(Outcome.DONE, runtime().restore(id))
+        assertEquals(Status.ALLOWED, runtime().ask(1).status)
+    }
+
+    @Test
+    fun anUnresolvedRequestCannotOpenASecondPathAroundTrust() {
+        val policy = runtime()
+        assertEquals(Outcome.DONE, policy.trust())
+        val trusted = policy.agents().single().id()
+        packages.clear()
+        val code = policy.ask(9).code!!
+        val pending = policy.requests().single().id()
+        assertEquals(Outcome.GONE, policy.allow(pending, code, installed, installed))
+        packages[APP] = signed
+        policy.revoke(trusted)
+        assertTrue(policy.requests().isEmpty())
+        assertEquals(Status.REVOKED, policy.ask(9).status)
+        packages.clear()
+        assertEquals(Status.PENDING, policy.ask(9).status)
+        assertTrue(policy.agents().isEmpty())
+    }
+
+    @Test
+    fun recycledUidDoesNotMergeASeparateAppsRevocation() {
+        val policy = runtime()
+        packages[APP] = AppIdentity("example.old", secret(9))
+        policy.ask(1)
+        val old = policy.allowOnly("screen")
+        policy.revoke(old)
+        packages[APP] = signed
+        assertEquals(Outcome.DONE, policy.trust())
+        val trusted = policy.ask(1).caller!!.callerId
+        assertEquals(Outcome.DONE, policy.removeTrust(trusted))
+        packages[APP] = AppIdentity("example.old", secret(9))
+        assertEquals(Outcome.DONE, runtime().restore(old))
+    }
+
+    @Test
+    fun trustedWithdrawalSurvivesRestartWhilePrimaryWriteIsBlocked() {
+        val policy = runtime()
+        assertEquals(Outcome.DONE, policy.trust())
+        val id = policy.agents().single().id()
+        val blocker = File(file.path + ".tmp").apply { mkdir() }
+        assertEquals(Outcome.FAILED, policy.revoke(id))
+        assertEquals(Status.REVOKED, runtime().ask(2, renew = true).status)
+        blocker.delete()
+        assertEquals(Outcome.DONE, policy.restore(id))
+        assertEquals(Status.ALLOWED, runtime().ask(2).status)
+    }
+
+    @Test
+    fun trustedAppsMustMatchAtConfirmationAndOnEveryConnection() {
+        val policy = runtime()
+        packages.clear()
+        assertEquals(Outcome.GONE, policy.trust())
+        packages[APP] = signed.copy(certificate = secret(101))
+        assertEquals(Outcome.GONE, policy.trust())
+        packages[APP] = signed
+        assertEquals(Outcome.INVALID, policy.trust(signed, APP, emptySet(), installed))
+        assertEquals(Outcome.DONE, policy.trust())
+        val caller = policy.ask(1).caller!!
+        assertFalse(caller.diagnostics)
+        assertTrue(policy.requests().isEmpty())
+        packages[APP] = signed.copy(packageName = "example.other")
+        assertEquals(Status.PENDING, policy.ask(2, name = signed.packageName).status)
+        packages[APP] = signed.copy(certificate = secret(101))
+        assertEquals(Status.PENDING, policy.ask(1).status)
+        packages.clear()
+        assertEquals(Status.REVOKED, policy.present(APP, secret(3), "", false, true) {}.status)
+        packages[OTHER_APP] = signed
+        assertEquals(caller, runtime().ask(4, uid = OTHER_APP).caller)
+    }
+
+    @Test
+    fun trustRetiresEveryMatchingGrantAndRequestAndNeverResurrectsThem() {
+        val policy = runtime()
+        val old = (1..2).map { policy.ask(it); policy.allowOnly("memory") }
+        val withdrawn = mutableListOf<String>()
+        policy.onChange = { id, _ -> withdrawn += id }
+        val code = policy.ask(3).code!!
+        val pending = policy.requests().single().id()
+        assertEquals(Outcome.DONE, policy.trust())
+        assertEquals(old, withdrawn)
+        assertTrue(policy.requests().isEmpty())
+        assertEquals(Outcome.GONE, policy.allow(pending, code, installed, installed))
+        val app = policy.agents().single()
+        assertEquals(listOf(JsonPrimitive("screen")), app.getValue("services").jsonArray.toList())
+        for (number in 1..4) assertEquals(app.id(), policy.ask(number).caller!!.callerId)
+        assertEquals(Status.BUSY, policy.ask(5).status)
+        assertEquals(Outcome.DONE, policy.removeTrust(app.id()))
+        assertEquals(Status.PENDING, runtime().ask(1).status)
+    }
+
+    @Test
+    fun versionTwoRevocationsSurviveMigrationAndBlockTrustUntilExplicitRestore() {
+        val previous = open()
+        previous.ask(1)
+        val old = previous.allowOnly("memory")
+        previous.revoke(old)
+        previous.ask(2, OTHER_APP)
+        val other = previous.allowOnly("memory")
+        val record = BoundedJson.parseObject(file.readBytes()).getValue("record").jsonObject
+        val v2 = JsonObject(record + ("version" to JsonPrimitive(2)))
+        file.writeText(JsonObject(mapOf("sha256" to JsonPrimitive(sha256(BoundedJson.canonical(v2))), "record" to v2)).toString())
+        assertEquals(Status.REVOKED, runtime().ask(1).status)
+        assertEquals(Outcome.DONE, runtime().trust())
+        val policy = runtime()
+        assertEquals(other, policy.ask(2, OTHER_APP).caller!!.callerId)
+        assertEquals(Outcome.GONE, policy.restore(old))
+        assertEquals(Status.REVOKED, policy.ask(3, renew = true).status)
+        val blocked = policy.snapshot().getValue("revoked").jsonArray.single().jsonObject.id()
+        assertEquals(Outcome.DONE, policy.restore(blocked))
+        val current = policy.ask(4).caller!!
+        assertNotEquals(blocked, current.callerId)
+        assertEquals(Outcome.DONE, policy.revoke(current.callerId))
+        assertEquals(Outcome.GONE, policy.trust())
+        packages[OTHER_APP] = signed
+        assertEquals(Status.REVOKED, runtime().ask(5, OTHER_APP, renew = true).status)
+        assertEquals(Outcome.DONE, runtime().removeTrust(current.callerId))
+        assertEquals(Status.PENDING, runtime().ask(6).status)
+    }
+
+    @Test
+    fun pairedHistoryCannotEvictATrustedRevocation() {
+        val policy = runtime()
+        assertEquals(Outcome.DONE, policy.trust())
+        val id = policy.agents().single().id()
+        policy.revoke(id)
+        repeat(65) { index ->
+            policy.ask(index, 12_000 + index)
+            policy.revoke(policy.allowOnly("memory"))
+        }
+        repeat(32) { index ->
+            val app = signed.copy(packageName = "example.app" + index)
+            val uid = 14_000 + index
+            packages[uid] = app
+            assertEquals(if (index == 31) Outcome.FULL else Outcome.DONE, policy.trust(app, uid, installed, installed))
+        }
+        assertEquals(Status.REVOKED, runtime().ask(101).status)
+        assertEquals(Outcome.DONE, runtime().restore(id))
     }
 
     @Test
@@ -230,6 +527,20 @@ class PairingsTest {
         assertEquals(Status.REVOKED, again.ask(2, uid = APP + 2).status)
         assertEquals(Status.REVOKED, again.present(APP, secret(80), "", true, checkOnly = true) {}.status)
         assertTrue(again.requests().isEmpty())
+    }
+
+    @Test
+    fun identityMetadataAndTrustedAppsLeaveTheOriginalPairingBudgetAvailable() {
+        val policy = runtime()
+        val services = (1..15).map { it.toString().padStart(128, 'a') }.toSet()
+        repeat(60) { index ->
+            val uid = 12_000 + index
+            packages[uid] = signed.copy(packageName = "example.package" + index)
+            val code = policy.ask(index, uid).code!!
+            assertEquals(Outcome.DONE, policy.allow(policy.requests().single().id(), code, services, services))
+        }
+        assertEquals(Outcome.DONE, policy.trust(signed, APP, services, services))
+        assertEquals(61, runtime().agents().size)
     }
 
     @Test
@@ -478,7 +789,7 @@ class PairingsTest {
         assertEquals(Status.PENDING, old.ask(2, renew = true).status)
         old.allowOnly("screen")
         assertEquals(id, open().ask(1).caller?.callerId)
-        for (later in listOf(JsonPrimitive(3), JsonPrimitive("1"), JsonNull)) {
+        for (later in listOf(JsonPrimitive(4), JsonPrimitive("1"), JsonNull)) {
             rewrite { it + ("version" to later) }
             assertTrue(open().agents().isEmpty())
         }

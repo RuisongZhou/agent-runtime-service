@@ -16,6 +16,7 @@ import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.ContractNames
 import dev.moss.runtime.contract.FrameReader
 import dev.moss.runtime.contract.Frames
+import dev.moss.runtime.contract.sha256
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
@@ -170,6 +171,68 @@ class AgentAccessTest {
             } finally {
                 stop.set(true)
                 slow.forEach { it.join(15_000) }
+            }
+        }
+    }
+
+    @Test
+    fun trustFollowsTheInstalledSignerAndRevocationAppliesToAllSecrets() {
+        Device.install("alpha")
+        Device.install("beta")
+        TestApp().use { app ->
+            assumeAppsMayConnect()
+            assertTrue(app.services(refresh = true).keys.containsAll(listOf("fixture.alpha", "fixture.beta")))
+            val name = Device.context.packageName
+            val uid = Process.myUid()
+            val flags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+            val signer = Device.context.packageManager.getPackageInfo(name, flags).signingInfo!!.apkContentsSigners.single()
+            val fingerprint = sha256(signer.toByteArray())
+            val selected = arrayOf("fixture.alpha")
+            fun fresh() = UUID.randomUUID().toString().replace("-", "").repeat(2)
+            manage { access ->
+                fun records() = access.list("agents") + access.list("revoked")
+                check(records().none { it.text("uid") == uid.toString() || it["packageName"]?.toString() == "\"$name\"" })
+                assertEquals("gone", access.trust(name, uid, "0".repeat(64), selected))
+                assertEquals("gone", access.trust("example.other", uid, fingerprint, selected))
+                assertEquals("gone", access.trust(name, Process.SHELL_UID, fingerprint, selected))
+                assertEquals("invalid", access.trust(name, uid, fingerprint, emptyArray()))
+                val first = fresh()
+                assertEquals("pending", Agent().use { it.present(first) }.text("status"))
+                assertEquals("done", access.trust(name, uid, fingerprint, selected))
+                fun current() = records().single { it.text("uid") == uid.toString() }
+                try {
+                    val trusted = current()
+                    val id = trusted.text("id")
+                    assertEquals(name, trusted.text("packageName"))
+                    assertEquals(fingerprint, trusted.text("certificate"))
+                    assertTrue(access.list("requests").none { it.text("uid") == uid.toString() })
+                    Agent().use { agent ->
+                        assertEquals("allowed", agent.present(first).text("status"))
+                        val services = agent.hello().request("discover", """"detail":"summary"""").getValue("result").jsonObject.getValue("services").jsonArray
+                        assertEquals(listOf("fixture.alpha"), services.map { it.jsonObject.text("serviceId") })
+                        fun echo(service: String) = agent.request(
+                            "call", """"serviceId":"$service","capabilityId":"echo","capabilityVersion":"1.0","payload":{"encoding":"application/json","data":{}}""",
+                        )
+                        assertEquals("ok", echo("fixture.alpha").text("status"))
+                        assertEquals("CAPABILITY_UNAVAILABLE", echo("fixture.beta").getValue("error").jsonObject.text("code"))
+                        assertEquals("allowed", Agent().use { it.present(fresh()) }.text("status"))
+                        assertEquals("done", access.revoke(id))
+                        assertTrue(agent.ended())
+                    }
+                    assertEquals("revoked", Agent().use { it.present(fresh()) }.text("status"))
+                    assertEquals("gone", access.trust(name, uid, fingerprint, selected))
+                    assertEquals("done", access.restore(id))
+                    assertTrue(id != current().text("id"))
+                    assertEquals("allowed", Agent().use { it.present(fresh()) }.text("status"))
+                    assertEquals("done", access.change(current().text("id"), arrayOf("fixture.beta")))
+                    assertEquals("[\"fixture.beta\"]", current().getValue("services").toString())
+                } finally {
+                    assertEquals("done", access.removeTrust(current().text("id")))
+                }
+                Agent().use { agent ->
+                    agent.send(Frames.PAIR, """{"secret":"$first","checkOnly":true}""")
+                    assertEquals("revoked", agent.expect(Frames.PAIR_RESULT).text("status"))
+                }
             }
         }
     }

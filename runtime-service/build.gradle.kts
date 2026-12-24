@@ -9,8 +9,8 @@ android {
         applicationId = "dev.moss.runtime"
         minSdk = 34
         targetSdk = 36
-        versionCode = providers.gradleProperty("runtimeVersionCode").map(String::toInt).getOrElse(13)
-        versionName = "0.4.0"
+        versionCode = providers.gradleProperty("runtimeVersionCode").map(String::toInt).getOrElse(14)
+        versionName = "0.5.0"
         // Reported to clients and in diagnostics, so tests can prove that the Runtime was not rebuilt.
         val buildId = providers.gradleProperty("runtimeBuildId").orElse("local")
         buildConfigField("String", "BUILD_ID", "\"$versionName+${buildId.get()}\"")

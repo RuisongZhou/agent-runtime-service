@@ -46,6 +46,13 @@ internal class AccessConnection(private val context: Context, private val publis
 
     fun shutdown() = worker.shutdown()
 
+    fun apps(show: (List<AppChoice>) -> Unit) {
+        worker.execute {
+            val choices = runCatching { installedApps(context.packageManager) }.getOrDefault(emptyList())
+            handler.post { show(choices) }
+        }
+    }
+
     private fun bind() {
         if (context.checkSelfPermission(ContractNames.PERMISSION_MANAGE_AGENTS) != PackageManager.PERMISSION_GRANTED) {
             return publish(AccessState(null, "缺少接入管理权限，或当前 Runtime 版本不支持接入管理。"))
@@ -82,7 +89,15 @@ internal class AccessConnection(private val context: Context, private val publis
         reading = true
         worker.execute {
             val access = try {
-                parseAccess(reader.snapshot)
+                parseAccess(reader.snapshot)?.let { state ->
+                    val packages = (state.paired.values + state.trusted.values).map { it.packageName }.distinct()
+                        .associateWith { installedApp(context.packageManager, it) }
+                    val unverified = (state.paired + state.trusted).filter { (id, app) ->
+                        val current = packages[app.packageName]
+                        current?.certificate != app.certificate || (id in state.paired && current.uid != app.uid)
+                    }.keys
+                    state.copy(unverified = unverified)
+                }
             } catch (_: RemoteException) {
                 null
             } catch (_: RuntimeException) {

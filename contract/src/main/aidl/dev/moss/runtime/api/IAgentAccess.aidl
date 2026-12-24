@@ -18,4 +18,6 @@ interface IAgentAccess {
     String change(String agentId, in String[] serviceIds);
     String revoke(String agentId);
     String restore(String revokedId);
+    String trust(String packageName, int uid, String certificate, in String[] serviceIds);
+    String removeTrust(String agentId);
 }

@@ -38,6 +38,8 @@ internal class OpenDecision(decision: Decision, private var outcome: String? = n
     val problem: String?
         get() = when {
             outcome == null || outcome == DONE -> null
+            decision.kind == Decision.Kind.TRUST && outcome == GONE -> "应用身份已变化、已在名单中或无法核实。请重新选择。"
+            decision.kind == Decision.Kind.TRUST && outcome == "full" -> "受信应用已达上限，请先移出其他应用。"
             unstored -> when (record) {
                 Record.MISSING -> "已经停止接入，但还没有写入存储。Runtime 会自动重试保存，在此之前请不要重启设备。"
                 Record.STORED -> "已经停止接入，并且已经保存。"
@@ -52,7 +54,7 @@ internal class OpenDecision(decision: Decision, private var outcome: String? = n
 
     /** [offered] are the Services in the dialog. What is gone cannot stay selected without being seen. */
     fun follow(access: AgentAccess?, offered: List<ServiceChoice>) {
-        if (decision.kind != Decision.Kind.REVOKE) {
+        if (decision.selectsServices) {
             decision = decision.copy(selected = decision.selected.intersect(offered.map { it.id }.toSet()))
         }
         if (access == null) return
