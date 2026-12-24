@@ -5,7 +5,14 @@ import dev.moss.runtime.contract.CapabilityDeclaration
 import dev.moss.runtime.contract.Operation
 
 /** Identity confirmed by the host. Requests cannot change it. */
-data class Caller(val callerId: String, val kind: Kind, val diagnostics: Boolean) {
+data class Caller(
+    val callerId: String,
+    val kind: Kind,
+    val diagnostics: Boolean,
+    val name: String? = null,
+    val packageName: String? = null,
+    val nameSelfReported: Boolean = false,
+) {
     /** An AGENT runs in another app and may use only what the user allowed. */
     enum class Kind { LOCAL, GUEST, AGENT }
 }

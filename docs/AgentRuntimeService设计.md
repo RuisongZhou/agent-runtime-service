@@ -156,7 +156,7 @@ Service 发布版本、统一 Service 接口版本、单项能力版本和对外
 |---|---|---|---|
 | C11 | 不得依赖平台通知来结束工作。长任务必须有最长运行时间，涉及隐私或界面操作的，应当让用户能直接停止。 | 调用方断开或被撤权时，平台不会取消已派发的调用，也不会通知 Service 停止长任务 | 14 |
 | C12 | 订阅结束、建立失败或对方离开时，必须停止数据源。应当提供读取当前状态的能力。 | 事件可能丢失，断开后也不会补发 | 6、7、8 |
-| C13 | 必须按 `callerId` 校验任务、会话、订阅和引用的归属。`sessionId` 和 `projectId` 不能作为权限依据。 | 后两者由调用方填写。智能体恢复接入或重新配对后 `callerId` 会变化 | 13 |
+| C13 | 必须按 `callerId` 校验任务、会话、订阅和引用的归属。`sessionId` 和 `projectId` 以及来源显示信息不能作为权限依据。 | 名称会变，也可能重名。智能体恢复接入或重新配对后 `callerId` 会变化 | 13 |
 
 **进程、存储与资源**
 
@@ -498,6 +498,17 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 | payload、result | 业务正文含 encoding 和 data，基线为 UTF-8 JSON。AIDL 使用有界字节序列。示例直接展示解码后的 data。 |
 | targetRequestId、jobRef | cancel 使用新的 requestId，并且只指定一个目标。在途请求使用 targetRequestId，业务任务使用包含 serviceId 和 jobId 的 jobRef。 |
 | holdId | Runtime 为一次独立占用生成的唯一标识，随 SPI 调用传入。仅用于平台和 Service 之间的占用管理。 |
+
+**Service 看到的调用来源。** Runtime 在建立连接时确定来源，每次调用通过 `InvokeRequest` 末尾的可选信息明文传给 Service，SDK 在 `AgentCall` 暴露同名属性。调用请求不能覆盖这些字段，业务正文不变。只用 `callerId` 判断归属和权限。应用自己提供的显示名可能重复或更改。需要显示历史来源时，按调用保存当时的值。
+
+| 连接 | callerName | callerPackageName | callerNameSelfReported |
+|---|---|---|---|
+| 受信应用 | 当前安装应用的显示名 | 通过 UID、包名和签名核实的包名 | false |
+| 普通配对 | 用户批准配对时看到的智能体自报名 | 本次连接能核实的包名，即使名称是自报的也可提供 | 有名称时为 true |
+| 本机 Android | Binder UID 对应的唯一可核实应用的显示名 | 同一应用的包名。共享 UID 或身份不明时名称和包名都留空 | false |
+| 虚拟机 Guest | 空 | 空 | false |
+
+名称按配对规则清洗，最多 48 个字符。名称或包名缺失时对应字段为 `null`，不拿包名、连接名或其他来源的名称填补。`false` 不表示显示名经过认证。重新连接会重新读取应用显示名。SPI 版本和静态描述不变，旧 Service 跳过新增字段，新 Service 连接旧 Runtime 时收到 `null`、`null`、`false`。
 
 **重试和任务恢复。** `retryPolicy` 取 `read_only`、`safe` 或 `unsafe`，缺省按 `unsafe` 处理。Service 在调用主体、项目和目标能力范围内判重。相同键和相同业务参数返回原结果或原 JobRef。相同键但业务参数不同返回 `IDEMPOTENCY_CONFLICT`。同键并发提交只允许一次创建。缺少必需键时在执行前返回 `INVALID_REQUEST`。
 

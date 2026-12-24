@@ -228,7 +228,11 @@ class CallRouter(
             invocationId = invocation.id
             requestId = invocation.request.requestId
             spiVersion = bound.spi.toString()
-            callerId = invocation.connection.caller.callerId
+            val caller = invocation.connection.caller
+            callerId = caller.callerId
+            callerName = caller.name
+            callerPackageName = caller.packageName
+            callerNameSelfReported = caller.nameSelfReported
             sessionId = holder?.sessionId ?: invocation.request.sessionId
             projectId = invocation.request.projectId
             capabilityId = capability.id

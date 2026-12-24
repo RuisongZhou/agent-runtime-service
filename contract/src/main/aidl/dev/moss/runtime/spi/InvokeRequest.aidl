@@ -19,4 +19,13 @@ parcelable InvokeRequest {
     @nullable String holdId;
     String encoding;
     byte[] payload;
+    /** Optional display text at connect time. Android labels and agent names are untrusted, may collide
+     * or change, and never grant access. Use callerId alone for ownership. Null on older hosts. */
+    @nullable String callerName;
+    /** Android package verified by the host for this connection, if available. For display only.
+     * Independent of the name, including for paired agents. No package is inferred for guests. */
+    @nullable String callerPackageName;
+    /** True only for a nonempty name from an approved pairing. False for an app label or no name.
+     * False does not authenticate the label. */
+    boolean callerNameSelfReported;
 }
