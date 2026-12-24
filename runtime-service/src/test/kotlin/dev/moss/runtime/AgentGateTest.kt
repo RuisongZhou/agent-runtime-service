@@ -235,6 +235,9 @@ class AgentGateTest {
         agent.startCall("memory", "read", "c-1")
         val received = memory.next()
         assertEquals(id, received.request.callerId)
+        assertEquals("agent", received.request.callerName)
+        assertEquals(signed.packageName, received.request.callerPackageName)
+        assertTrue(received.request.callerNameSelfReported)
         received.complete()
         assertEquals("ok", agent.expect("response").body.status())
     }
