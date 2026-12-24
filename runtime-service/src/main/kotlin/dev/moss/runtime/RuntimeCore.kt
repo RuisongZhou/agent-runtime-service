@@ -103,7 +103,10 @@ class RuntimeCore(
     private val events = EventHub(config, telemetry) { router.cancelSubscription(it) }
     private val router: CallRouter = CallRouter(
         config, threads, telemetry, catalog, holds, reconciler, events, ::bindingOf, platform.callingUid,
-        { bound -> draining.any { it.boundOrNull() === bound } },
+        { bound ->
+            synchronized(bindings) { bindings[bound.entry.serviceId] }?.boundOrNull() === bound ||
+                draining.any { it.boundOrNull() === bound }
+        },
     )
 
     fun start() {
@@ -534,7 +537,9 @@ class RuntimeCore(
                     if (pending.incrementAndGet() > config.maxPendingEventsPerService) {
                         pending.decrementAndGet()
                         telemetry.count("event_overflow")
-                        event.subscriptionId?.let { id -> threads.control.execute { events.closeKey(EventHub.Key(entry.serviceId, id), "EVENT_OVERFLOW") } }
+                        event.subscriptionId?.let { id ->
+                            threads.control.execute { events.closeKey(EventHub.Key(entry.serviceId, id), generation, "EVENT_OVERFLOW") }
+                        }
                         return
                     }
                     eventLane.execute {
@@ -600,11 +605,14 @@ class RuntimeCore(
             connection.channel.withhold(withdrawn)
         }
         for (entry in change.removed + change.changed) {
-            val old = synchronized(bindings) { bindings[entry.serviceId]?.takeIf { it.entry == entry }?.also { bindings.remove(entry.serviceId) } }
-            if (old != null && entry.serviceId in change.stopped) {
-                draining.add(old)
-                drain(old)
-            } else old?.close("the Service was removed or replaced")
+            val stopped = entry.serviceId in change.stopped
+            val old = synchronized(bindings) {
+                bindings[entry.serviceId]?.takeIf { it.entry == entry }?.also {
+                    if (stopped) draining.add(it)
+                    bindings.remove(entry.serviceId)
+                }
+            }
+            if (old != null && stopped) drain(old) else old?.close("the Service was removed or replaced")
             threads.control.execute { reconciler.checkUncertain(entry.serviceId) }
         }
         for (entry in change.added) threads.control.execute { reconciler.onUpdate(entry.serviceId) }

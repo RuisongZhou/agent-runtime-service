@@ -64,7 +64,7 @@ class CallRouter(
     private val events: EventHub,
     private val bindingOf: (CatalogEntry) -> ServiceBinding?,
     private val callingUid: () -> Int,
-    private val draining: (BoundService) -> Boolean,
+    private val acceptsTerminal: (BoundService) -> Boolean,
 ) {
     val table = CallTable(config)
     private val ids = AtomicLong()
@@ -301,7 +301,7 @@ class CallRouter(
     /** Runs before the result is forwarded, so the caller never sees an answer with an outdated hold. */
     private fun updateHold(invocation: Invocation, bound: BoundService, holdState: String?) {
         val holdId = invocation.holdId ?: return
-        val current = bindingOf(bound.entry)?.isCurrent(bound.generation) == true || draining(bound)
+        val current = acceptsTerminal(bound)
         if (current && !holds.onTerminal(holdId, bound.generation, wireValueOrNull<HoldState>(holdState))) {
             telemetry.event("hold_state_missing", "invocation" to invocation.id, "hold" to holdId)
             reconciler.checkRoutine(bound.entry.serviceId)
@@ -347,27 +347,24 @@ class CallRouter(
         } catch (e: IllegalArgumentException) {
             invalidResponse(requestId, e.message)
         }
+        fun currentBinding() = bindingOf(bound.entry)?.boundOrNull() === bound
         if (owner != null && response.status != CallStatus.UNKNOWN) {
-            val refused = events.register(owner, invocation.connection)
+            val refused = events.register(owner, invocation.connection, ::currentBinding)
             if (refused != null) {
                 cancelSubscription(owner)
-                settle(invocation, RuntimeResponse(requestId, CallStatus.ERROR, error = RuntimeError(ErrorCodes.RESOURCE_EXHAUSTED, refused, Execution.EXECUTED)))
+                settle(invocation, RuntimeResponse(requestId, CallStatus.ERROR, error = refused))
                 return
             }
             // The call may finish after the access ended, its subscription may not start. Checked once it is
             // registered, so that it is found either here or by RuntimeCore.policyChanged.
             if (!invocation.permit.allows(Operation.CALL, bound.entry, invocation.capability)) {
-                events.closeKey(owner.key, ErrorCodes.PERMISSION_DENIED)
+                events.close(owner, ErrorCodes.PERMISSION_DENIED)
             }
         }
         val told = settle(invocation, response)
         if (owner == null || response.status == CallStatus.UNKNOWN) return
         // The deadline may have answered in the meantime.
-        if (told) events.activate(owner.key) else events.drop(invocation.connection, owner.key)
-        // An answer that was still queued when its binding ended. The subscription ended with it.
-        if (bindingOf(bound.entry)?.isCurrent(bound.generation) != true) {
-            events.closeGeneration(bound.generation, ErrorCodes.SERVICE_DISCONNECTED)
-        }
+        if (told) events.activate(owner, ::currentBinding) else events.drop(owner)
     }
 
     private fun fail(invocation: Invocation, bound: BoundService, error: InvokeError) {

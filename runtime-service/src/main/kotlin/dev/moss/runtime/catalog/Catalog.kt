@@ -1,7 +1,6 @@
 package dev.moss.runtime.catalog
 
 import dev.moss.runtime.contract.DescriptorCheck
-import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.observe.Telemetry
 import dev.moss.runtime.policy.Pairings
 import dev.moss.runtime.policy.Permit
@@ -61,9 +60,8 @@ class Catalog(
         return Permit { operation, entry, capability ->
             val now = snapshot
             now.entries[entry.serviceId] == entry &&
-                (operation == Operation.DISCOVER ||
-                    (then.entries[entry.serviceId]?.owner?.let { it == entry.owner } != false &&
-                        then.activations[entry.serviceId] == now.activations[entry.serviceId])) &&
+                then.entries[entry.serviceId]?.owner?.let { it == entry.owner } != false &&
+                then.activations[entry.serviceId] == now.activations[entry.serviceId] &&
                 policy.allows(operation, entry, capability)
         }
     }

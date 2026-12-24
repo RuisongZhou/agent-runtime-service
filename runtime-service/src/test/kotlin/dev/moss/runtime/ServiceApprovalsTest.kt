@@ -1,15 +1,19 @@
 package dev.moss.runtime
 
+import dev.moss.runtime.catalog.Approval
 import dev.moss.runtime.catalog.Candidate
 import dev.moss.runtime.catalog.ComponentIdentity
 import dev.moss.runtime.catalog.PackageScanner
 import dev.moss.runtime.catalog.ServiceApprovals
+import dev.moss.runtime.catalog.ServiceRecord
+import dev.moss.runtime.catalog.ServiceRecords
 import dev.moss.runtime.catalog.ServiceTrust
 import dev.moss.runtime.catalog.owner
 import dev.moss.runtime.contract.BoundedJson
 import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.contract.sha256
 import dev.moss.runtime.observe.Telemetry
+import dev.moss.runtime.policy.AppIdentity
 import dev.moss.runtime.policy.Caller
 import dev.moss.runtime.policy.Pairings
 import java.io.Closeable
@@ -20,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -43,8 +48,8 @@ class ServiceApprovalsTest {
     }
 
     private fun policy() = Pairings(agents, telemetry, serviceFile = records)
-    private fun Pairings.seed(vararg services: String): Caller {
-        val code = present(10001, secret(5), "Sample", false, stream = Closeable {}).code!!
+    private fun Pairings.seed(vararg services: String, key: Int = 5): Caller {
+        val code = present(10001, secret(key), "Sample", false, stream = Closeable {}).code!!
         val id = requests().single().id()
         assertEquals(Pairings.Outcome.DONE, allow(id, code, services.toSet(), services.toSet()))
         return Caller(id, Caller.Kind.AGENT, false)
@@ -64,6 +69,72 @@ class ServiceApprovalsTest {
         fun visible() = catalog.manage { snapshot.entries.keys }
         fun selected() = policy.agents().single().getValue("services").toString()
         override fun close() = harness.close()
+    }
+
+    @Test
+    fun failureToRemoveTheMigrationMarkerDoesNotUndoCommittedGrants() {
+        val trusted = AppIdentity("pkg.trusted", secret(6))
+        val legacy = Pairings(agents, telemetry, resolve = { if (it == 10002) trusted else null })
+        val caller = legacy.seed("base")
+        val revoked = legacy.seed("base", key = 7)
+        assertEquals(Pairings.Outcome.DONE, legacy.revoke(revoked.callerId))
+        val selected = setOf("base")
+        assertEquals(Pairings.Outcome.DONE, legacy.trust(trusted, 10002, selected, selected))
+        val row = ServiceRecord(base.entry().owner, Approval.AUTO, selected)
+        assertTrue(ServiceRecords(records, false, telemetry).save(mapOf(base.packageName to row), selected))
+        val block = File(records.path + ".tmp").apply { mkdir() }
+        repeat(2) {
+            Run(policy(), base).use { run ->
+                assertEquals(selected, run.visible())
+                assertTrue(run.policy.allows(caller, Operation.CALL, base.entry(), null))
+                val active = run.policy.agents()
+                assertEquals(2, active.size)
+                val retained = run.policy.snapshot().getValue("revoked").jsonArray.single().jsonObject
+                for (agent in active + retained) assertEquals("[\"base\"]", agent.getValue("services").toString())
+            }
+            block.delete()
+        }
+        assertFalse(records.readText().contains("migration"))
+    }
+
+    @Test
+    fun queuedDiscoveryCannotSeeAServiceAfterItIsEnabledAgain() {
+        val caller = Pairings(agents, telemetry).seed("base")
+        Run(policy(), base).use { run ->
+            val client = TestClient(run.harness, caller)
+            val gate = CountDownLatch(1)
+            client.connection.lane.execute { gate.await(5, TimeUnit.SECONDS) }
+            val before = client.send(Operation.DISCOVER, fields = "{}")
+            assertEquals("done", run.decide(base, "disable"))
+            val during = client.send(Operation.DISCOVER, fields = "{}")
+            assertEquals("done", run.decide(base, "enable"))
+            gate.countDown()
+            fun size(reply: JsonObject) = reply.getValue("result").jsonObject.getValue("services").jsonArray.size
+            for (id in listOf(before, during)) assertEquals(0, size(client.answer(id)))
+            assertEquals(1, size(client.discover()))
+        }
+    }
+
+    @Test
+    fun aReleaseDuringTheCatalogHandoffStillBelongsToTheOldBinding() {
+        val exclusive = FakeService("exclusive", capability("open", exclusive = true))
+        val other = FakeService("other", capability("open", exclusive = true))
+        Run(policy(), exclusive, other).use { run ->
+            val client = run.harness.local()
+            val request = client.call("exclusive", "open")
+            val work = exclusive.next()
+            val notify = run.catalog.onChange
+            run.catalog.onChange = { change ->
+                assertFalse("exclusive" in run.catalog.snapshot.entries)
+                work.complete(hold = "released")
+                assertEquals("ok", client.answer(request).status())
+                notify(change)
+            }
+            assertEquals("done", run.decide(exclusive, "disable"))
+            val now = client.call("other", "open")
+            other.next().complete(hold = "released")
+            assertEquals("ok", client.answer(now).status())
+        }
     }
 
     @Test

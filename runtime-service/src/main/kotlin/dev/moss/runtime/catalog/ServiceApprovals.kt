@@ -112,7 +112,7 @@ internal class ServiceApprovals(
         }
         if (!saved) {
             problem = "failed"
-            if (agents?.hasOwnerRecord == true) reconcile(previous.filterValues { it.approval != Approval.REPLACED }.owners())
+            if (agents?.hasOwnerRecord == true) reconcile(store.records.filterValues { it.approval != Approval.REPLACED }.owners())
         }
         val accepted = sortedMapOf<String, CatalogEntry>()
         for (entry in entries) {
@@ -150,7 +150,7 @@ internal class ServiceApprovals(
         }
         val frozen = reservations().filterKeys { it in store.migrationIds }
         if (policy.reconcileOwners(eligible, frozen) != Pairings.Outcome.DONE) return false
-        return store.save(next)
+        return store.save(next) || next == store.records
     }
 
     fun entries() = routed
