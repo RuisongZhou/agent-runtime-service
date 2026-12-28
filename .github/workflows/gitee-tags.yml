@@ -1,0 +1,15 @@
+name: Notify Gitee of tags
+
+on:
+  push:
+    tags: ['**']
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.repository == 'RuisongZhou/agent-runtime-service' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Reconcile tags from the default branch.'

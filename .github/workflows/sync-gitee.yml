@@ -1,0 +1,106 @@
+name: Sync Gitee
+
+on:
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: [Notify Gitee of tags]
+    types: [completed]
+  schedule:
+    - cron: '23 3 * * *'
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/*gitee*.yml']
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sync:
+    if: >-
+      github.repository == 'RuisongZhou/agent-runtime-service' && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && !github.event.deleted) ||
+       github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    concurrency:
+      group: gitee-sync
+      cancel-in-progress: false
+    environment: gitee-sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SOURCE: https://github.com/RuisongZhou/agent-runtime-service.git
+      TARGET: git@gitee.com:openkylin/agent-runtime-service.git
+      GIT_SSH_COMMAND: >-
+        ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none
+        -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null
+        -o UserKnownHostsFile="$RUNNER_TEMP/gitee/known_hosts" -i "$RUNNER_TEMP/gitee/key"
+    steps:
+      - name: Install pinned SSH credentials
+        env:
+          SSH_KEY: ${{ secrets.GITEE_SYNC_SSH_KEY }}
+          HOSTS: ${{ vars.GITEE_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/gitee"
+          printf '%s\n' "${SSH_KEY:?Missing GITEE_SYNC_SSH_KEY}" > "$RUNNER_TEMP/gitee/key"
+          printf '%s\n' "${HOSTS:?Missing GITEE_KNOWN_HOSTS}" > "$RUNNER_TEMP/gitee/known_hosts"
+      - &reconcile
+        name: Push current main and tags, then verify object IDs
+        run: |
+          set -euo pipefail
+          export LC_ALL=C GIT_TERMINAL_PROMPT=0
+          cd "$(mktemp -d)"
+          git init --quiet --bare --initial-branch=main
+          refs=('refs/heads/main:refs/heads/main' 'refs/tags/*:refs/tags/*')
+          git fetch --quiet --no-tags --no-recurse-submodules "$SOURCE" "${refs[@]}"
+          git for-each-ref --format='%(objectname) %(refname)' refs/heads/main refs/tags | sort > expected
+          if ! git push --porcelain --atomic "$TARGET" "${refs[@]}"; then
+            echo '::error::Atomic push rejected. Check for divergent main, conflicting tags or denied write access. No force or deletion attempted.'
+            exit 1
+          fi
+          git ls-remote --refs "$TARGET" refs/heads/main 'refs/tags/*' | tr '\t' ' ' | sort > actual
+          comm -23 expected actual > missing
+          if [[ -s missing ]]; then
+            echo '::error::Gitee is missing refs or has different object IDs from the GitHub snapshot.'
+            exit 1
+          fi
+          echo "Verified main $(git rev-parse refs/heads/main) and $(git tag --list | wc -l) tags."
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/gitee/key" "$RUNNER_TEMP/gitee/known_hosts"
+
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SOURCE: ${{ github.workspace }}/source.git
+      TARGET: ${{ github.workspace }}/target.git
+    steps:
+      - name: Prepare local repositories without credentials
+        run: |
+          set -euo pipefail
+          git init -q --bare -b main "$SOURCE"
+          git init -q --bare -b main "$TARGET"
+          cd "$SOURCE"
+          git config user.name Test
+          git config user.email test@example.invalid
+          git update-ref refs/heads/main "$(git commit-tree -m initial "$(git mktree </dev/null)")"
+          git branch dev main
+          git tag light main
+          git tag -a nested/v1 -m annotated main
+      - *reconcile
+      - name: Check tag objects and branch selection
+        run: |
+          set -euo pipefail
+          for ref in refs/heads/main refs/tags/light refs/tags/nested/v1; do
+            test "$(git -C "$TARGET" rev-parse "$ref")" = "$(git -C "$SOURCE" rev-parse "$ref")"
+          done
+          test "$(git -C "$TARGET" for-each-ref --format='%(refname)' refs/heads)" = refs/heads/main
