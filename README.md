@@ -9,7 +9,7 @@ AgentRuntimeService 是 Android 上的能力调用平台，为麒麟100 开发�
 
 平台不认识任何具体 Service，也不保存业务数据。
 
-**目录**：[工作原理](#工作原理) · [快速上手](#快速上手) · [开发一个 Service](#开发一个-service) · [调用能力](#调用能力) · [返回结果与重试](#返回结果与重试) · [界面占用](#界面占用) · [部署](#部署) · [Runtime 管理](#runtime-管理) · [排查问题](#排查问题) · [构建与测试](#构建与测试) · [项目结构](#项目结构)
+**目录**：[工作原理](#工作原理) · [快速上手](#快速上手) · [开发一个 Service](#开发一个-service) · [调用能力](#调用能力) · [返回结果与重试](#返回结果与重试) · [界面占用](#界面占用) · [用 Freehands 操作界面](#用-freehands-操作界面) · [部署](#部署) · [Runtime 管理](#runtime-管理) · [排查问题](#排查问题) · [构建与测试](#构建与测试) · [项目结构](#项目结构)
 
 ## 工作原理
 
@@ -549,6 +549,16 @@ private fun closePage(call: AgentCall, id: String) {
 | 进程已退出，30 秒内没有恢复 | 解除 |
 | 进程仍在运行但没有响应 | 保留，其他界面操作收到 `RESOURCE_UNCONFIRMED` |
 
+## 用 Freehands 操作界面
+
+[Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，它的 Runtime 版提供 `dev.freehands` 服务。获得授权的智能体可以用它读取前台应用的控件，并点击、输入、滚动和打开应用。
+
+1. **接入**：安装与 Runtime 同签名的 Freehands Runtime 版，开启它的无障碍服务，再到「智能体接入」给智能体勾选 Freehands。
+2. **使用**：依次调用 `phone.open`、`phone.read`、`phone.act`、`phone.close`。每次操作一步，操作后重新读屏。会话最长 90 秒。
+3. **停止**：连按三次音量下键，或点通知里的停止按钮，立即收回界面。
+
+安装步骤、参数、示例和安全说明见 [Freehands 接入与使用](docs/Freehands.md)。
+
 ## 部署
 
 ### 安装方式
@@ -774,7 +784,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 | `guest/crates/` | 虚拟机和其他应用里的 Agent 使用的 Rust 程序：`guest-bridge`、`runtime-cli`、`runtime-mcp`、`runtime-client`，以及开发用的 `host-gateway` |
 | `testing/` | 测试 Service 和设备测试 |
 | `scripts/` | 设备测试和虚拟机测试脚本 |
-| `docs/` | 设计文档、架构图和验证报告 |
+| `docs/` | 设计文档、架构图、验证报告和 Freehands 接入说明 |
 
 `runtime-service` 只能依赖 `contract`，不能依赖任何 Service 或 SDK。`./gradlew :runtime-service:checkRuntimeDependencies` 会检查这一点。
 
@@ -782,6 +792,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 
 - [设计文档](docs/AgentRuntimeService设计.md)
 - [Service 开发自查表](docs/Service开发自查表.md)
+- [Freehands 接入与使用](docs/Freehands.md)
 - [协议文档](contract/wire/README.md)
 - [验证报告](docs/验证报告.md)
 
