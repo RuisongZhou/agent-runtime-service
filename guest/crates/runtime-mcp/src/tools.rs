@@ -89,7 +89,27 @@ impl Catalog {
     }
 }
 
-/// The Agent needs to know what a tool does to the screen and how to treat an unknown result.
+/// Longest schema or note that goes into a description. Every tool costs the Agent context.
+const MAX_INLINE_BYTES: usize = 4096;
+
+/// Adds published JSON for the Agent to read. MCP has `outputSchema`, but clients check answers against it and
+/// may drop one that differs, although the operation was carried out. Many also hide it from the model.
+fn inline(parts: &mut Vec<String>, intro: &str, value: &Value) {
+    let Some(object) = value.as_object().filter(|object| !object.is_empty()) else {
+        return;
+    };
+    let mut object = object.clone();
+    object.remove("$schema");
+    let text = Value::Object(object).to_string();
+    parts.push(if text.len() <= MAX_INLINE_BYTES {
+        format!("{intro}: {text}")
+    } else {
+        format!("{intro}: too long to be shown here.")
+    });
+}
+
+/// The Agent sees nothing of a Service but its tools, so everything it needs has to be in here: what the tool
+/// does to the screen, what comes back and how to treat an unknown result.
 fn description(service: &Value, capability: &Value) -> String {
     let mut parts = vec![format!(
         "{}: {}",
@@ -99,6 +119,9 @@ fn description(service: &Value, capability: &Value) -> String {
             .or(capability["name"].as_str())
             .unwrap_or_default()
     )];
+    if let Some(about) = service["description"].as_str().filter(|text| !text.trim().is_empty()) {
+        parts.push(format!("About this service: {about}"));
+    }
     match capability["mode"].as_str() {
         Some("job") => parts.push("Starts a job and returns a jobRef.".to_owned()),
         Some("subscription") => parts.push("Returns a subscriptionRef. Events arrive as log notifications.".to_owned()),
@@ -117,7 +140,14 @@ fn description(service: &Value, capability: &Value) -> String {
         ),
         _ => "If the result is unknown, check the current state before trying again.".to_owned(),
     });
-    parts.join(" ")
+    inline(
+        &mut parts,
+        "JSON Schema of result.data on success",
+        &capability["outputSchema"],
+    );
+    inline(&mut parts, "Notes", &capability["details"]);
+    // Services decide how their texts end, so a space would let sentences run together.
+    parts.join("\n")
 }
 
 /// MCP requires an object schema at the top level.
@@ -165,6 +195,35 @@ mod tests {
         assert!(catalog.tools[2]["description"].as_str().unwrap().contains(KEY_META));
         assert_eq!(catalog.tools[0]["inputSchema"]["required"], json!(["a"]));
         assert_eq!(catalog.tools[0]["annotations"]["readOnlyHint"], true);
+    }
+
+    #[test]
+    fn descriptions_tell_what_the_service_is_for_and_what_comes_back() {
+        let mut open = capability("phone.open", "1.0", "unsafe");
+        open["description"] = json!("Starts a session.");
+        open["outputSchema"] =
+            json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["id"]});
+        open["details"] = json!({"maxSeconds": 90});
+        let mut long = capability("phone.read", "1.0", "read_only");
+        long["outputSchema"] = json!({"description": "x".repeat(MAX_INLINE_BYTES)});
+        let services = [
+            json!({"serviceId": "phone", "name": "Phone", "description": "Call open, read, close.", "capabilities": [open, long]}),
+        ];
+        let tools = Catalog::from_services(&services).tools;
+        let text = tools[0]["description"].as_str().unwrap();
+        assert!(text.starts_with("Phone: Starts a session.\nAbout this service: Call open, read, close.\n"));
+        assert!(text.contains(r#"JSON Schema of result.data on success: {"required":["id"],"type":"object"}"#));
+        assert!(text.contains(r#"Notes: {"maxSeconds":90}"#));
+        assert!(tools[0].get("outputSchema").is_none());
+        let text = tools[1]["description"].as_str().unwrap();
+        assert!(text.ends_with("too long to be shown here.") && text.len() < 1000);
+
+        // Nothing is added for what a Service leaves out.
+        let plain = Catalog::from_services(&[
+            json!({"serviceId": "svc", "name": "Service", "capabilities": [capability("a", "1.0", "unsafe")]}),
+        ]);
+        let text = plain.tools[0]["description"].as_str().unwrap();
+        assert!(!text.contains("About this service") && !text.contains("JSON Schema") && !text.contains("Notes"));
     }
 
     #[test]
