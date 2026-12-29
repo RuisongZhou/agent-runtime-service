@@ -46,11 +46,13 @@ Guest Bridge 内置在虚拟机镜像中，是 Guest 访问宿主的唯一出口
 | 组件 | 职责 | 持有的状态 |
 |---|---|---|
 | Harness | 管理 Agent 会话，规划和决策，选择能力与参数，编排跨 Service 流程，根据结果决定继续、修复或停止 | 会话、任务计划和检查点 |
-| Guest Bridge | 为虚拟机内的 CLI、SDK 和 MCP 统一连接宿主，复用连接，转发请求和通知 | 可重建的连接和目录缓存 |
+| Guest Bridge | 为虚拟机内的 CLI、SDK 和 MCP 统一连接宿主，复用连接，转发请求和通知 | 可重建的连接，以及在途请求和订阅的归属 |
 | AgentRuntimeService | 准入、发现、路由、转发、限流、超时、取消、共享资源协调和运行观测 | 可重建的目录、连接和在途调用，以及 Service 准入、标识归属、智能体授权和资源占用记录 |
 | MemoryService | 对话记忆的记录、检索和恢复 | 记忆记录与索引 |
 | FusionSearch | 设备多源搜索和内容同步 | 同步进度与业务索引 |
 | PhoneUseService | 提供界面操作能力，声明资源需求并报告占用状态 | 业务会话与实际执行状态 |
+
+代码中各模块的输入、输出和不负责的事项见[模块边界](模块边界.md)。
 
 ### 2.3 边界原则
 
@@ -133,7 +135,7 @@ Service 与 Runtime 独立发布，各自覆盖更新，不比较双方的发布
 
 ### 4.5 Service 设计约束
 
-新 Service 在设计时逐条确认下列约束，评审时按编号核对。“必须”是接入条件，“应当”允许例外，但要写明理由。标有 SDK 的部分已由 Service SDK 实现，直接实现 `IAgentService` 时须自行完成。每条约束对应的故障现象和测试方法见 [Service 开发自查表](Service开发自查表.md)，末列为其条目编号。
+开发步骤和接口写法见 [Service 开发指南](Service开发指南.md)。新 Service 在设计时逐条确认下列约束，评审时按编号核对。“必须”是接入条件，“应当”允许例外，但要写明理由。标有 SDK 的部分已由 Service SDK 实现，直接实现 `IAgentService` 时须自行完成。每条约束对应的故障现象和测试方法见 [Service 开发自查表](Service开发自查表.md)，末列为其条目编号。
 
 **声明与受理**
 
@@ -194,6 +196,8 @@ Service 与 Runtime 独立发布，各自覆盖更新，不比较双方的发布
 | cancel | 取消在途调用或任务 | targetRequestId 或 jobRef，二选一 | 取消是否受理 |
 
 任务查询、关闭会话和退订等操作由 Service 声明为普通能力，通过 call 访问，对上接口保持四项不变。
+
+Agent 和 Android 应用使用同一套能力，Service 不为两者分别实现 SPI。会操作界面的功能都应做成能力，经 Runtime 调用，否则会绕过 §7.3 的占用协调。
 
 ### 5.2 对下接口：平台到 Service
 
@@ -457,7 +461,9 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 | 断开或撤权后，已派发的工作由谁停止 | Service。平台停止订阅，不取消已派发的调用和长任务 | §4.5、§7.2 |
 | 新 Service 须满足哪些约束 | C1 至 C17，评审时按编号核对 | §4.5 |
 | 谁决定智能体能做什么 | Runtime 控制可用的 Service，各 Service 控制可访问的对象和允许的操作 | §4.5、§19 |
-| 第三方应用如何接入（规划） | 应用功能 Service 统一转接 AppFunctions，Runtime 目录只列该 Service 的三项固定能力 | §8.2、§15.1 |
+| Agent 和应用是否共用接口 | 共用能力定义，都经 Runtime 调用 | §5.1 |
+| 不同签名的应用如何调用能力 | 经 Binder 提交申请，由用户按包名、签名证书和 Service 授权，与受信应用共用记录 | §19.4 |
+| 第三方应用的功能如何提供给智能体（规划） | 应用功能 Service 统一转接 AppFunctions，Runtime 目录只列该 Service 的三项固定能力 | §8.2、§15.1 |
 | Harness 未运行时的事件 | 平台不保存，也不启动虚拟机，恢复后重新订阅并读取当前状态 | §6.2 |
 
 # 第二部分 · 实现方案
@@ -466,7 +472,7 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 
 - **Contract** 发布对上调用接口、统一 Service 接口 IAgentService（AIDL，下文简称 SPI）、回调、封套、版本规则和描述符约定。Contract 独立发布，无 Runtime 或业务依赖。
 - **Service SDK → Contract**。SDK 提供描述符生成与校验、SPI 桩及回调封装，供 Service 开发者选用。
-- **各 Service → Contract**。Service 在自己的 APK 中实现 IAgentService，业务源码和私有 AIDL 留在 APK 内部。
+- **各 Service → Contract**。Service 在自己的 APK 中实现 IAgentService，业务源码留在 APK 内部。
 - **Runtime Client SDK → Contract 的对上接口与通用数据约定**。通用 CLI、MCP 和 Bridge 通过该 SDK 接入。客户端通过发现结果理解能力与 Schema，可独立更新业务包装。
 - **RuntimeService → Contract**。RuntimeService 的编译依赖中没有任何 Service 的业务模块、AIDL、SDK 或数据结构，目录无需硬编码包名。
 
@@ -778,7 +784,7 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 - **Runtime Client**。CLI、SDK 和 MCP 共用，负责请求封装、协议版本、取消转发、回调分发和错误映射。
 - **Guest Bridge**。随虚拟机镜像部署和启动，统一管理跨虚拟机连接、复用和重连，转发调用、回执、业务事件与目录通知。
 - **虚拟机生命周期**。由系统管理。Runtime 只根据跨虚拟机连接的建立和断开调整自身状态，不启动、停止或保活虚拟机。
-- **目录同步**。Runtime 可向支持通知的连接推送目录变更及 catalogRevision，Bridge 和 Client 据此失效能力与 Schema 缓存。MCP 支持工具列表变更通知时，适配器转发变更提示，由客户端重新执行 tools/list。链路或客户端不支持推送时，Client 在重连、显式刷新、缓存到期或能力不可用时重新 discover。新增 Service 无需重新编译 Bridge、CLI、Runtime Client、MCP 或 Harness。
+- **目录同步**。Runtime 可向支持通知的连接推送目录变更及 catalogRevision，Bridge 只转发通知，Client 据此失效能力与 Schema 缓存。MCP 支持工具列表变更通知时，适配器转发变更提示，由客户端重新执行 tools/list。链路或客户端不支持推送时，Client 在重连、显式刷新、缓存到期或能力不可用时重新 discover。新增 Service 无需重新编译 Bridge、CLI、Runtime Client、MCP 或 Harness。
 - **控制通道**。Binder RPC over vsock 是待验证的跨 VM 传输候选，指用户空间 Binder RPC 会话，底层可使用 virtio-vsock。Android 本机 Binder/AIDL 使用内核 Binder。独立 Host Gateway 和自研 RPC 为备选。
 - **数据通道**。大文件按需使用专用通道，调用封装只携带受控引用、大小、访问方式和有效期。virtiofs 的可用性、访问隔离和实际数据路径需目标设备验证。
 - **其他应用里的 Agent**。复用 Guest 的帧协议和本地套接字，不经过虚拟机。Agent 提交自己生成的口令，受信应用按当前证书和包名接入，普通应用首次申请时产生待处理申请和随机配对码。用户在管理界面核对配对码并选择 Service 后，授权绑定到口令和内核给出的 UID，自报名称不参与判断。管理接口是单独的 Binder 组件，使用单独的签名级权限。协议见 `contract/wire/README.md` 的「配对」一节。
@@ -820,6 +826,8 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 | `serviceError` | 无错误时为空。`full` 表示记录已满，`failed` 表示保存失败，`corrupt` 表示记录损坏或版本不明 |
 | `serviceApps[]` | 每个应用含 `packageName`、整数 `uid`（已卸载为 `-1`）、`certificate`、`name`、`state`、布尔值 `automatic` 和 `services`。状态分别为 `pending`、`enabled`、`disabled`、`missing` |
 | `serviceApps[].services[]` | 静态声明，含 `id`、`name`、可选的 `description`、字符串数组 `capabilities` 和布尔值 `occupied`。占用提示只针对相应 Service |
+| `appRequests[]` | 等待处理的应用申请，含 `id`、`name`、`uid`、`packageName` 和 `certificate`，没有配对码。允许时用 `editAgent` 的 `trust`，拒绝时用 `deny`，配对码传空串。旧版 Runtime 没有此字段 |
+| `supportsPicker` | 能否在应用申请之前手动添加受信应用。正式版 Runtime 看不到尚未连接的应用，因此为 `false` |
 | 顶层 `services[]` | 只列已启用、可路由的 Service，每项另带 `packageName` 和 `certificate`，供智能体授权时核对 |
 
 ~~~aidl
@@ -858,6 +866,9 @@ Runtime 在私有目录 `no_backup/services.json` v1 保存应用的准入决定
 - Runtime 根据 Android 本机调用身份或宿主管理的 Guest 连接确认 callerId。目前信任受控 Harness 分配的 sessionId。sessionId 与 projectId 只表明上下文，不能单独授予权限。
 - 其他应用里的 Agent 由用户按配对或整个应用授权，范围以 Service 为单位，对发现、健康查询、调用和取消同时生效。Runtime 为每次授权生成新的 callerId，不授予诊断权限。撤销或缩小范围后，新请求和尚未发出的事件立即停止，已派发的调用可以完成。之后重新允许，不恢复原来的订阅。请求进入 Runtime 时记下当时的授权代次，处理和派发时核对，停用期间收到的请求不会因为重新允许而执行。决定按顺序执行，前一项在所有连接上生效后才处理下一项。Runtime 只保存口令摘要，记录损坏或版本不明时按未授权处理。
 - 只有持有 `MANAGE_AGENTS` 的管理应用能通过 `IAgentAccess.restore` 恢复已撤销的授权。Runtime 按原编号查找撤销记录，沿用已核对的口令摘要、UID、名称和最后勾选的 Service，分配新的 callerId 和每项 Service 的授权代次。旧编号和同一口令的待处理申请同时失效。重新配对获批也会取代撤销记录。首次拒绝不产生可恢复记录。
+- 没有 `ACCESS_RUNTIME` 权限的应用绑定独立组件 `AppRuntimeService`，它不要求权限，由 `app_access` 控制，默认开启。Runtime 从 Binder UID 核实包名和当前签名证书，核实方法与受信应用相同，客户端则核对 Runtime 是定义访问权限的包，双方身份都由系统提供，因此不需要口令和配对码，正式版也可以开放。首次连接产生申请，等待期间不保留连接，SDK 每 2 秒查询一次。允许后写入受信记录，与同一应用里经套接字接入的 Agent 共用 callerId 和连接名额。
+- 应用申请沿用配对申请的限额和 5 分钟有效期。拒绝、过期和移出名单按包名与证书记录，只有带 `renewAccess` 的连接才能重新申请。已撤销的应用不能重新申请，只能由用户恢复。每个 UID 同时最多 2 个、合计最多 6 个连接请求在处理，避免占满 Binder 线程。
+- 撤销后，Runtime 等已派发的调用结束再断开，并通过 `IRuntimeClientCallback.onDisconnected` 通知客户端。旧客户端忽略这个回调。
 - 调试版 Runtime 只额外声明 MAIN / LAUNCHER 应用查询。管理页从当前用户的桌面应用中选择，显示包名及当前签名证书 SHA-256，确认时按 §19.2 核对身份。管理快照的受信条目使用 `packageName`，已核实身份的普通配对使用 `pairedPackageName`。两类条目均带 `certificate` 和 `trusted`。
 - 每次接入从内核 UID 重新查包，限定当前用户、独立应用 UID、唯一包、无共享 UID 声明、反查 UID 一致、只有一张当前签名证书。不使用轮换历史或提供服务的签名配置。shell、身份不明或证书不符时无免配对权限，原入口拒绝的隔离进程仍被拒绝。同包同证书重装沿用受信和撤销状态。不同用户互不继承。
 - 添加时以包名和证书归并配对记录，只有缺失身份的历史记录按当前 UID 归并。清除待处理申请，以新选择替换原服务。任一可归属的配对已撤销时，新记录也保持撤销。普通配对确认时重新核实并保存已知身份，不能另建授权绕过受信名单。同一口令已有明确身份的授权或撤销时，身份不明的新申请不能覆盖它。已知签名的拒绝和撤销记录按摘要、包名和证书区分，另一签名获批不会清除原签名的撤销记录。全部旧 callerId 一同失效，按原有策略停止新调用和订阅。一个受信应用共用一个 callerId。恢复生成新编号，移出后删除该项记录，旧授权不会复活。

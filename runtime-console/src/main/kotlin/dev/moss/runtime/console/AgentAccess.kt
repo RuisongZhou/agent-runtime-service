@@ -24,6 +24,9 @@ internal data class Choice(val id: String, val name: String, val detail: String)
 
 /** Names are what agents call themselves. Only the code tells the user which one is asking. */
 internal data class AgentRequest(val id: String, val uid: Int, val code: String)
+
+/** An app that asked over Binder. The system vouches for its identity, so there is no code. */
+internal data class AppRequest(val id: String, val app: AppChoice)
 internal data class RevokedAgent(val id: String, val uid: Int, val services: List<String>)
 internal data class AllowedAgent(val id: String, val uid: Int, val streams: Int, val services: List<String>)
 
@@ -44,7 +47,17 @@ internal data class AgentAccess(
     val serviceRevision: String? = null,
     val serviceError: String? = null,
     val serviceApps: List<ServiceApp> = emptyList(),
+    val appRequests: List<AppRequest> = emptyList(),
+    /** Whether apps can be trusted before they ask. */
+    val supportsPicker: Boolean = supportsTrust,
 ) {
+    /** What the app of a decision asked for, as long as nobody has answered. */
+    fun appRequest(decision: Decision) =
+        if (decision.kind == Decision.Kind.TRUST) appRequests.find { it.app.packageName == decision.id && it.app == decision.app } else null
+
+    /** Another certificate has to be taken off the list first, so that nobody replaces a trusted app unnoticed. */
+    fun isReplacement(request: AppRequest) = trusted.values.any { it.packageName == request.app.packageName }
+
     /** Names are not unique, so equal ones get as much of the end of their ID as it takes to tell them apart. */
     fun label(id: String): String {
         val name = nameOf(id)
@@ -180,6 +193,10 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
         serviceRevision = if (managesServices) json.requiredText("serviceRevision") else null,
         serviceError = if (managesServices) json.value("serviceError") else null,
         serviceApps = if (managesServices) rows("serviceApps").map { it.serviceApp() } else emptyList(),
+        appRequests = json["appRequests"]?.let {
+            rows("appRequests").map { request -> AppRequest(request.id(), requireNotNull(request.appChoice())) }
+        }.orEmpty(),
+        supportsPicker = schema >= 2L && json.value("supportsTrust") == "true" && json.value("supportsPicker") != "false",
         trusted = owners("packageName"),
         paired = owners("pairedPackageName"),
         enabled = json.value("enabled") == "true",

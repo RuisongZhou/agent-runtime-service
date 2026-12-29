@@ -42,5 +42,7 @@ android {
 
 dependencies {
     implementation(project(":service-sdk"))
+    // The app with another key also calls the Runtime.
+    "untrustedImplementation"(project(":client-sdk"))
     testImplementation(libs.junit)
 }

@@ -26,30 +26,38 @@ import dev.moss.runtime.contract.sendOneway
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.contract.toUtf8
 import dev.moss.runtime.policy.Caller
+import dev.moss.runtime.policy.Pairings
+import java.io.Closeable
 import kotlinx.serialization.json.JsonObject
 
 /** Entry point for callers on this device. Identity comes from Binder, never from the message. */
-class RuntimeBinder(private val context: Context, private val core: RuntimeCore) : IAgentRuntime.Stub() {
+abstract class RuntimeBinder(private val core: RuntimeCore) : IAgentRuntime.Stub() {
+    protected sealed interface Admission {
+        /** [onClosed] runs once the connection has ended or was not made after all. */
+        class Allowed(val caller: Caller, val onClosed: () -> Unit = {}) : Admission
+        class Refused(val code: String, val message: String) : Admission
+    }
+
+    /** Decides about the app that is calling. */
+    protected abstract fun admit(uid: Int, hello: Hello): Admission
+
     override fun connect(hello: ByteArray, callback: IRuntimeClientCallback, events: IRuntimeEventReceiver): ConnectResult {
-        // The interface can be passed on to another process, so the bind permission alone is not enough.
-        context.enforceCallingPermission(ContractNames.PERMISSION_ACCESS_RUNTIME, "the caller may not use the Runtime")
-        val uid = Binder.getCallingUid()
-        val packageName = context.packageManager.getPackagesForUid(uid)?.singleOrNull()
-        val apps = AgentPackages(context.packageManager)
-        val verified = packageName?.takeIf { apps.resolve(uid)?.packageName == it }
-        val caller = Caller(
-            "android:u${uid / UIDS_PER_USER}:${packageName ?: "uid-$uid"}", Caller.Kind.LOCAL,
-            packageName = verified, name = verified?.let { apps.label(it, uid) },
-            diagnostics = context.checkCallingPermission(ContractNames.PERMISSION_DIAGNOSTICS) == PackageManager.PERMISSION_GRANTED,
-        )
         val parsed = try {
             Hello.fromJson(BoundedJson.parseObject(hello))
         } catch (e: MalformedJsonException) {
             return refused(ErrorCodes.INVALID_REQUEST, e.message!!)
         }
-        val channel = BinderChannel(callback, events, core::after, core::disconnect)
-        return when (val result = core.connect(parsed, caller, channel)) {
-            is RuntimeCore.ConnectResult.Refused -> refused(result.code, result.message)
+        val uid = Binder.getCallingUid()
+        val admission = when (val answer = admit(uid, parsed)) {
+            is Admission.Refused -> return refused(answer.code, answer.message)
+            is Admission.Allowed -> answer
+        }
+        val channel = BinderChannel(callback, events, core::after, core::disconnect, admission.onClosed)
+        return when (val result = core.connect(parsed, admission.caller, channel)) {
+            is RuntimeCore.ConnectResult.Refused -> {
+                admission.onClosed()
+                refused(result.code, result.message)
+            }
             is RuntimeCore.ConnectResult.Connected -> {
                 channel.attach(result.connection)
                 ConnectResult().apply {
@@ -94,6 +102,7 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
         private val events: IRuntimeEventReceiver,
         private val after: (Long, () -> Unit) -> Unit,
         private val disconnectClient: (ClientConnection, String) -> Unit,
+        private val onClosed: () -> Unit = {},
     ) : ClientChannel, IBinder.DeathRecipient {
         private class Pending(val eventServiceId: String?, val send: () -> Delivery) {
             var attempts = 0
@@ -197,6 +206,15 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
                 notices.clear()
             }
             callback.asBinder().unlinkToDeath(this, 0)
+            onClosed()
+            announceEnd(reason)
+        }
+
+        /** Otherwise the client would only find out when its next request gets no answer. */
+        private fun announceEnd(reason: String, attempt: Int = 1) {
+            if (sendOneway(callback) { callback.onDisconnected(reason) } == Delivery.BUSY && attempt < MAX_ATTEMPTS) {
+                after((RETRY_MILLIS * attempt).coerceAtMost(MAX_RETRY_MILLIS)) { announceEnd(reason, attempt + 1) }
+            }
         }
     }
 
@@ -206,8 +224,72 @@ class RuntimeBinder(private val context: Context, private val core: RuntimeCore)
         const val MAX_RETRY_MILLIS = 200L
         const val MAX_PENDING_REPLIES = 64
         const val MAX_PENDING_NOTICES = 544
+    }
+}
 
+/** For apps with the platform permission. They may use the whole catalog. */
+class LocalRuntimeBinder(private val context: Context, core: RuntimeCore) : RuntimeBinder(core) {
+    override fun admit(uid: Int, hello: Hello): Admission {
+        // The interface can be passed on to another process, so the bind permission alone is not enough.
+        context.enforceCallingPermission(ContractNames.PERMISSION_ACCESS_RUNTIME, "the caller may not use the Runtime")
+        val packageName = context.packageManager.getPackagesForUid(uid)?.singleOrNull()
+        val apps = AgentPackages(context.packageManager)
+        val verified = packageName?.takeIf { apps.resolve(uid)?.packageName == it }
+        return Admission.Allowed(Caller(
+            "android:u${uid / UIDS_PER_USER}:${packageName ?: "uid-$uid"}", Caller.Kind.LOCAL,
+            packageName = verified, name = verified?.let { apps.label(it, uid) },
+            diagnostics = context.checkCallingPermission(ContractNames.PERMISSION_DIAGNOSTICS) == PackageManager.PERMISSION_GRANTED,
+        ))
+    }
+
+    private companion object {
         /** UserHandle.PER_USER_RANGE, which is not public. */
         const val UIDS_PER_USER = 100_000
+    }
+}
+
+/** For all other apps. The user decides which Services each of them may use. */
+internal class AppRuntimeBinder(core: RuntimeCore, private val pairings: Pairings) : RuntimeBinder(core) {
+    /** Any app can call this as often as it likes. It must not take all Binder threads of the Runtime. */
+    private val entering = HashMap<Int, Int>()
+
+    override fun admit(uid: Int, hello: Hello): Admission {
+        if (!enter(uid)) return Admission.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connection attempts")
+        try {
+            // An object of its own for each connection, because the grant counts them.
+            val stream = object : Closeable {
+                override fun close() = Unit
+            }
+            val reply = pairings.presentApp(uid, hello.renewAccess, stream)
+            reply.caller?.let { caller -> return Admission.Allowed(caller) { pairings.release(caller, stream) } }
+            return when (reply.status) {
+                Pairings.Status.PENDING -> Admission.Refused(ErrorCodes.ACCESS_PENDING, "the user has not decided yet")
+                Pairings.Status.BUSY -> Admission.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connections or requests of this app")
+                Pairings.Status.INVALID -> Admission.Refused(
+                    ErrorCodes.PERMISSION_DENIED, "the app needs a UID of its own, one signing certificate and the user of the Runtime",
+                )
+                Pairings.Status.DENIED -> Admission.Refused(ErrorCodes.PERMISSION_DENIED, "the user refused the access")
+                Pairings.Status.EXPIRED -> Admission.Refused(ErrorCodes.PERMISSION_DENIED, "the user did not decide in time")
+                Pairings.Status.REVOKED, Pairings.Status.ALLOWED -> Admission.Refused(ErrorCodes.PERMISSION_DENIED, "the user withdrew the access")
+            }
+        } finally {
+            leave(uid)
+        }
+    }
+
+    private fun enter(uid: Int): Boolean = synchronized(entering) {
+        val own = entering[uid] ?: 0
+        if (own >= MAX_ENTERING_PER_UID || entering.values.sum() >= MAX_ENTERING) return false
+        entering[uid] = own + 1
+        true
+    }
+
+    private fun leave(uid: Int) {
+        synchronized(entering) { entering.merge(uid, -1) { a, b -> (a + b).takeIf { it > 0 } } }
+    }
+
+    private companion object {
+        const val MAX_ENTERING = 6
+        const val MAX_ENTERING_PER_UID = 2
     }
 }

@@ -51,6 +51,16 @@
             </intent-filter>
         </service>
 
+        <!-- Open to every app. The user decides which of them may use which Services. -->
+        <service
+            android:name=".android.AppRuntimeService"
+            android:enabled="@bool/app_access"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.moss.runtime.action.APP_RUNTIME" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".android.GuestChannelService"
             android:exported="true"

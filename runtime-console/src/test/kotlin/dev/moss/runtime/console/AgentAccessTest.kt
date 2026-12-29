@@ -50,6 +50,31 @@ class AgentAccessTest {
     }
 
     @Test
+    fun anAppThatAsksIsDecidedByItsIdentity() {
+        fun state(extra: String = "", trusted: String = "") = parseAccess("""{
+            "schemaVersion":3,"serviceRevision":"r","serviceError":null,"enabled":true,"supportsTrust":true,$extra
+            "serviceApps":[],"requests":[],"revoked":[],"names":{},"agents":[$trusted],
+            "services":[{"id":"memory","name":"记忆","packageName":"example.memory","certificate":"aa"}],
+            "appRequests":[{"id":"agent:1","name":"Notes","uid":10123,"trusted":true,"packageName":"example.notes","certificate":"bb"}]
+        }""")!!
+        val request = state().appRequests.single()
+        assertEquals(AppChoice("example.notes", 10123, "bb", "Notes"), request.app)
+        val decision = Decision(Decision.Kind.TRUST, request.app.packageName, app = request.app, revision = "r")
+        assertEquals("agent:1", state().appRequest(decision)!!.id)
+        assertFalse("nothing is selected at first", decision.isReady(state()))
+        assertTrue(decision.toggle("memory", true).isReady(state()))
+        assertNull(state().appRequest(decision.copy(app = request.app.copy(certificate = "cc"))))
+        assertTrue(state().supportsPicker)
+        assertFalse(state(""""supportsPicker":false,""").supportsPicker)
+
+        val listed = state(trusted = """{"id":"agent:2","name":"example.notes","uid":10123,"streams":0,"trusted":true,"packageName":"example.notes","certificate":"cc","services":["memory"]}""")
+        assertTrue(listed.isReplacement(request))
+        assertFalse(state().isReplacement(request))
+        assertFalse(decision.toggle("memory", true).isReady(listed))
+        assertTrue("an earlier Runtime does not report them", access().appRequests.isEmpty())
+    }
+
+    @Test
     fun readsRequestsAndAgentsAndRejectsWhatItDoesNotUnderstand() {
         val state = access(request, agent, """"agent:aa-1111":"DSH GO"""")
         assertEquals(AgentRequest("agent:aa-1111", 10127, "012345"), state.requests.single())

@@ -33,7 +33,7 @@ class ConsoleActivity : Activity() {
     private val detail by lazy { label("", 16, PALE) }
     private val version by lazy { label("", 19, PAPER, true) }
     private val uptime by lazy { label("", 19, PAPER, true) }
-    private val requests by lazy { ItemList("等待允许的智能体") }
+    private val requests by lazy { ItemList("等待允许的智能体和应用") }
     private var picker: AlertDialog? = null
     private val addTrust by lazy {
         button("添加受信应用", true).apply { setOnClickListener { chooseApp() } }
@@ -244,9 +244,17 @@ class ConsoleActivity : Activity() {
                 open(Decision(Decision.Kind.ALLOW, request.id, request.code, revision = revision))
             }))
         }
-        requests.visibility = if (waiting.isEmpty()) View.GONE else View.VISIBLE
-        requests.update(waiting)
-        addTrust.visibility = if (revision != null && access.supportsTrust) View.VISIBLE else View.GONE
+        val apps = access?.appRequests.orEmpty().map { request ->
+            val replacement = access!!.isReplacement(request)
+            val source = request.app.packageName + "\n签名证书 SHA-256  " + request.app.fingerprint +
+                if (replacement) "\n名单里有同包名、不同证书的应用。确认是正常换证书后，先移出旧记录再处理。" else ""
+            Item(Row("应用「${request.app.label}」申请使用服务", source, true, request.id), if (revision == null || replacement) emptyList() else listOf(
+                Action("处理申请", true) { open(Decision(Decision.Kind.TRUST, request.app.packageName, app = request.app, revision = revision)) },
+            ))
+        }
+        requests.visibility = if (waiting.isEmpty() && apps.isEmpty()) View.GONE else View.VISIBLE
+        requests.update(waiting + apps)
+        addTrust.visibility = if (revision != null && access.supportsPicker) View.VISIBLE else View.GONE
         fun extra(id: String) = if (access?.trusted?.containsKey(id) == true) {
             listOf(Action("移出名单", false) { open(Decision(Decision.Kind.REMOVE, id, revision = revision)) })
         } else emptyList()
@@ -277,7 +285,7 @@ class ConsoleActivity : Activity() {
         val empty = when {
             access == null -> agentAccess.message
             !access.enabled -> "当前 Runtime 没有开放智能体接入。"
-            else -> "还没有允许任何智能体。智能体首次连接时会提交申请，并显示在这里。"
+            else -> "还没有允许任何智能体或应用。首次连接时会提交申请，显示在页面上方。"
         }
         val unsaved = Item(Row(
             "撤销还没有保存", "撤销已经生效，但 Runtime 没能写入存储，正在自动重试。保存成功后这条提示会消失，在此之前请不要重启设备。", true, "unsaved",
@@ -294,7 +302,7 @@ class ConsoleActivity : Activity() {
             addTrust.isEnabled = true
             val latest = agentAccess.access ?: return@apps
             val revision = latest.serviceRevision ?: return@apps
-            if (!access.ready || !latest.supportsTrust || isDestroyed || isFinishing) return@apps
+            if (!access.ready || !latest.supportsPicker || isDestroyed || isFinishing) return@apps
             val listed = latest.trusted.values.map { it.packageName }.toSet()
             picker = pickApp(choices.filterNot { it.packageName in listed }) { app ->
                 open(Decision(Decision.Kind.TRUST, app.packageName, app = app, revision = revision))

@@ -31,12 +31,15 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
 /**
- * Access of agents that run in other apps, which have neither the signature nor a permission.
+ * Access of other apps and of agents that run in them, which have neither the signature nor a permission.
  *
  * An agent presents a secret it made up itself. An unknown secret only leads to a request with a random
  * code. The user compares the code on both sides, selects Services and decides. The grant belongs to
  * the secret and to the UID that presented it, so a copied secret is useless in another app. The name
  * is what the agent calls itself and decides nothing.
+ *
+ * An app that connects over Binder needs no secret and no code, because the system vouches for its package
+ * and certificate. Its request leads to the same grant that the user can also give to a trusted app.
  *
  * Secrets are kept as digests. Neither they nor the codes are logged.
  */
@@ -67,6 +70,12 @@ internal class Pairings(
     ) {
         val trusted get() = digest == null
         val key = if (digest == null) "app:" + requireNotNull(owner).packageName else pairingKey(digest, owner)
+
+        /** Key of a pending request. */
+        val requestKey get() = digest ?: key
+
+        /** Key in the closed decisions. An app with another certificate is another app. */
+        val decisionKey get() = if (digest == null) appKey(requireNotNull(owner)) else key
 
         fun matches(current: AppIdentity?) = owner == null || owner == current
 
@@ -99,7 +108,7 @@ internal class Pairings(
     private val random = SecureRandom()
     private val permits = TrustPermits(file)
 
-    /** By digest. */
+    /** By [Agent.requestKey]. */
     private val requests = LinkedHashMap<String, Request>()
 
     /** How earlier requests and grants ended. Expired ones are forgotten with the process. */
@@ -143,10 +152,10 @@ internal class Pairings(
     }
 
     override fun allows(caller: Caller, operation: Operation, entry: CatalogEntry, capability: CapabilityDeclaration?): Boolean =
-        caller.kind != Caller.Kind.AGENT || grants[caller.callerId]?.services?.get(entry.serviceId)?.matches(entry) == true
+        !caller.needsGrant || grants[caller.callerId]?.services?.get(entry.serviceId)?.matches(entry) == true
 
     override fun permit(caller: Caller): Permit {
-        if (caller.kind != Caller.Kind.AGENT) return super.permit(caller)
+        if (!caller.needsGrant) return super.permit(caller)
         val then = grants[caller.callerId]?.services.orEmpty()
         return Permit { _, entry, _ ->
             val addition = then[entry.serviceId]
@@ -154,7 +163,7 @@ internal class Pairings(
         }
     }
 
-    override fun admits(caller: Caller): Boolean = caller.kind != Caller.Kind.AGENT || caller.callerId in grants
+    override fun admits(caller: Caller): Boolean = !caller.needsGrant || caller.callerId in grants
 
     private fun newId() = "${ContractNames.AGENT_CALLER_PREFIX}${UUID.randomUUID()}"
 
@@ -196,6 +205,31 @@ internal class Pairings(
         return Reply(Status.PENDING, code)
     }
 
+    /**
+     * For an app that connects over Binder. [uid] must be the one Binder reports. Like an agent, the app asks
+     * by itself only once. After a refusal the user has to want it, which is what [renew] stands for.
+     */
+    @Synchronized
+    fun presentApp(uid: Int, renew: Boolean, stream: Closeable): Reply {
+        expire()
+        val owner = resolve(uid) ?: return Reply(Status.INVALID)
+        trustedApp(owner)?.let {
+            return if (it.id in grants) connect(it, stream, uid, owner, Caller.Kind.APP) else Reply(Status.REVOKED)
+        }
+        val agent = Agent(newId(), label(owner.packageName, uid) ?: owner.packageName, uid, null, emptyMap(), owner)
+        val request = requests[agent.requestKey]
+        if (request != null) {
+            if (request.agent.owner == owner && request.agent.uid == uid) return Reply(Status.PENDING)
+            requests.remove(agent.requestKey)
+        }
+        if (!renew) closed[agent.decisionKey]?.let { return Reply(it) }
+        if (!mayAsk(uid)) return Reply(Status.BUSY)
+        closed.remove(agent.decisionKey)
+        requests[agent.requestKey] = Request(agent, "", now() + REQUEST_MILLIS)
+        report("agent_requested", agent)
+        return Reply(Status.PENDING)
+    }
+
     private inner class Pairing(val digest: String, val owner: AppIdentity?) {
         val active = grants.values.find { it.digest == digest }
         val prior = revoked.values.filter { it.digest == digest }
@@ -228,13 +262,13 @@ internal class Pairings(
         return { it.pairedWith(app, candidate) }
     }
 
-    private fun connect(grant: Agent, stream: Closeable, uid: Int, owner: AppIdentity?): Reply {
+    private fun connect(grant: Agent, stream: Closeable, uid: Int, owner: AppIdentity?, kind: Caller.Kind = Caller.Kind.AGENT): Reply {
         val own = streams[grant.id].orEmpty()
         if (own.size >= MAX_STREAMS_PER_AGENT || streams.values.sumOf { it.size } >= MAX_STREAMS) return Reply(Status.BUSY)
         streams.getOrPut(grant.id, ::mutableSetOf).add(stream)
         val name = if (grant.trusted) owner?.let { label(it.packageName, uid) } else grant.name.ifBlank { null }
         val caller = Caller(
-            grant.id, Caller.Kind.AGENT, diagnostics = false, name = name,
+            grant.id, kind, diagnostics = false, name = name,
             packageName = owner?.packageName, nameSelfReported = !grant.trusted && name != null,
         )
         return Reply(Status.ALLOWED, caller = caller)
@@ -272,7 +306,7 @@ internal class Pairings(
         val blocked = retained.size < revoked.size
         val saved = if (blocked) save(active, retained + (agent.key to agent)) else save(active + (agent.id to agent), retained)
         if (!saved) return@decide Outcome.FAILED
-        requests.values.removeAll { paired(it.agent) }
+        requests.values.removeAll { paired(it.agent) || it.agent.requestKey == agent.requestKey }
         report(if (blocked) "agent_revoked" else "agent_allowed", agent)
         Outcome.DONE
     }
@@ -282,14 +316,21 @@ internal class Pairings(
         val paired = relatedTo(agent)
         val active = grants.filterValues { it.id != id && !paired(it) }
         val retained = revoked.filterValues { it.id != id && !paired(it) }
-        if (!save(active, retained)) return@decide Outcome.FAILED
+        // The app notices the end of its connection and would ask again at once.
+        val previous = closed.put(agent.decisionKey, Status.REVOKED)
+        if (!save(active, retained)) {
+            if (previous == null) closed.remove(agent.decisionKey) else closed[agent.decisionKey] = previous
+            return@decide Outcome.FAILED
+        }
+        trimClosed()
         requests.values.removeAll { paired(it.agent) }
         report("agent_removed", agent)
         Outcome.DONE
     }
 
     fun allow(id: String, code: String, services: Set<String>, available: Set<String>): Outcome = decide(id) {
-        val agent = requestOf(id, code)?.agent ?: return@decide Outcome.GONE
+        // A request of an app is granted with trust(), which checks its identity.
+        val agent = requestOf(id, code)?.agent?.takeIf { !it.trusted } ?: return@decide Outcome.GONE
         if (services.isEmpty() || !available.containsAll(services)) return@decide Outcome.INVALID
         grant(agent.with(services), "agent_allowed")
     }
@@ -312,7 +353,7 @@ internal class Pairings(
 
     fun deny(id: String, code: String): Outcome = decide(id) {
         val agent = requestOf(id, code)?.agent ?: return@decide Outcome.GONE
-        requests.remove(agent.digest)
+        requests.remove(agent.requestKey)
         close(agent, Status.DENIED)
         // Without the record, the agent may ask once more after a restart. It gains nothing else.
         save(grants)
@@ -425,15 +466,19 @@ internal class Pairings(
     private fun expire() {
         val time = now()
         requests.values.filter { it.expires <= time }.forEach {
-            requests.remove(it.agent.digest)
+            requests.remove(it.agent.requestKey)
             close(it.agent, Status.EXPIRED)
         }
     }
 
     private fun close(agent: Agent, status: Status) {
         if (agent.key in revoked) return
-        closed.remove(agent.key)
-        closed[agent.key] = status
+        closed.remove(agent.decisionKey)
+        closed[agent.decisionKey] = status
+        trimClosed()
+    }
+
+    private fun trimClosed() {
         // Requests expire without the user, so they must not displace what the user decided.
         if (closed.size > MAX_CLOSED) closed.remove((closed.entries.find { it.value == Status.EXPIRED } ?: closed.entries.first()).key)
     }
@@ -461,7 +506,9 @@ internal class Pairings(
             more()
         }
         return buildJsonObject {
-            put("requests", JsonArray(requests.values.map { describe(it.agent) { put("code", it.code) } }))
+            put("requests", JsonArray(requests.values.filter { !it.agent.trusted }.map { describe(it.agent) { put("code", it.code) } }))
+            // Apart from the others, because there is no code to compare.
+            put("appRequests", JsonArray(requests.values.filter { it.agent.trusted }.map { describe(it.agent) {} }))
             put("agents", JsonArray(grants.values.map {
                 describe(it) {
                     put("streams", streams[it.id].orEmpty().size)
@@ -628,6 +675,9 @@ internal class Pairings(
 
         fun pairingKey(digest: String, owner: AppIdentity?) =
             if (owner == null) digest else digest + ":" + sha256(owner.packageName + ":" + owner.certificate)
+
+        /** Has the form of a pairing key, so that an earlier Runtime can still read the record. */
+        fun appKey(owner: AppIdentity) = pairingKey(sha256("app"), owner)
 
         const val REQUEST_MILLIS = 5 * 60_000L
         const val MAX_REQUESTS = 16

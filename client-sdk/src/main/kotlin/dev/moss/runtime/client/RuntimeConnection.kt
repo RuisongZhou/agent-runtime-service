@@ -14,6 +14,7 @@ import dev.moss.runtime.contract.Operation
 import dev.moss.runtime.contract.Welcome
 import dev.moss.runtime.contract.string
 import dev.moss.runtime.contract.toUtf8
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.json.JsonObject
 
 /** The Runtime refused the connection. */
@@ -27,6 +28,9 @@ internal class RuntimeConnection private constructor(private val remote: IRuntim
         fun onEvent(message: JsonObject)
         fun onSubscriptionClosed(message: JsonObject)
         fun onCatalogChanged(revision: String)
+
+        /** The Runtime ended the connection. It can come so early that [connection] is null until [open] has returned. */
+        fun onEnded(connection: () -> RuntimeConnection?)
     }
 
     /** Throws [RemoteException] when the request was not delivered. */
@@ -52,25 +56,27 @@ internal class RuntimeConnection private constructor(private val remote: IRuntim
     companion object {
         private fun parse(message: ByteArray) = BoundedJson.parseObject(message, maxDepth = ContractLimits.MAX_ENVELOPE_DEPTH)
 
-        /** Blocks for one Binder round trip. */
-        fun open(runtime: IAgentRuntime, clientName: String, receiver: Receiver): RuntimeConnection {
+        /** Blocks for one Binder round trip. [renewAccess] asks the user again after a refusal. */
+        fun open(runtime: IAgentRuntime, clientName: String, renewAccess: Boolean, receiver: Receiver): RuntimeConnection {
+            val opened = AtomicReference<RuntimeConnection>()
             val callback = object : IRuntimeClientCallback.Stub() {
                 override fun onResponse(response: ByteArray) = receiver.onResponse(response)
                 override fun onProgress(progress: ByteArray) = receiver.onProgress(parse(progress))
                 override fun onCatalogChanged(catalogRevision: String) = receiver.onCatalogChanged(catalogRevision)
+                override fun onDisconnected(reason: String?) = receiver.onEnded(opened::get)
             }
             val events = object : IRuntimeEventReceiver.Stub() {
                 override fun onEvent(event: ByteArray) = receiver.onEvent(parse(event))
                 override fun onSubscriptionClosed(notice: ByteArray) = receiver.onSubscriptionClosed(parse(notice))
             }
-            val hello = Hello(listOf(ContractVersion.PROTOCOL), clientName).toJson().toUtf8()
+            val hello = Hello(listOf(ContractVersion.PROTOCOL), clientName, renewAccess).toJson().toUtf8()
             val result = runtime.connect(hello, callback, events)
             val connection = result.connection
             if (connection == null) {
                 val error = EnvelopeCodec.decodeResponse(result.message).error!!
                 throw ConnectionRefusedException(error.code, error.message ?: error.code)
             }
-            return RuntimeConnection(connection, Welcome.fromJson(BoundedJson.parseObject(result.message)))
+            return RuntimeConnection(connection, Welcome.fromJson(BoundedJson.parseObject(result.message))).also(opened::set)
         }
     }
 }

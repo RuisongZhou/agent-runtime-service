@@ -4,4 +4,12 @@
     <queries>
         <package android:name="dev.moss.runtime" />
     </queries>
+    <application>
+        <!-- Lets tests steer the client in this app. -->
+        <provider
+            android:name=".ClientProvider"
+            android:authorities="${applicationId}.client"
+            android:exported="true"
+            android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+    </application>
 </manifest>

@@ -58,6 +58,20 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 未允许的服务在目录中不可见，调用和健康查询的答复与未安装的服务相同。服务范围改变后，Runtime 以 `PERMISSION_DENIED` 结束被取消的服务的订阅，拒绝还没有派发的调用，丢弃还没有发出的事件，并发送 `catalogChanged`。之后重新允许这些服务，也需要重新订阅。Runtime 收到请求时就确定它能用哪些服务：当时没有允许的，或者处理之前被取消过的，即使又重新允许，也按未安装的服务答复，需要重新发送。撤销后，等正在执行的调用答复完再以 `goodbye` 关闭连接。
 
+### Android 应用
+
+没有 `ACCESS_RUNTIME` 权限的 Android 应用不使用 `pair` 帧。它绑定 Action `dev.moss.runtime.action.APP_RUNTIME`，再调用 `IAgentRuntime.connect`。Runtime 从 Binder 取得 UID 并核实包名和签名证书，所以没有口令和配对码。
+
+`hello` 可带 `renewAccess: true`，在申请过期、被拒绝或被移出名单后重新申请，只应在用户要求时使用。其他入口忽略这个字段。没有连上时，`ConnectResult.connection` 为空，`message` 是带错误码的响应封套：
+
+| `error.code` | 含义 | 应用应该 |
+|---|---|---|
+| `ACCESS_PENDING` | 等待用户处理 | 隔几秒再连接一次，不带 `renewAccess` |
+| `PERMISSION_DENIED` | 用户拒绝、没有及时处理、撤销或移出名单，或者应用身份无法核实 | 停止询问。用户要求时带 `renewAccess` 重新连接。撤销后须由用户先恢复 |
+| `RESOURCE_EXHAUSTED` | 连接或申请太多 | 稍后再试 |
+
+申请限额与配对相同。连接由 Runtime 结束时，客户端会收到 `IRuntimeClientCallback.onDisconnected`。
+
 ## 时间
 
 `deadline` 是宿主时钟下的绝对时间。虚拟机时钟可能与宿主不同，客户端用 `welcome.time` 加本地单调时钟的流逝时间换算，收到带 `time` 的 `ping` 时重新校准。

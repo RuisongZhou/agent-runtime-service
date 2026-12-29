@@ -4,5 +4,8 @@
         <intent>
             <action android:name="dev.moss.runtime.action.AGENT_RUNTIME" />
         </intent>
+        <intent>
+            <action android:name="dev.moss.runtime.action.APP_RUNTIME" />
+        </intent>
     </queries>
 </manifest>
