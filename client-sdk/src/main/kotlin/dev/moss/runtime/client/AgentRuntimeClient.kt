@@ -53,6 +53,10 @@ interface SubscriptionListener {
  *
  * Reconnects by itself, but never repeats a request: a call that lost its connection completes as
  * unknown, and the caller decides according to the retry policy of the capability.
+ *
+ * An app that holds the platform permission is connected at once. Any other app has to be allowed by the user,
+ * who also selects the Services. The first connection asks for that, and the client connects by itself once the
+ * user agrees.
  */
 class AgentRuntimeClient(
     context: Context,
@@ -65,7 +69,16 @@ class AgentRuntimeClient(
         fun onDisconnected() {}
         fun onCatalogChanged(revision: String) {}
 
-        /** The Runtime is missing or refuses this caller. There is no further attempt. */
+        /**
+         * The user has to allow this app in the management app of the Runtime. The client keeps waiting. Called
+         * once per request, so it is a good moment to tell the user where to decide.
+         */
+        fun onAccessPending() {}
+
+        /**
+         * The Runtime is missing or refuses this caller, for example because the user refused or withdrew the
+         * access. There is no further attempt before [requestAccess].
+         */
         fun onRefused(error: Exception) {}
     }
 
@@ -99,10 +112,28 @@ class AgentRuntimeClient(
     private var closed = false
     private var registered = false
 
+    /** The user has not decided yet. Written on the connector thread, or once the client is closed. */
+    @Volatile
+    private var pending = false
+
+    /** Only used on the connector thread. */
+    private var runtime: IAgentRuntime? = null
+    private var renew = false
+
     private val serviceConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, binder: IBinder) = open(IAgentRuntime.Stub.asInterface(binder))
-        override fun onServiceDisconnected(name: ComponentName) = lost()
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            val target = IAgentRuntime.Stub.asInterface(binder)
+            runtime = target
+            open(target)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            runtime = null
+            lost()
+        }
+
         override fun onBindingDied(name: ComponentName) {
+            runtime = null
             lost()
             // This registration never recovers, for example after the Runtime was updated.
             unbind()
@@ -112,8 +143,23 @@ class AgentRuntimeClient(
         override fun onNullBinding(name: ComponentName) = refused(IllegalStateException("the Runtime returned no interface"))
     }
 
-    /** Completes with the current connection, or once one is established. */
+    /** Completes with the current connection, or once one is established. Waiting for the user can take long. */
     fun whenConnected(): CompletableFuture<Welcome> = ready
+
+    /**
+     * Asks the user again after [Listener.onRefused]. Call it only when the user wants that, for example from a
+     * button. Without effect while the client is connected or already waits for a decision.
+     */
+    fun requestAccess() = connector.execute {
+        if (closed || connection != null || pending) return@execute
+        if (ready.isCompletedExceptionally) ready = CompletableFuture()
+        renew = true
+        val target = runtime
+        if (target != null) open(target) else {
+            unbind()
+            bind()
+        }
+    }
 
     /** [detail] adds schemas. Ask for it with a filter, summaries are meant for listing. */
     fun discover(
@@ -226,7 +272,8 @@ class AgentRuntimeClient(
     @Synchronized
     private fun bind() {
         if (closed) return
-        val intent = Intent(ContractNames.ACTION_AGENT_RUNTIME)
+        val privileged = app.checkSelfPermission(ContractNames.PERMISSION_ACCESS_RUNTIME) == PackageManager.PERMISSION_GRANTED
+        val intent = Intent(if (privileged) ContractNames.ACTION_AGENT_RUNTIME else ContractNames.ACTION_APP_RUNTIME)
         val target = app.packageManager.resolveService(intent, PackageManager.ResolveInfoFlags.of(0))?.serviceInfo
         // Only the package that defines the access permission is the Runtime.
         val owner = try {
@@ -235,7 +282,7 @@ class AgentRuntimeClient(
             null
         }
         if (target == null || target.packageName != owner) {
-            refused(IllegalStateException("the AgentRuntimeService is not installed"))
+            refused(IllegalStateException("the AgentRuntimeService is not installed or does not accept this app"))
             return
         }
         intent.component = ComponentName(target.packageName, target.name)
@@ -252,15 +299,19 @@ class AgentRuntimeClient(
 
     /** Runs on the connector thread. */
     private fun open(runtime: IAgentRuntime) {
+        if (closed) return
         val opened = try {
-            RuntimeConnection.open(runtime, clientName, receiver)
+            RuntimeConnection.open(runtime, clientName, renew, receiver)
         } catch (e: RemoteException) {
+            pending = false
             return
         } catch (e: ConnectionRefusedException) {
-            return refused(e)
+            return if (e.code == ErrorCodes.ACCESS_PENDING) waitForUser(runtime) else refused(e)
         } catch (e: SecurityException) {
             return refused(e)
         }
+        pending = false
+        renew = false
         descriptions.clear()
         connection = opened
         if (closed) {
@@ -274,7 +325,27 @@ class AgentRuntimeClient(
         listener.onConnected(opened.welcome)
     }
 
+    /** Runs on the connector thread. Asking again only reads how the user decided. */
+    private fun waitForUser(target: IAgentRuntime) {
+        renew = false
+        if (!pending) {
+            pending = true
+            listener.onAccessPending()
+        }
+        later(ACCESS_CHECK_MILLIS) { if (pending && runtime === target) open(target) }
+    }
+
+    /** Runs [action] on the connector thread. */
+    private fun later(millis: Long, action: () -> Unit) {
+        try {
+            timers.schedule({ connector.execute(action) }, millis, TimeUnit.MILLISECONDS)
+        } catch (e: RejectedExecutionException) {
+            if (!closed) throw e
+        }
+    }
+
     private fun lost() {
+        pending = false
         val old = connection ?: return
         connection = null
         ready = CompletableFuture()
@@ -289,6 +360,8 @@ class AgentRuntimeClient(
     }
 
     private fun refused(error: Exception) {
+        pending = false
+        renew = false
         ready.completeExceptionally(error)
         listener.onRefused(error)
     }
@@ -309,6 +382,15 @@ class AgentRuntimeClient(
         override fun onCatalogChanged(revision: String) {
             descriptions.clear()
             listener.onCatalogChanged(revision)
+        }
+
+        // After open() has returned, because that runs on the same thread.
+        override fun onEnded(connection: () -> RuntimeConnection?) = connector.execute {
+            val ended = connection()
+            if (ended == null || ended !== this@AgentRuntimeClient.connection) return@execute
+            lost()
+            // Connects again, or learns that the access has ended.
+            later(REOPEN_MILLIS) { if (this@AgentRuntimeClient.connection == null && !pending) runtime?.let(::open) }
         }
     }
 
@@ -363,5 +445,7 @@ class AgentRuntimeClient(
         val DEFAULT_TIMEOUT: Duration = Duration.ofSeconds(10)
         const val ANSWER_GRACE_MILLIS = 2_000L
         const val MAX_EARLY_STREAMS = 64
+        const val ACCESS_CHECK_MILLIS = 2_000L
+        const val REOPEN_MILLIS = 200L
     }
 }

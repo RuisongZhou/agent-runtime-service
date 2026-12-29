@@ -18,7 +18,7 @@ import java.io.PrintWriter
 class AgentRuntimeService : Service() {
     private val runtime get() = application as RuntimeApplication
 
-    override fun onBind(intent: Intent): IBinder = RuntimeBinder(this, runtime.core)
+    override fun onBind(intent: Intent): IBinder = LocalRuntimeBinder(this, runtime.core)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val channel = NotificationChannel(CHANNEL, getString(R.string.app_name), NotificationManager.IMPORTANCE_MIN)
@@ -43,6 +43,17 @@ class AgentRuntimeService : Service() {
 
     private companion object {
         const val CHANNEL = "runtime"
+    }
+}
+
+/** Entrance for apps without the platform permission. Separate, so that it can be left out of a deployment. */
+class AppRuntimeService : Service() {
+    override fun onBind(intent: Intent): IBinder = (application as RuntimeApplication).run { AppRuntimeBinder(core, pairings) }
+
+    /** It is only meant to be bound, but any app could start it. */
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        stopSelf(startId)
+        return START_NOT_STICKY
     }
 }
 

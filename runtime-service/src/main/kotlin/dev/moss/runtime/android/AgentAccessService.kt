@@ -25,6 +25,10 @@ class AgentAccessService : Service() {
     override fun onBind(intent: Intent): IBinder = object : IAgentAccess.Stub() {
         private val runtime = application as RuntimeApplication
 
+        /** Agents use the socket, apps use Binder. The records are the same. */
+        private val acceptsAgents get() = resources.getBoolean(R.bool.guest_gateway_socket)
+        private val acceptsAnybody get() = acceptsAgents || resources.getBoolean(R.bool.app_access)
+
         private fun manage(action: Catalog.(Pairings) -> String): String {
             enforceCallingPermission(ContractNames.PERMISSION_MANAGE_AGENTS, "agent access")
             return runtime.core.catalog.manage { action(runtime.pairings) }
@@ -45,8 +49,10 @@ class AgentAccessService : Service() {
             val state = policy.snapshot()
             val text = buildJsonObject {
                 put("schemaVersion", ContractNames.AGENT_ACCESS_SCHEMA)
-                put("enabled", resources.getBoolean(R.bool.guest_gateway_socket))
-                put("supportsTrust", resources.getBoolean(R.bool.guest_gateway_socket))
+                put("enabled", acceptsAnybody)
+                put("supportsTrust", acceptsAnybody)
+                // Other builds cannot see an app that has not connected yet, so there is nothing to choose from.
+                put("supportsPicker", acceptsAgents)
                 approvals.describe(this)
                 put("services", JsonArray(snapshot.entries.values.map { entry ->
                     buildJsonObject {
@@ -71,11 +77,11 @@ class AgentAccessService : Service() {
 
         override fun editAgent(revision: String, action: String, id: String, code: String, uid: Int, certificate: String, serviceIds: Array<String>) =
             manage { policy ->
-                if (revision != approvals.revision || !resources.getBoolean(R.bool.guest_gateway_socket)) return@manage "gone"
+                if (revision != approvals.revision || !acceptsAnybody) return@manage "gone"
                 val selected = serviceIds.toSet()
                 val available = snapshot.entries.keys
                 when (action) {
-                    "allow" -> policy.allow(id, code, selected, available)
+                    "allow" -> if (acceptsAgents) policy.allow(id, code, selected, available) else Pairings.Outcome.GONE
                     "change" -> policy.change(id, selected, available)
                     "trust" -> policy.trust(AppIdentity(id, certificate), uid, selected, available)
                     else -> Pairings.Outcome.INVALID

@@ -13,8 +13,13 @@ data class Caller(
     val packageName: String? = null,
     val nameSelfReported: Boolean = false,
 ) {
-    /** An AGENT runs in another app and may use only what the user allowed. */
-    enum class Kind { LOCAL, GUEST, AGENT }
+    /**
+     * An AGENT connects over the socket from another app, an APP over Binder. Both may use only what the
+     * user allowed. A LOCAL caller holds the platform permission.
+     */
+    enum class Kind { LOCAL, GUEST, AGENT, APP }
+
+    val needsGrant get() = kind == Kind.AGENT || kind == Kind.APP
 }
 
 /**

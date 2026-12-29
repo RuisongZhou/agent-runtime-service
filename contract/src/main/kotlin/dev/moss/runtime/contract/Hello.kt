@@ -4,15 +4,20 @@ import java.time.Instant
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** Sent by a client when it opens a connection. */
-data class Hello(val protocolVersions: List<String>, val client: String) {
+/**
+ * Sent by a client when it opens a connection. [renewAccess] is for apps the user has to allow: it asks the
+ * user again after a refusal, so send it only when the user wants that.
+ */
+data class Hello(val protocolVersions: List<String>, val client: String, val renewAccess: Boolean = false) {
     fun toJson(): JsonObject = buildJsonObject {
         put("protocolVersions", buildJsonArray { protocolVersions.forEach { add(JsonPrimitive(it)) } })
         put("client", client)
+        if (renewAccess) put("renewAccess", true)
     }
 
     companion object {
@@ -21,7 +26,7 @@ data class Hello(val protocolVersions: List<String>, val client: String) {
                 ?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: throw MalformedJsonException("protocolVersions is invalid") }
                 ?: throw MalformedJsonException("protocolVersions is missing")
             val client = json.string("client")?.take(ContractLimits.MAX_ID_LENGTH) ?: throw MalformedJsonException("client is missing")
-            return Hello(versions, client)
+            return Hello(versions, client, (json["renewAccess"] as? JsonPrimitive)?.booleanOrNull == true)
         }
     }
 }

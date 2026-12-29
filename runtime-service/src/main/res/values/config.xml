@@ -11,4 +11,8 @@
          other apps that the user allows one by one. Another app can take the name while the Runtime does
          not run, and agents cannot tell the difference yet. Release builds leave it off. -->
     <bool name="guest_gateway_socket">false</bool>
+
+    <!-- Whether apps with another signature can ask the user for access over Binder. Nothing is allowed
+         before the user decides. Binder tells the app and the Runtime who the other side is. -->
+    <bool name="app_access">true</bool>
 </resources>

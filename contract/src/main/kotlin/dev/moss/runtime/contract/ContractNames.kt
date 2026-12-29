@@ -8,7 +8,11 @@ object ContractNames {
     /** Component metadata: asset path of the static descriptor inside the same APK. */
     const val META_DESCRIPTOR = "dev.moss.runtime.descriptor"
 
+    /** For apps that hold [PERMISSION_ACCESS_RUNTIME]. */
     const val ACTION_AGENT_RUNTIME = "dev.moss.runtime.action.AGENT_RUNTIME"
+
+    /** For all other apps. It needs no permission, but the user has to allow the app. */
+    const val ACTION_APP_RUNTIME = "dev.moss.runtime.action.APP_RUNTIME"
     const val ACTION_GUEST_CHANNELS = "dev.moss.runtime.action.GUEST_CHANNELS"
     const val RUNTIME_PACKAGE = "dev.moss.runtime"
     const val DIAGNOSTICS_COMPONENT = "dev.moss.runtime.android.RuntimeDiagnosticsService"
@@ -61,6 +65,9 @@ object ErrorCodes {
     const val INVALID_REQUEST = "INVALID_REQUEST"
     const val UNSUPPORTED_PROTOCOL = "UNSUPPORTED_PROTOCOL"
     const val PERMISSION_DENIED = "PERMISSION_DENIED"
+
+    /** The user has not decided yet whether this app may use the Runtime. */
+    const val ACCESS_PENDING = "ACCESS_PENDING"
     const val CAPABILITY_UNAVAILABLE = "CAPABILITY_UNAVAILABLE"
     const val UNSUPPORTED_CAPABILITY_VERSION = "UNSUPPORTED_CAPABILITY_VERSION"
     const val SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"

@@ -47,6 +47,9 @@ object Device {
     fun control(id: String, method: String, arg: String? = null, extras: Bundle? = null): Bundle =
         provider("dev.moss.fixture.$id.control", method, arg, extras)
 
+    /** The client inside the app with another signature. */
+    fun client(method: String, arg: String? = null): Bundle = provider("dev.moss.fixture.untrusted.client", method, arg, null)
+
     /** Unstable, because the platform kills clients of a stable provider together with its process. */
     private fun provider(authority: String, method: String, arg: String?, extras: Bundle?): Bundle =
         checkNotNull(context.contentResolver.acquireUnstableContentProviderClient(authority)) { "$authority is not available" }

@@ -150,11 +150,11 @@ class CallRouter(
         }
     }
 
-    /** Local callers may work without an Agent session, a guest has to name the Agent. */
+    /** Android apps may work without an Agent session. Behind a stream there can be several Agents, so it has to name one. */
     private fun holderOf(invocation: Invocation): Holder? {
         val caller = invocation.connection.caller
         val session = invocation.request.sessionId
-            ?: invocation.connection.internalSessionId.takeIf { caller.kind == Caller.Kind.LOCAL }
+            ?: invocation.connection.internalSessionId.takeIf { caller.kind == Caller.Kind.LOCAL || caller.kind == Caller.Kind.APP }
             ?: return null
         return Holder(caller.callerId, session)
     }
