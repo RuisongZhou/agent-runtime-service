@@ -5,7 +5,7 @@
 AgentRuntimeService 是 Android 上的能力调用平台，为麒麟100 开发。它让 AI Agent 用同一套接口发现和调用手机上的各种能力，例如搜索记忆、操作界面、拍照。
 
 - **能力提供方**写一个 Android Service，附上一份 JSON 说明。安装后 Runtime 就能发现它。其他开发者可以用自己的证书签名，用户在「Runtime 管理」里允许后即可启用，无需修改或重装平台。
-- **能力调用方**可以是 Android 应用、虚拟机里的 Agent，也可以是其他应用里经用户允许的 Agent。平台负责查找、转发、超时、取消和事件推送。
+- **能力调用方**可以是 Android 应用、虚拟机里的 Agent，也可以是其他应用里的 Agent。与平台不同签名的应用和其中的 Agent 须经用户允许。平台负责查找、转发、超时、取消和事件推送。
 
 平台不认识任何具体 Service，也不保存业务数据。
 
@@ -34,10 +34,13 @@ flowchart LR
 | Service | 提供能力的 Android Service 组件，写在各自的 APK 里 |
 | 能力（capability） | Service 提供的一项功能，用 `serviceId` + `capabilityId` + 版本定位，例如 `demo.greeter` 的 `text.greet` 1.0 |
 | 描述符 | APK 里的 `service.json`，说明有哪些能力、参数格式和能否重试 |
-| Guest Bridge | 虚拟机里的小程序，把虚拟机内的请求转发给宿主 |
+| `runtime-mcp` | 跟 Agent 运行在一起的程序，把能力变成 MCP 工具。每个 Agent 会话一个 |
+| `guest-bridge` | 虚拟机里的常驻程序，维持与宿主的连接，供虚拟机里的程序共用。它不懂 MCP，也不知道有哪些能力 |
 | `sessionId` | 标识是哪个 Agent 在调用，由调用方填写，不同 Agent 不能相同 |
 
 Service 平时不运行。第一次被调用时，Runtime 才启动并绑定它。
+
+每个模块的职责、输入输出和边界见[模块边界](docs/模块边界.md)。
 
 ## 快速上手
 
@@ -108,242 +111,29 @@ adb forward --remove tcp:7100
 
 ## 开发一个 Service
 
-以一个返回问候语的 Service 为例，`serviceId` 为 `demo.greeter`。发布自己的 Service 时，建议用自己的域名倒序开头，例如 `com.example.ocr`，减少重名的机会。这个前缀不强制。
+完整步骤见 **[Service 开发指南](docs/Service开发指南.md)**，它回答三个问题：
 
-Service 和 Runtime 各自发版，分别覆盖更新，双方不比较发布版本号。Runtime 检查通信接口 `spiVersion` 的主版本。主版本不同就不启用，并在「Runtime 管理」里说明原因。SPI 的后续扩展只增加可选内容，保持已有含义。
+| 问题 | 要点 |
+|---|---|
+| [怎样让 Runtime 发现并使用](docs/Service开发指南.md#一让-runtime-发现并使用) | 继承 `AgentService`，在 Manifest 声明组件，随 APK 附上描述符 `service.json` |
+| [给 Agent 的接口怎么设计](docs/Service开发指南.md#二给-agent-的接口) | 每项能力会变成一个 MCP 工具，Agent 只靠说明、参数和返回格式使用它 |
+| [给其他 Android 应用的接口怎么设计](docs/Service开发指南.md#三给-android-应用的接口) | 与 Agent 共用同一套能力，经 Runtime 调用，不用另写接口 |
 
-### 1. 添加依赖
+Service 和 Runtime 各自发版，分别覆盖更新，双方不比较发布版本号。Runtime 只检查通信接口 `spiVersion` 的主版本，不同就不启用，并在「Runtime 管理」里说明原因。
 
-SDK 还没有发布到 Maven 仓库。先把本仓库克隆到本地，再在你的工程里引用源码：
-
-```kotlin
-// settings.gradle.kts
-includeBuild("../agent-runtime-service")
-
-// 应用模块的 build.gradle.kts，minSdk 不低于 34
-dependencies {
-    implementation("agent-runtime-service:service-sdk")
-    testImplementation("junit:junit:4.13.2")
-}
-```
-
-请使用与本仓库相同的 Android Gradle Plugin 9.5.3。
-
-### 2. 编写描述符
-
-`src/main/assets/agent/service.json`：
-
-```json
-{
-  "descriptorVersion": "1.0",
-  "serviceId": "demo.greeter",
-  "serviceVersion": "1.0.0",
-  "spiVersion": "1.0",
-  "name": "问候",
-  "capabilities": [
-    {
-      "id": "text.greet",
-      "version": "1.0",
-      "name": "生成问候语",
-      "description": "根据名字返回一句问候",
-      "encoding": "application/json",
-      "inputSchema": "schemas/greet.json",
-      "mode": "unary",
-      "retryPolicy": "read_only"
-    },
-    {
-      "id": "page.fill",
-      "version": "1.0",
-      "name": "填写页面",
-      "description": "依次填写页面上的字段",
-      "encoding": "application/json",
-      "inputSchema": "schemas/fill.json",
-      "mode": "unary",
-      "retryPolicy": "unsafe",
-      "cancellable": true,
-      "exclusiveResource": "system.ui"
-    }
-  ]
-}
-```
-
-`src/main/assets/agent/schemas/greet.json` 用 JSON Schema 描述参数，SDK 会在调用你的代码之前先校验：
-
-```json
-{
-  "type": "object",
-  "required": ["name"],
-  "additionalProperties": false,
-  "properties": {
-    "name": { "type": "string", "minLength": 1, "maxLength": 50 }
-  }
-}
-```
-
-`fill.json` 的写法相同，声明一个字符串数组 `fields`。
-
-能力的字段：
-
-| 字段 | 取值 | 说明 |
-|---|---|---|
-| `id`、`version` | 如 `text.greet`、`1.0` | 必填。版本为 `主版本.次版本`，不兼容的修改要升主版本 |
-| `name`、`description` | 文本 | `name` 必填。Agent 靠它们判断该用哪个能力，请写清楚用途 |
-| `encoding` | `application/json` | 必填，目前只支持这一种 |
-| `inputSchema`、`outputSchema` | 相对描述符的路径 | `inputSchema` 必填 |
-| `mode` | `unary`、`job`、`session`、`subscription`、`batch` | 必填，见[其他调用方式](#5-其他调用方式) |
-| `retryPolicy` | `read_only`、`safe`、`unsafe` | 默认 `unsafe`，见[返回结果与重试](#返回结果与重试) |
-| `cancellable` | `true`、`false` | 默认 `false` |
-| `session` | `none`、`optional`、`required` | 是否需要先打开业务会话，默认 `none` |
-| `interaction` | `none`、`user` | 是否需要用户在屏幕上操作，默认 `none` |
-| `exclusiveResource` | `system.ui` | 会弹出界面或自动点击时必须声明，见[界面占用](#界面占用) |
-| `details` | JSON 对象 | 可选，补充说明，例如数量上限、保留时间 |
-
-### 3. 实现 Service
-
-```kotlin
-package com.example.greeter
-
-import dev.moss.runtime.contract.Execution
-import dev.moss.runtime.service.AgentCall
-import dev.moss.runtime.service.AgentService
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
-
-class GreeterService : AgentService() {
-    override fun onInvoke(call: AgentCall) {
-        when (call.capability.id) {
-            "text.greet" -> greet(call)
-            "page.fill" -> fill(call)
-        }
-    }
-
-    private fun greet(call: AgentCall) {
-        // 参数已按 greet.json 校验过
-        val name = call.payload.jsonObject.getValue("name").jsonPrimitive.content
-        call.complete(buildJsonObject { put("text", "你好，$name") })
-    }
-
-    private fun fill(call: AgentCall) {
-        val fields = call.payload.jsonObject.getValue("fields").jsonArray
-        fields.forEachIndexed { index, field ->
-            if (call.isCancelled) {
-                call.fail("CANCELLED", "已取消", if (index == 0) Execution.NOT_STARTED else Execution.PARTIAL)
-                return
-            }
-            // 每一步界面操作都放在 use 里。占用失效后这里会抛出异常，不会再碰界面
-            call.lease!!.use { typeInto(field.jsonPrimitive.content) }
-            call.progress(buildJsonObject { put("done", index + 1) })
-        }
-        // 默认同时释放 system.ui
-        call.complete(buildJsonObject { put("filled", fields.size) })
-    }
-
-    private fun typeInto(field: String) = Thread.sleep(field.length * 100L)
-}
-```
-
-每次调用必须用 `complete`、`accept` 或 `fail` 回应一次。`onInvoke` 在工作线程上执行，可以直接做耗时操作。`typeInto` 代表你自己的界面操作代码。
-
-在 `AndroidManifest.xml` 中声明组件：
-
-```xml
-<service
-    android:name=".GreeterService"
-    android:exported="true"
-    android:permission="dev.moss.runtime.permission.BIND_AGENT_SERVICE">
-    <intent-filter>
-        <action android:name="dev.moss.runtime.action.AGENT_SERVICE" />
-    </intent-filter>
-    <meta-data
-        android:name="dev.moss.runtime.descriptor"
-        android:value="agent/service.json" />
-</service>
-```
-
-`action`、`permission` 和 `meta-data` 的 `name` 必须与上面完全一致。
-
-### 4. 校验并安装
-
-描述符写错时，Service 不会出现在能力列表里。加一个单元测试，可以在安装前发现问题：
-
-```kotlin
-package com.example.greeter
-
-import dev.moss.runtime.service.DescriptorBuilder
-import java.io.File
-import org.junit.Assert.assertTrue
-import org.junit.Test
-
-class DescriptorTest {
-    @Test
-    fun descriptorIsValid() {
-        val declaration = DescriptorBuilder.validate(File("src/main/assets"), "agent/service.json")
-        assertTrue(declaration.isolated.isEmpty())
-    }
-}
-```
-
-用自己的证书签名并安装 APK。所有 Service 都要像示例一样在组件上声明 `dev.moss.runtime.permission.BIND_AGENT_SERVICE`。
-
-1. 打开[「Runtime 管理」](#runtime-管理)，在「提供服务的应用」里找到自己的应用。若已[自动启用](#权限与签名)，直接到第 3 步。
-2. 核对包名、签名证书和能力列表，点「允许」。可同时勾选使用这些服务的智能体，默认全不选。详见[管理提供服务的应用](#管理提供服务的应用)。
-3. 按[快速上手](#快速上手)连接开发用网关，检查目录并试调。若使用配对的智能体测试，先给它勾选这项服务。
-
-```sh
-runtime-cli discover
-runtime-cli call demo.greeter text.greet 1.0 '{"name":"小明"}'
-# {"requestId":"…","status":"ok","result":{"encoding":"application/json","data":{"text":"你好，小明"}}}
-```
-
-### 5. 其他调用方式
-
-| `mode` | 适用场景 | 怎么回应 |
-|---|---|---|
-| `unary` | 很快有结果 | `call.complete(result)` |
-| `batch` | 一次处理多项，逐项返回结果 | `call.complete(result)`，部分失败时用 `call.fail(..., execution = PARTIAL, result = ...)` |
-| `job` | 耗时长，先受理再查询结果 | `call.accept(jobId, queryCapability)` |
-| `subscription` | 持续推送事件 | `openStream` 后 `call.complete(subscription = ...)` |
-| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)` |
-
-```kotlin
-// 长任务：先把任务和幂等键存好，再受理
-private fun startExport(call: AgentCall) {
-    val jobId = jobs.createOnce(call.callerId, call.idempotencyKey!!)
-    call.accept(jobId, queryCapability = "export.get")
-}
-
-// 订阅：先返回订阅引用，再推送事件
-private fun watchClock(call: AgentCall) {
-    val stream = openStream(call, "clock-${call.invocationId}")
-    call.complete(subscription = reference(stream, closeCapability = "clock.unwatch"))
-    thread {
-        while (stream.publish(buildJsonObject { put("now", System.currentTimeMillis()) })) Thread.sleep(1_000)
-    }
-}
-```
-
-`job` 需要另外提供查询能力（示例中的 `export.get`），取消任务时重写 `onCancelJob`。`subscription` 需要提供退订能力（示例中的 `clock.unwatch`），在里面调用 `closeStream`。
-
-完整例子见 [`FixtureService`](testing/fixture-service/src/main/kotlin/dev/moss/fixture/FixtureService.kt)，它覆盖了所有调用方式。不使用 SDK 时可以直接实现 `IAgentService`，参考 [`RawService`](testing/fixture-service/src/main/kotlin/dev/moss/fixture/RawService.kt)。
-
-### 6. 设计约束与上线前自查
-
-设计 Service 前，先看设计文档中的 [Service 设计约束](docs/AgentRuntimeService设计.md#45-service-设计约束)，以及[一次调用的流程](docs/AgentRuntimeService设计.md#72-调度超时与取消)。
-
-有些问题平时测试能通过，只在排队、断开、写盘失败或进程被杀时才出现，例如取消没有生效、重试执行了两遍。上线前请对照 [Service 开发自查表](docs/Service开发自查表.md)逐条检查，每条都写了会出什么问题、怎么做和怎么测。
+设计评审用[设计约束 C1 至 C17](docs/AgentRuntimeService设计.md#45-service-设计约束)。有些问题只在排队、断开、写盘失败或进程被杀时才出现，上线前请对照 [Service 开发自查表](docs/Service开发自查表.md)逐条检查。
 
 ## 调用能力
 
 ### Android 应用
 
-按[添加依赖](#1-添加依赖)的方式引用源码，依赖改为 `agent-runtime-service:client-sdk`。应用须与 Runtime 使用相同签名，或者是获得授权的系统特权应用。
+按[添加依赖](docs/Service开发指南.md#添加依赖)的方式引用源码，依赖改为 `agent-runtime-service:client-sdk`。
+
+与 Runtime 同签名的应用和系统特权应用可以直接连接。**其他应用首次连接时会自动提交申请**，用户在「Runtime 管理」里核对应用、勾选服务并允许后，SDK 自动连接。等待、拒绝和撤销的处理见[应用怎么获得授权](docs/Service开发指南.md#应用怎么获得授权)。
 
 ```kotlin
 val client = AgentRuntimeClient(context, "my-app")
-// get() 会阻塞，不要在主线程调用
+// get() 会阻塞到连上为止，不要在主线程调用。需要用户允许时可能等很久
 thread {
     client.whenConnected().get()
     val pending = client.call(
@@ -470,7 +260,7 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 }
 ```
 
-工具名由 `serviceId` 和 `capabilityId` 组成，例如 `demo_greeter__text_greet`。每个 Agent 的 `--session` 必须不同。
+工具名由 `serviceId` 和 `capabilityId` 组成，例如 `demo_greeter__text_greet`。工具说明包含 Service 和能力的说明、返回格式及补充说明，见 [Agent 实际看到什么](docs/Service接口参考.md#agent-实际看到什么)。每个 Agent 的 `--session` 必须不同。
 
 对声明为 `safe` 的能力，调用方应在首次调用前保存幂等键，通过 `tools/call` 的 `params._meta["dev.moss.runtime/idempotencyKey"]` 传入。遇到结果不明时，保留原会话、项目、参数和幂等键重试。省略时适配器会生成键并在结果的 `_meta` 中返回，丢失整个响应后调用方就无法取回这个键。
 
@@ -578,7 +368,8 @@ Runtime 按系统应用设计，预装到系统镜像后 `android:persistent` �
 | 角色 | 要求 |
 |---|---|
 | Service | 组件须声明 `dev.moss.runtime.permission.BIND_AGENT_SERVICE`。除自动启用的应用外，由用户在「Runtime 管理」中按包名和签名证书允许 |
-| 调用能力的 Android 应用 | 权限 `dev.moss.runtime.permission.ACCESS_RUNTIME`，需要签名相同或为系统特权应用 |
+| 调用能力的 Android 应用（同签名或系统特权） | 权限 `dev.moss.runtime.permission.ACCESS_RUNTIME`，可使用全部已启用的服务 |
+| 调用能力的其他 Android 应用 | 不需要权限和签名，由用户在「Runtime 管理」里[逐个允许](#接入管理)，只能使用勾选的服务。部署时可把 [`config.xml`](runtime-service/src/main/res/values/config.xml) 的 `app_access` 设为 `false` 关闭 |
 | 「Runtime 管理」 | 权限 `dev.moss.runtime.permission.DIAGNOSTICS`，需要同签名或系统特权授权；接入管理另需 `dev.moss.runtime.permission.MANAGE_AGENTS`，只授予同签名应用 |
 | 管理虚拟机的系统组件 | 权限 `dev.moss.runtime.permission.MANAGE_GUESTS`，需要签名相同或为系统特权应用 |
 | 其他应用里的 Agent | 不需要权限和签名，由用户在「Runtime 管理」里[逐个允许](#其他应用里的-agent) |
@@ -632,7 +423,7 @@ adb shell settings delete global agent_runtime_trusted_signers         # 撤销�
 
 ## Runtime 管理
 
-「Runtime 管理」是独立的 Android 应用，用来查看 Runtime 状态、允许应用提供服务，以及选择哪些智能体可以使用这些服务。
+「Runtime 管理」是独立的 Android 应用，用来查看 Runtime 状态、允许应用提供服务，以及选择哪些智能体和应用可以使用这些服务。
 
 先装 Runtime，再安装它的 APK。两者可分别构建、签名和升级。调试版示例：
 
@@ -671,7 +462,13 @@ adb shell am start -n dev.moss.runtime.console/.ConsoleActivity
 
 ### 接入管理
 
-**添加受信应用**（仅调试版）
+**应用申请使用服务**
+
+与 Runtime 不同签名的应用首次用 `client-sdk` 连接时，页面上方会出现它的申请，5 分钟内有效。点「处理申请」，核对应用名、包名和签名证书指纹，勾选可以使用的服务，再点「允许」或「拒绝」。应用名由开发者填写，包名和证书由系统核实，因此没有配对码。
+
+允许后，它与手动添加的受信应用是同一种记录，下面关于受信应用的规则都适用。**这个应用里运行的任何程序都能使用所选服务**。拒绝、撤销或移出名单后，应用不会自动再次申请。名单里已有同包名、不同证书的应用时，要先移出旧记录才能处理。
+
+**添加受信应用**（仅调试版，用于应用申请之前或应用里的 Agent）
 
 1. 在「智能体接入」点「添加受信应用」，按名称或包名搜索当前用户已安装、有桌面入口的应用。共享 UID 或多签名应用不在候选中。
 2. 核对应用名、包名和签名证书 SHA-256 指纹。请通过可信渠道核对指纹。使用公开测试密钥签名的包可以被冒充，界面会提示风险。
@@ -691,7 +488,7 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 
 **版本兼容**
 
-请配套更新 Runtime 和「Runtime 管理」。管理快照为 v3。旧管理页不能提交新的服务授权，新管理页连接旧 Runtime 时只能查看。接入程序仍使用原有的 `pair` 首帧。
+请配套更新 Runtime 和「Runtime 管理」。旧管理页看不到应用的申请。管理快照为 v3。旧管理页不能提交新的服务授权，新管理页连接旧 Runtime 时只能查看。接入程序仍使用原有的 `pair` 首帧。
 
 首次升级时，Runtime 先登记已启用且与自身同签名的服务。在这些服务中，只有 `serviceId` 唯一的才保留原勾选。升级时未安装或无法确定归属的服务要重新勾选。Runtime 可读取无版本和 v1 至 v3 的智能体记录，保存为 `agents.json` v4 后，旧 Runtime 无法识别，不支持降级。
 
@@ -717,7 +514,7 @@ adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
 |---|---|
 | Service 没有出现在 `discover` 里 | 先在「Runtime 管理」检查应用是否待允许、已停用或提示“标识已被占用”，再核对智能体勾选。诊断信息中的 `isolated` 还会列出描述符错误、SPI 主版本不兼容、缺少 `BIND_AGENT_SERVICE` 权限等原因 |
 | 刚装好就调用，返回 `CAPABILITY_UNAVAILABLE` | 能力列表还没更新。等收到目录变更通知，或执行 `runtime-cli discover --refresh` 后再试 |
-| 应用连接时报 `SecurityException` | 应用没有获得 `ACCESS_RUNTIME` 权限，检查签名是否与 Runtime 一致 |
+| 应用一直没有连上 | 在「Runtime 管理」里检查有没有它的申请。看 `onAccessPending` 和 `onRefused` 收到了哪个，按[授权状态](docs/Service接口参考.md#应用的授权状态)处理。使用共享 UID 或多个签名证书的应用无法接入 |
 | `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `AGENT_RUNTIME_ENDPOINT` 是否正确 |
 | Agent 一直连不上 Runtime | 确认 Runtime 正在运行，而且是开放了 `guest_gateway_socket` 的调试版 |
 | Agent 提示系统策略禁止连接 | SELinux 拒绝了应用之间的连接，`adb shell dmesg` 里有 `denied { connectto }`。需要在系统策略里放行 |
@@ -784,13 +581,16 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 | `guest/crates/` | 虚拟机和其他应用里的 Agent 使用的 Rust 程序：`guest-bridge`、`runtime-cli`、`runtime-mcp`、`runtime-client`，以及开发用的 `host-gateway` |
 | `testing/` | 测试 Service 和设备测试 |
 | `scripts/` | 设备测试和虚拟机测试脚本 |
-| `docs/` | 设计文档、架构图、验证报告和 Freehands 接入说明 |
+| `docs/` | 模块边界、Service 开发指南和接口参考、设计文档、架构图、验证报告和 Freehands 接入说明 |
 
 `runtime-service` 只能依赖 `contract`，不能依赖任何 Service 或 SDK。`./gradlew :runtime-service:checkRuntimeDependencies` 会检查这一点。
 
 更多资料：
 
+- [模块边界](docs/模块边界.md)
 - [设计文档](docs/AgentRuntimeService设计.md)
+- [Service 开发指南](docs/Service开发指南.md)
+- [Service 接口参考](docs/Service接口参考.md)
 - [Service 开发自查表](docs/Service开发自查表.md)
 - [Freehands 接入与使用](docs/Freehands.md)
 - [协议文档](contract/wire/README.md)

@@ -1,0 +1,146 @@
+# Service 接口参考
+
+本文供开发 Service 时查阅，第一次接入请先看[开发指南](Service开发指南.md)。
+
+## 描述符字段
+
+描述符是 `assets` 下的 JSON 文件，由 Manifest 里的 `dev.moss.runtime.descriptor` 指定。
+
+### Service
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `descriptorVersion`、`spiVersion` | 是 | 目前都是 `1.0` |
+| `serviceId` | 是 | 全局标识，建议以自己的域名倒序开头。发布后不要改 |
+| `serviceVersion` | 是 | 你的发布版本，只用于显示和诊断 |
+| `name` | 是 | 用户和 Agent 都会看到 |
+| `description` | 否 | 会附在这个 Service 的每个工具说明里，只写各项能力都需要知道的内容 |
+| `capabilities` | 是 | 能力列表 |
+
+### 能力
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `id`、`version` | 如 `note.search`、`1.0` | 必填。版本为 `主版本.次版本`。请求 1.0 时，Runtime 可以使用 1.3 |
+| `name` | 文本 | 必填 |
+| `description` | 文本 | 可省略，但 Agent 主要靠它选择工具，应当写 |
+| `encoding` | `application/json` | 必填，目前只支持这一种 |
+| `inputSchema` | 相对描述符的路径 | 必填 |
+| `outputSchema` | 相对描述符的路径 | 可选。Runtime 和 SDK 都不检查返回内容是否与它一致 |
+| `mode` | 见[调用方式](#调用方式) | 必填 |
+| `combines` | `mode` 取值的数组 | 可选，说明还会用到哪些方式，例如 `batch` 能力返回长任务时写 `["job"]` |
+| `retryPolicy` | `read_only`、`safe`、`unsafe` | 默认 `unsafe` |
+| `cancellable` | `true`、`false` | 默认 `false`，这时取消请求不会送到 Service |
+| `session` | `none`、`optional`、`required` | 是否需要先打开业务会话，默认 `none` |
+| `interaction` | `none`、`user` | 是否需要用户在屏幕上操作，默认 `none` |
+| `exclusiveResource` | `system.ui` | 会弹出界面或自动点击时必须声明，见 [README 的界面占用](../README.md#界面占用) |
+| `details` | JSON 对象 | 可选，补充数量上限、保留时间等 |
+
+### 限制
+
+| 项目 | 上限 |
+|---|---|
+| 标识 | 128 个字符，可用字母、数字和 `_ . : @ / -` |
+| 描述符和每个 Schema 文件 | 64 KB |
+| 一个 Service 的能力 | 128 项 |
+| 单次调用的参数或返回 | 240 KB |
+| 单次调用的时间 | 10 分钟 |
+| `service-sdk` 默认的工作线程和排队位置 | 8 个和 32 个，占满后返回 `SERVICE_BUSY` |
+
+## 参数 Schema
+
+最外层必须是 `object`。SDK 在调用 `onInvoke` 之前检查参数，支持这些关键字：
+
+`type`、`enum`、`const`、`required`、`properties`、`additionalProperties`、`items`、`minItems`、`maxItems`、`minLength`、`maxLength`、`minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum`、`anyOf`、`oneOf`、`allOf`，以及指向同一文件内的 `$ref`。
+
+`pattern`、`format`、`uniqueItems` 等其他关键字会被忽略，需要时在代码里检查。引用其他文件的 `$ref` 会使描述符校验失败。
+
+## 调用方式
+
+| `mode` | 适用场景 | 怎么答复 |
+|---|---|---|
+| `unary` | 很快有结果 | `call.complete(result)` |
+| `batch` | 一次处理多项，逐项返回结果 | `call.complete(result)`。部分失败时用 `call.fail(..., execution = PARTIAL, result = ...)` |
+| `job` | 耗时长，先受理再查询结果 | `call.accept(jobId, queryCapability)`。另外提供查询能力，重写 `onCancelJob` 处理取消 |
+| `subscription` | 持续推送事件 | `openStream` 后 `call.complete(subscription = ...)`。另外提供退订能力，在里面调用 `closeStream` |
+| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)`，例子见 [README 的界面占用](../README.md#界面占用) |
+
+订阅的写法：
+
+```kotlin
+val stream = openStream(call, "clock-${call.invocationId}")
+call.complete(subscription = reference(stream, closeCapability = "clock.unwatch"))
+thread {
+    while (stream.publish(buildJsonObject { put("now", System.currentTimeMillis()) })) Thread.sleep(1_000)
+}
+```
+
+订阅事件在 MCP 中以日志通知送达，许多 Agent 不会处理。重要状态要另外提供可以主动读取的能力。
+
+所有方式的完整例子见 [`FixtureService`](../testing/fixture-service/src/main/kotlin/dev/moss/fixture/FixtureService.kt)。不用 SDK 时可以直接实现 `IAgentService`，参考 [`RawService`](../testing/fixture-service/src/main/kotlin/dev/moss/fixture/RawService.kt)，并自行完成[自查表末尾](Service开发自查表.md#runtime-和-sdk-已经负责的部分)列出的 SDK 职责。
+
+## Agent 实际看到什么
+
+`runtime-mcp` 把每项能力变成一个 MCP 工具：
+
+| 描述符 | 变成 |
+|---|---|
+| `serviceId` 和能力 `id` | 工具名，如 `com_example_notes__note_search`。字母、数字、`_` 和 `-` 以外的字符换成 `_`，最长 60 个字符 |
+| 能力 `name` | 工具标题。没写 `description` 时也用作说明 |
+| Service `name` 和能力 `description` | 说明的开头 |
+| Service `description` | 附在每个工具的说明里 |
+| `mode`、`interaction`、`exclusiveResource`、`retryPolicy` | 固定的英文提示，例如“需要用户操作设备”，不用自己再写 |
+| `inputSchema` | 工具的参数格式 |
+| `outputSchema`、`details` | 以 JSON 文本附在说明末尾，各超过 4096 字节时只提示过长 |
+
+同一能力有多个主版本时，最新的用原名，旧的加 `_v1` 这样的后缀。
+
+Agent 看不到 `session` 和 `cancellable`。需要先打开会话时，在 `description` 里写明先调用哪项能力。也不要在说明里要求 Agent 提供 `callerId`、`sessionId` 或 `projectId`，它们由 Runtime 和 `runtime-mcp` 填写。
+
+Agent 收到的是完整回执，你返回的内容在 `result.data` 里。
+
+## 接入失败的代码
+
+「Runtime 管理」会显示这些代码，也可以用命令查看，`isolated` 开头的行就是没有通过的项：
+
+```sh
+adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
+```
+
+| 代码 | 常见原因 |
+|---|---|
+| `PERMISSION_MISMATCH` | 组件没有导出，或没有声明 `BIND_AGENT_SERVICE` |
+| `INVALID_DESCRIPTOR` | `meta-data` 缺失，JSON 或 Schema 有错，字段取值不认识 |
+| `UNSUPPORTED_SPI` | `spiVersion` 主版本与 Runtime 不同 |
+| `DUPLICATE_SERVICE_ID` | 别的应用先启用了同一个 `serviceId` |
+| `UNKNOWN_RESOURCE` | `exclusiveResource` 写了不支持的值。只停用这一项能力 |
+| `CONTRACT_CONFLICT` | 运行中的 Service 报告的能力与 APK 里的描述符不一致 |
+
+调用时的错误码见 [README](../README.md#返回结果与重试)。用户没有给调用方勾选这个 Service 时，返回 `CAPABILITY_UNAVAILABLE`，与没有安装时相同。
+
+## 调用方标识
+
+`callerId` 由 Runtime 核实，格式取决于调用方：
+
+| 调用方 | `callerId` | 是否会变 |
+|---|---|---|
+| 同签名或系统特权应用 | `android:u0:包名` | 不变 |
+| 用户允许的应用和智能体 | `agent:随机标识` | 恢复接入或重新允许后会变 |
+| 虚拟机 | `guest:虚拟机标识` | 由管理虚拟机的组件决定 |
+
+`callerName` 可能重名，也可能由对方自报，只用于显示。`sessionId` 和 `projectId` 由调用方填写，不能作为权限依据。
+
+## 应用的授权状态
+
+与 Runtime 同签名的应用和系统特权应用自动获得 `ACCESS_RUNTIME` 权限，可以使用全部已启用的服务。其他应用由用户允许，之后可能遇到：
+
+| 发生的事 | 应用收到 | 怎么恢复 |
+|---|---|---|
+| 用户拒绝，或 5 分钟内没有处理 | `onRefused` | 用户要求时调用 `requestAccess()` |
+| 用户撤销接入 | 正在执行的调用完成后断开，然后 `onRefused` | 用户先在「Runtime 管理」点「恢复接入」，应用再调用 `requestAccess()` 或重新创建客户端 |
+| 用户移出名单 | 同上 | 调用 `requestAccess()` |
+| 用户改了勾选的服务 | `onCatalogChanged`，取消的服务返回 `CAPABILITY_UNAVAILABLE` | 由用户重新勾选 |
+| 用同一证书更新，或重启 | 自动重连 | 不需要处理 |
+| 换了签名证书 | 视为另一个应用，重新申请 | 用户先移出旧记录，再允许 |
+
+每个应用 10 分钟内最多申请 6 次。授权属于整个应用，应用里运行的 Agent 与它共用一条授权和 4 个连接名额。使用共享 UID 或多个签名证书的应用无法接入，Runtime 只接受与它在同一 Android 用户下的应用。
