@@ -20,8 +20,8 @@ adb install -R build/outputs/apk/debug/books-debug.apk
 ## 调用验证
 
 1. 设备上要有 Runtime。打开「Runtime 管理」→「提供服务的应用」。如果「书目查询示例」待允许，核对包名 `com.example.books`、签名和「示例书架」后点「允许」。已启用则跳过。
-2. 用下面的命令查书。广播只接受持有 `android.permission.DUMP` 的调用方（如 adb shell），Service 本身只接受 Runtime 的绑定。
-3. 若提示等待授权，在「Runtime 管理」顶部点「处理申请」，核对应用，勾选「示例书架」并允许，再执行一次命令。同签名的应用通常不需要这一步。找不到书架时，分别检查服务是否启用、调用方是否勾选了它。
+2. 安装后稍等片刻，让 Runtime 登记书架，再用下面的命令查书。广播只接受持有 `android.permission.DUMP` 的调用方（如 adb shell），Service 本身只接受 Runtime 的绑定。
+3. 若提示等待授权，在「Runtime 管理」顶部点「处理申请」，核对应用，勾选「示例书架」并允许，再执行一次命令。同签名的应用通常不需要这一步。若刚安装就提示找不到书架，请稍后重试。仍找不到时，检查服务是否启用、调用方是否勾选了它。
 
 ```sh
 adb shell am broadcast --include-stopped-packages \
