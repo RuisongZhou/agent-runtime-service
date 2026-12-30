@@ -16,7 +16,7 @@ cmp "$root/LICENSE" "$work/LICENSE"
 cmp "$root/LICENSE" "$work/books/LICENSE"
 cmp "$root/THIRD_PARTY_NOTICES" "$work/books/THIRD_PARTY_NOTICES"
 for module in contract service-sdk client-sdk; do
-    base="$work/maven/agent-runtime-service/$module/$version/$module-$version"
+    base="$work/maven/com/kylinos/ai/capability/$module/$version/$module-$version"
     for suffix in .aar .pom .module -sources.jar; do
         test -s "$base$suffix" || { echo "Missing $base$suffix" >&2; exit 1; }
     done

@@ -3,7 +3,7 @@ name = "runtime-cli"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Command line client for AgentRuntimeService"
+description = "Command line client for RuntimeService"
 
 [lints]
 workspace = true

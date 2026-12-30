@@ -6,7 +6,7 @@ use runtime_client::{Response, Status};
 use serde_json::{Map, Value, json};
 
 /// Metadata key for the idempotency key of `safe` capabilities, in requests and results.
-pub const KEY_META: &str = "dev.moss.runtime/idempotencyKey";
+pub const KEY_META: &str = "com.kylinos.ai.capability/idempotencyKey";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Target {

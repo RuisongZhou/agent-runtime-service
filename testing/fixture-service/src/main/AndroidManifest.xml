@@ -5,11 +5,11 @@
             android:exported="true"
             android:permission="${bindPermission}">
             <intent-filter>
-                <action android:name="dev.moss.runtime.action.AGENT_SERVICE" />
+                <action android:name="com.kylinos.ai.capability.action.CAPABILITY_SERVICE" />
             </intent-filter>
             <meta-data
-                android:name="dev.moss.runtime.descriptor"
-                android:value="agent/service.json" />
+                android:name="com.kylinos.ai.capability.descriptor"
+                android:value="capability/service.json" />
         </service>
 
         <!-- Stands for a native screen that outlives the Service process. -->
@@ -24,6 +24,6 @@
             android:name=".ControlProvider"
             android:authorities="${applicationId}.control"
             android:exported="true"
-            android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+            android:permission="com.kylinos.ai.capability.permission.DIAGNOSTICS" />
     </application>
 </manifest>

@@ -15,7 +15,7 @@ const USAGE: &str = "\
 usage: host-gateway --listen ENDPOINT [--runtime ENDPOINT] [--guest NAME]
 
   --listen   where guests connect, for example vsock:any:7100
-  --runtime  guest endpoint of the Runtime, default unix-abstract:dev.moss.runtime.guest
+  --runtime  guest endpoint of the Runtime, default unix-abstract:com.kylinos.ai.capability.guest
   --guest    fixed guest name for transports without a peer identity
 ";
 
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let mut listen = None;
-    let mut runtime: Endpoint = "unix-abstract:dev.moss.runtime.guest".parse()?;
+    let mut runtime: Endpoint = "unix-abstract:com.kylinos.ai.capability.guest".parse()?;
     let mut name = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(option) = arguments.next() {

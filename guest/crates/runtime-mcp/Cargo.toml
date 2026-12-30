@@ -3,7 +3,7 @@ name = "runtime-mcp"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "MCP stdio adapter for AgentRuntimeService"
+description = "MCP stdio adapter for RuntimeService"
 
 [lints]
 workspace = true

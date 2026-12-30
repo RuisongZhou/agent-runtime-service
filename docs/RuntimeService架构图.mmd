@@ -1,0 +1,16 @@
+flowchart LR
+  subgraph Guest[AVF 虚拟机]
+    H[Harness] --> F[CLI / SDK / MCP]
+    F --> C[Runtime Client]
+    C --> B[Guest Bridge]
+  end
+  subgraph Host[Android 宿主]
+    A[Android 应用 / 系统组件] <-->|调用与事件| R[RuntimeService]
+    D[已安装 Service 的能力声明] -->|安装即注册| R
+    R <-->|ICapabilityService| M[MemoryService]
+    R <-->|ICapabilityService| S[FusionSearch]
+    R <-->|ICapabilityService| U[PhoneUseService]
+    R <-->|ICapabilityService| N[相机 / 相册 / 日历 / 浏览器等]
+    R <-->|ICapabilityService| O[后续新增的 Service]
+  end
+  B <-->|跨虚拟机调用与事件| R

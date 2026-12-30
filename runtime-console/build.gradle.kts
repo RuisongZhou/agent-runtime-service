@@ -3,10 +3,10 @@ plugins {
 }
 
 android {
-    namespace = "dev.moss.runtime.console"
+    namespace = "com.kylinos.ai.capability.console"
     compileSdk = 36
     defaultConfig {
-        applicationId = "dev.moss.runtime.console"
+        applicationId = "com.kylinos.ai.capability.console"
         minSdk = 34
         targetSdk = 36
         versionCode = providers.gradleProperty("consoleVersionCode").map(String::toInt).getOrElse(7)

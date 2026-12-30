@@ -4,7 +4,7 @@ plugins {
 
 // Services without business meaning. Each flavor is an independent APK for one part of the design's §20.
 android {
-    namespace = "dev.moss.fixture"
+    namespace = "com.example.fixture"
     compileSdk = 36
     defaultConfig {
         minSdk = 34
@@ -16,11 +16,11 @@ android {
     productFlavors {
         fun flavor(name: String, id: String = name, version: Int = 1, component: String = "FixtureService") = create(name) {
             dimension = "service"
-            applicationId = "dev.moss.fixture.$id"
+            applicationId = "com.example.fixture.$id"
             versionCode = version
             versionName = "$version.0.0"
-            manifestPlaceholders["component"] = "dev.moss.fixture.$component"
-            manifestPlaceholders["bindPermission"] = "dev.moss.runtime.permission.BIND_AGENT_SERVICE"
+            manifestPlaceholders["component"] = "com.example.fixture.$component"
+            manifestPlaceholders["bindPermission"] = "com.kylinos.ai.capability.permission.BIND_CAPABILITY_SERVICE"
         }
         flavor("alpha")
         // Compatible update of alpha with one more capability.

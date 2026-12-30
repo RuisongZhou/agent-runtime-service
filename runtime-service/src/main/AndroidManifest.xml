@@ -2,24 +2,24 @@
 
     <!-- Held by the Runtime only, as the owner of the permission. -->
     <permission
-        android:name="dev.moss.runtime.permission.BIND_AGENT_SERVICE"
+        android:name="com.kylinos.ai.capability.permission.BIND_CAPABILITY_SERVICE"
         android:protectionLevel="signature" />
     <permission
-        android:name="dev.moss.runtime.permission.ACCESS_RUNTIME"
+        android:name="com.kylinos.ai.capability.permission.ACCESS_RUNTIME"
         android:protectionLevel="signature|privileged" />
     <permission
-        android:name="dev.moss.runtime.permission.DIAGNOSTICS"
+        android:name="com.kylinos.ai.capability.permission.DIAGNOSTICS"
         android:protectionLevel="signature|privileged" />
     <!-- For the system component that hosts virtual machines. -->
     <permission
-        android:name="dev.moss.runtime.permission.MANAGE_GUESTS"
+        android:name="com.kylinos.ai.capability.permission.MANAGE_GUESTS"
         android:protectionLevel="signature|privileged" />
     <!-- For the app in which the user decides about agents. System apps do not get it by themselves. -->
     <permission
-        android:name="dev.moss.runtime.permission.MANAGE_AGENTS"
+        android:name="com.kylinos.ai.capability.permission.MANAGE_AGENTS"
         android:protectionLevel="signature" />
 
-    <uses-permission android:name="dev.moss.runtime.permission.BIND_AGENT_SERVICE" />
+    <uses-permission android:name="com.kylinos.ai.capability.permission.BIND_CAPABILITY_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -27,7 +27,7 @@
     <!-- Services are found by action. No package is named here or in code. -->
     <queries>
         <intent>
-            <action android:name="dev.moss.runtime.action.AGENT_SERVICE" />
+            <action android:name="com.kylinos.ai.capability.action.CAPABILITY_SERVICE" />
         </intent>
     </queries>
 
@@ -39,15 +39,15 @@
         android:persistent="true">
 
         <service
-            android:name=".android.AgentRuntimeService"
+            android:name=".android.RuntimeService"
             android:exported="true"
             android:foregroundServiceType="specialUse"
-            android:permission="dev.moss.runtime.permission.ACCESS_RUNTIME">
+            android:permission="com.kylinos.ai.capability.permission.ACCESS_RUNTIME">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the capability platform reachable for virtual machines" />
             <intent-filter>
-                <action android:name="dev.moss.runtime.action.AGENT_RUNTIME" />
+                <action android:name="com.kylinos.ai.capability.action.RUNTIME" />
             </intent-filter>
         </service>
 
@@ -57,28 +57,28 @@
             android:enabled="@bool/app_access"
             android:exported="true">
             <intent-filter>
-                <action android:name="dev.moss.runtime.action.APP_RUNTIME" />
+                <action android:name="com.kylinos.ai.capability.action.APP_RUNTIME" />
             </intent-filter>
         </service>
 
         <service
             android:name=".android.GuestChannelService"
             android:exported="true"
-            android:permission="dev.moss.runtime.permission.MANAGE_GUESTS">
+            android:permission="com.kylinos.ai.capability.permission.MANAGE_GUESTS">
             <intent-filter>
-                <action android:name="dev.moss.runtime.action.GUEST_CHANNELS" />
+                <action android:name="com.kylinos.ai.capability.action.GUEST_CHANNELS" />
             </intent-filter>
         </service>
 
         <service
             android:name=".android.RuntimeDiagnosticsService"
             android:exported="true"
-            android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+            android:permission="com.kylinos.ai.capability.permission.DIAGNOSTICS" />
 
         <service
             android:name=".android.AgentAccessService"
             android:exported="true"
-            android:permission="dev.moss.runtime.permission.MANAGE_AGENTS" />
+            android:permission="com.kylinos.ai.capability.permission.MANAGE_AGENTS" />
 
         <receiver
             android:name=".android.BootReceiver"

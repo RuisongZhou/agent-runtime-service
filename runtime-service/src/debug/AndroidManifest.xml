@@ -12,8 +12,8 @@
         <!-- Lets device tests lose a package broadcast. Not part of release builds. -->
         <provider
             android:name=".debug.TestControlProvider"
-            android:authorities="dev.moss.runtime.testcontrol"
+            android:authorities="com.kylinos.ai.capability.testcontrol"
             android:exported="true"
-            android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+            android:permission="com.kylinos.ai.capability.permission.DIAGNOSTICS" />
     </application>
 </manifest>

@@ -15,7 +15,7 @@ among running Agents. Without it a new one is created for this process.
 them in the app of the Runtime. The secret of the agent is created on first use and kept in
 PATH, by default ~/.agent-runtime/credential. NAME is shown to the user.
 
-ENDPOINT defaults to $AGENT_RUNTIME_ENDPOINT, then unix:/run/agent-runtime/bridge.sock. With --pair
+ENDPOINT defaults to $RUNTIME_ENDPOINT, then unix:/run/agent-runtime/bridge.sock. With --pair
 the variable is ignored and the default is the socket of the Runtime on the same device, because
 the secret is sent there.
 ";

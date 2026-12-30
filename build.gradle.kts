@@ -7,7 +7,7 @@ plugins {
     alias(libs.plugins.android.library) apply false
 }
 
-val sdkVersion = "0.7.0"
+val sdkVersion = "0.8.0"
 val projectUrl = "https://github.com/RuisongZhou/agent-runtime-service"
 val sdkRepository = layout.buildDirectory.dir("sdk-maven/$sdkVersion")
 val sdkZip = tasks.register<Zip>("sdkZip") {
@@ -32,7 +32,7 @@ tasks.register<Zip>("booksZip") {
 }
 
 configure(listOf(project(":contract"), project(":service-sdk"), project(":client-sdk"))) {
-    group = "agent-runtime-service"
+    group = "com.kylinos.ai.capability"
     version = sdkVersion
     apply(plugin = "maven-publish")
     plugins.withId("com.android.library") {

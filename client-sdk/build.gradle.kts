@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.moss.runtime.client"
+    namespace = "com.kylinos.ai.capability.client"
     compileSdk = 36
     defaultConfig { minSdk = 34 }
 

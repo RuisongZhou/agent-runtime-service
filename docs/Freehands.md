@@ -1,8 +1,8 @@
 # Freehands：让智能体操作手机界面
 
-[Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，能读取屏幕上的控件，并替用户点击、输入、滚动和打开应用。它的 Runtime 版提供 `dev.freehands` 服务，接入后，获得授权的智能体可以通过 AgentRuntimeService 操作前台应用。
+[Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，能读取屏幕上的控件，并替用户点击、输入、滚动和打开应用。它的 Runtime 版提供 `dev.freehands` 服务，接入后，获得授权的智能体可以通过 Runtime 操作前台应用。
 
-本文以 Freehands `0.1.0-rc.1` 和 Runtime `0.7.0` 为准。
+本文以 Freehands `0.1.0-rc.1` 和 Runtime `0.7.0` 的调用约定为准。文中的 Runtime 包名已更新，工具名和参数仍对应旧版 Freehands。接入本版 Runtime 需要先迁移 SDK 并重新构建 Freehands。
 
 **目录**：[介绍](#介绍) · [接入](#接入) · [使用](#使用) · [停止与安全](#停止与安全) · [排查问题](#排查问题) · [验证情况](#验证情况)
 
@@ -25,7 +25,7 @@
 
 ```mermaid
 flowchart LR
-  Agent[智能体] -->|runtime-mcp 或 client-sdk| Runtime[AgentRuntimeService]
+  Agent[智能体] -->|runtime-mcp 或 client-sdk| Runtime[Runtime]
   Runtime -->|绑定并调用| Service["Freehands<br>dev.freehands"]
   Service -->|无障碍服务| App[前台应用]
 ```
@@ -59,7 +59,7 @@ adb install -r app/build/outputs/apk/runtime/debug/app-runtime-debug.apk
 **使用预发行包**。从 [Freehands Releases](https://github.com/RuisongZhou/Freehands/releases) 下载 `-runtime.apk`，用下面的命令比较它和设备上 Runtime 的证书摘要，一致才能使用：
 
 ```sh
-adb pull "$(adb shell pm path dev.moss.runtime | sed 's/^package://' | tr -d '\r')" runtime-service.apk    # 取出设备上的 Runtime
+adb pull "$(adb shell pm path com.kylinos.ai.capability | sed 's/^package://' | tr -d '\r')" runtime-service.apk    # 取出设备上的 Runtime
 apksigner verify --print-certs runtime-service.apk
 apksigner verify --print-certs Freehands-0.1.0-rc.1-runtime.apk
 ```

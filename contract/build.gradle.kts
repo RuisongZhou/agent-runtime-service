@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.moss.runtime.contract"
+    namespace = "com.kylinos.ai.capability.contract"
     compileSdk = 36
     defaultConfig { minSdk = 34 }
     buildFeatures { aidl = true }

@@ -3,7 +3,7 @@ name = "guest-bridge"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Connects guest clients to the host AgentRuntimeService"
+description = "Connects guest clients to the host RuntimeService"
 
 [lints]
 workspace = true

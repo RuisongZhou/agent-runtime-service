@@ -1,6 +1,6 @@
 # 对上协议
 
-Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`IAgentRuntime`）传递封套的 UTF-8 字节，Guest 经任意可靠字节流传递帧。`fixtures/` 是 Kotlin 与 Rust 两侧共用的样例，两边的单元测试都读取它。
+Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`IRuntime`）传递封套的 UTF-8 字节，Guest 经任意可靠字节流传递帧。`fixtures/` 是 Kotlin 与 Rust 两侧共用的样例，两边的单元测试都读取它。
 
 ## 帧
 
@@ -32,7 +32,7 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 ## 配对
 
-其他应用里的 Agent 连接 `unix-abstract:dev.moss.runtime.guest`，首帧必须是 `pair`。Runtime 从内核取得对方的 UID。UID 为 root 或 system 的连接按宿主网关处理，首帧是 `guest`。
+其他应用里的 Agent 连接 `unix-abstract:com.kylinos.ai.capability.guest`，首帧必须是 `pair`。Runtime 从内核取得对方的 UID。UID 为 root 或 system 的连接按宿主网关处理，首帧是 `guest`。
 
 - `secret` 是 Agent 自己生成并保存的随机口令，格式为 64 个小写十六进制字符（32 字节）。普通配对的每条连接都用同一个口令。
 - `name` 显示给用户。Runtime 只保留文字、数字、空格和 `._-`，最多 48 个字符。
@@ -60,7 +60,7 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 ### Android 应用
 
-没有 `ACCESS_RUNTIME` 权限的 Android 应用不使用 `pair` 帧。它绑定 Action `dev.moss.runtime.action.APP_RUNTIME`，再调用 `IAgentRuntime.connect`。Runtime 从 Binder 取得 UID 并核实包名和签名证书，所以没有口令和配对码。
+没有 `ACCESS_RUNTIME` 权限的 Android 应用不使用 `pair` 帧。它绑定 Action `com.kylinos.ai.capability.action.APP_RUNTIME`，再调用 `IRuntime.connect`。Runtime 从 Binder 取得 UID 并核实包名和签名证书，所以没有口令和配对码。
 
 `hello` 可带 `renewAccess: true`，在申请过期、被拒绝或被移出名单后重新申请，只应在用户要求时使用。其他入口忽略这个字段。没有连上时，`ConnectResult.connection` 为空，`message` 是带错误码的响应封套：
 

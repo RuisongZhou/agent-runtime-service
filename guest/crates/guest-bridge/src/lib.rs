@@ -1,4 +1,4 @@
-//! Connects the clients inside a guest to the AgentRuntimeService on the host.
+//! Connects the clients inside a guest to the RuntimeService on the host.
 //!
 //! The Bridge keeps one upstream connection, shares it between local clients, reconnects when it
 //! breaks and forwards calls, answers, events and catalog notices. It registers nothing, decides

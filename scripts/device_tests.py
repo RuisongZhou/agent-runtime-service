@@ -18,12 +18,12 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURES = ["alpha", "alphaNext", "beta", "raw", "duplicate", "broken", "futureSpi", "untrusted", "exposed", "liar"]
-RUNTIME = "dev.moss.runtime"
-TEST_APP = "dev.moss.runtime.devicetests.test"
+RUNTIME = "com.kylinos.ai.capability"
+TEST_APP = "com.kylinos.ai.capability.devicetests.test"
 RUNNER = f"{TEST_APP}/androidx.test.runner.AndroidJUnitRunner"
 REMOTE = "/data/local/tmp/ars"
 # Package prefixes the Runtime APK may contain: itself, the contract and general-purpose libraries.
-ALLOWED_CLASSES = ("dev.moss.runtime.", "kotlin.", "kotlinx.serialization.", "org.intellij.lang.annotations.", "org.jetbrains.annotations.")
+ALLOWED_CLASSES = ("com.kylinos.ai.capability.", "kotlin.", "kotlinx.serialization.", "org.intellij.lang.annotations.", "org.jetbrains.annotations.")
 
 
 def run(*command, check=True, **options):
@@ -55,14 +55,14 @@ def check_runtime_apk(apk):
         dump = "".join(run(tools / "dexdump", dex) for dex in pathlib.Path(directory).glob("*.dex"))
     classes = {name.replace("/", ".") for name in re.findall(r"Class descriptor\s*: 'L([^;]+);'", dump)}
     foreign = sorted(c for c in classes if not c.startswith(ALLOWED_CLASSES))
-    sdks = sorted(c for c in classes if c.startswith(("dev.moss.runtime.service.", "dev.moss.runtime.client.")))
-    interfaces = sorted(c for c in classes if re.search(r"\.I[A-Z]\w+$", c) and c.startswith("dev.moss."))
+    sdks = sorted(c for c in classes if c.startswith(("com.kylinos.ai.capability.service.", "com.kylinos.ai.capability.client.")))
+    interfaces = sorted(c for c in classes if re.search(r"\.I[A-Z]\w+$", c) and c.startswith(RUNTIME + "."))
     manifest = run(tools / "aapt2", "dump", "xmltree", "--file", "AndroidManifest.xml", apk)
     queries = manifest.split("E: queries", 1)[1].split("E: application", 1)[0]
     problems = []
     if foreign or sdks:
         problems.append(f"unexpected classes: {(foreign + sdks)[:5]}")
-    if "dev.moss.runtime.action.AGENT_SERVICE" not in queries or "E: package" in queries:
+    if "com.kylinos.ai.capability.action.CAPABILITY_SERVICE" not in queries or "E: package" in queries:
         problems.append("the manifest must query Services by action only")
     return {
         "test": "ApkCheck.s20_2_1_theRuntimeApkContainsOnlyTheContract",
@@ -204,7 +204,7 @@ def main():
     device = device_info()
     report = install()
     print_result(report[0])
-    package = "dev.moss.runtime.devicetests"
+    package = "com.kylinos.ai.capability.devicetests"
     measurements = None
     if options.measure:
         report += instrument("-e", "class", f"{package}.PerformanceTest")

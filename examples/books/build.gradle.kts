@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.moss.example.books"
+    namespace = "com.example.books"
     compileSdk = 35
     defaultConfig {
         minSdk = 34
@@ -18,10 +18,10 @@ android {
 
 kotlin { jvmToolchain(17) }
 
-val sdkVersion = "0.7.0"
+val sdkVersion = "0.8.0"
 
 dependencies {
-    implementation("agent-runtime-service:service-sdk:$sdkVersion")
-    implementation("agent-runtime-service:client-sdk:$sdkVersion")
+    implementation("com.kylinos.ai.capability:service-sdk:$sdkVersion")
+    implementation("com.kylinos.ai.capability:client-sdk:$sdkVersion")
     testImplementation("junit:junit:4.13.2")
 }
