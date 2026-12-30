@@ -1,8 +1,8 @@
 # Freehands：让智能体操作手机界面
 
-[Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，能读取屏幕上的控件，并替用户点击、输入、滚动和打开应用。它的 Runtime 版提供 `dev.freehands` 服务，接入后，获得授权的智能体可以通过 Runtime 操作前台应用。
+[Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，能读取屏幕上的控件，并替用户点击、输入、滚动和打开应用。它的 Runtime 版提供 `phone` 服务，接入后，获得授权的智能体可以通过 Runtime 操作前台应用。
 
-本文以 Freehands `0.1.0-rc.1` 和 Runtime `0.7.0` 的调用约定为准。文中的 Runtime 包名已更新，工具名和参数仍对应旧版 Freehands。接入本版 Runtime 需要先迁移 SDK 并重新构建 Freehands。
+本文使用 Runtime 0.8.0、Freehands 的 `phone` 服务 2.0.0 和 SPI 2.0。请从源码构建配套版本，预发行版 0.1.0 RC 1 使用旧接口。切换到新版 Runtime 后，智能体需要重新配对和授权。
 
 **目录**：[介绍](#介绍) · [接入](#接入) · [使用](#使用) · [停止与安全](#停止与安全) · [排查问题](#排查问题) · [验证情况](#验证情况)
 
@@ -15,7 +15,7 @@
 | 用途 | 用户自己打字、说话或写命令来操作手机 | 包含普通版的功能，另外供智能体通过 Runtime 调用 |
 | 系统 | Android 13 以上 | Android 14 以上 |
 | 依赖 Runtime | 否 | 仅智能体调用时需要 |
-| 发布文件 | `Freehands-*-standard.apk` | `Freehands-*-runtime.apk` |
+| 调试构建产物 | `app-debug.apk` | `app-runtime-debug.apk` |
 
 两版包名都是 `dev.freehands`，只能装一个。接入 Runtime 要用 Runtime 版。
 
@@ -26,7 +26,7 @@
 ```mermaid
 flowchart LR
   Agent[智能体] -->|runtime-mcp 或 client-sdk| Runtime[Runtime]
-  Runtime -->|绑定并调用| Service["Freehands<br>dev.freehands"]
+  Runtime -->|绑定并调用| Service["Freehands<br>phone"]
   Service -->|无障碍服务| App[前台应用]
 ```
 
@@ -45,26 +45,18 @@ flowchart LR
 
 ### 2. 安装 Freehands 的 Runtime 版
 
-**Freehands 必须与 Runtime 使用同一签名。** Freehands 会自行检查，只在「Runtime 管理」里点「允许」不能代替同签名。先确认设备上 Runtime 的签名，再选一种安装方式。
+**Freehands 必须与 Runtime 同签名。** Runtime 只允许可信签名使用短服务名。Freehands 开启会话时还会核对 Runtime 的签名，仅在管理端允许服务不能代替这项检查。
 
-**自己构建**（推荐，签名最容易保持一致）。准备 JDK 17 以上，以及 Android SDK 的 platform 36 和 37.2，把两个仓库克隆到同一目录，在 Freehands 仓库里执行：
-
-```sh
-./gradlew -PagentRuntimeDir=../agent-runtime-service :app:assembleRuntimeDebug
-adb install -r app/build/outputs/apk/runtime/debug/app-runtime-debug.apk
-```
-
-在同一台电脑上构建的调试版默认使用同一个调试证书，因此与本机构建的调试版 Runtime 签名相同。不加 `-PagentRuntimeDir` 时构建出来的是普通版，不含 `dev.freehands` 服务。
-
-**使用预发行包**。从 [Freehands Releases](https://github.com/RuisongZhou/Freehands/releases) 下载 `-runtime.apk`，用下面的命令比较它和设备上 Runtime 的证书摘要，一致才能使用：
+准备 JDK 17 以上和 Android SDK 平台 36、37.2。将两个仓库放在同一目录，分别使用新版源码。在 Freehands 仓库执行以下命令，`SERIAL` 为测试设备的 ADB 序列号：
 
 ```sh
-adb pull "$(adb shell pm path com.kylinos.ai.capability | sed 's/^package://' | tr -d '\r')" runtime-service.apk    # 取出设备上的 Runtime
-apksigner verify --print-certs runtime-service.apk
-apksigner verify --print-certs Freehands-0.1.0-rc.1-runtime.apk
+./gradlew -PagentRuntimeDir=../agent-runtime-service :app:testRuntimeDebugUnitTest :app:assembleRuntimeDebug
+apk=app/build/outputs/apk/runtime/debug/app-runtime-debug.apk
+apksigner verify --print-certs ../agent-runtime-service/runtime-service/build/outputs/apk/debug/runtime-service-debug.apk
+apksigner verify --print-certs "$apk"
 ```
 
-预发行包使用开发测试证书，不是正式签名。如果提示签名不匹配而无法覆盖安装，不要直接卸载旧版，否则会丢失 Freehands 的设置。
+这里假设设备上的 Runtime 来自相邻仓库的调试构建。若使用其他来源，请用设备上实际安装的 Runtime APK 比较证书的 SHA-256 摘要。确认一致后执行 `adb -s "$SERIAL" install -r "$apk"`。普通版和 Runtime 版共用包名，更新前请备份原 APK。签名不匹配时不要卸载旧版或清除数据。不加 `-PagentRuntimeDir` 时构建的是普通版，不提供 `phone` 服务。
 
 ### 3. 开启权限
 
@@ -76,7 +68,7 @@ apksigner verify --print-certs Freehands-0.1.0-rc.1-runtime.apk
 1. 打开「Runtime 管理」，确认服务列表里有 Freehands。同签名的服务会自动启用，不需要点「允许」。
 2. 在「智能体接入」里选择要使用它的智能体，点「修改服务」，勾选 Freehands。安装 Freehands 不会自动给已有的智能体授权。
 
-智能体还没有接入 Runtime 时，先按 [其他应用里的 Agent](../README.md#其他应用里的-agent) 配对，在处理申请时一并勾选。虚拟机里的 Agent 和同签名的 Android 应用不走逐个勾选，见 [调用能力](../README.md#调用能力)。
+使用新版 `runtime-mcp` 接入调试版 Runtime 时，先按 [其他应用里的 Agent](../README.md#其他应用里的-agent) 配对，在处理申请时一并勾选。虚拟机里的 Agent 和同签名的 Android 应用不走逐个勾选，见 [调用能力](../README.md#调用能力)。
 
 > [!IMPORTANT]
 > 获得授权的智能体能读到屏幕上的文字，并能操作其他应用。只授权给信任的智能体。
@@ -85,27 +77,27 @@ apksigner verify --print-certs Freehands-0.1.0-rc.1-runtime.apk
 
 ### 四项能力
 
-`serviceId` 为 `dev.freehands`，能力版本均为 `1.0`。
+`serviceId` 为 `phone`，能力版本均为 `2.0`。
 
 | 能力 | MCP 工具名 | 参数 | 返回的 `data` |
 |---|---|---|---|
-| `phone.open` 开启会话 | `dev_freehands__phone_open` | 无 | `id`，后续调用都要带上 |
-| `phone.read` 读屏 | `dev_freehands__phone_read` | `id` | `package`、`snapshot`、`elements` |
-| `phone.act` 操作一步 | `dev_freehands__phone_act` | `id`、`snapshot`、`op`，以及下表的参数 | `accepted: true` |
-| `phone.close` 关闭会话 | `dev_freehands__phone_close` | `id` | `closed: true` |
+| `open` 开启会话 | `phone__open` | 无 | `controlId`，后续调用都要带上 |
+| `read` 读屏 | `phone__read` | `controlId` | `packageName`、`snapshotId`、`elements` |
+| `act` 操作一步 | `phone__act` | `controlId`、`snapshotId`、`action`，以及下表的参数 | `accepted: true` |
+| `close` 关闭会话 | `phone__close` | `controlId` | `closed: true` |
 
-`phone.act` 的操作：
+`act` 的操作：
 
-| `op` | 另需参数 | 作用 |
+| `action` | 另需参数 | 作用 |
 |---|---|---|
-| `open` | `package` | 打开应用，填包名 |
-| `tap` | `element` | 点击控件 |
-| `type` | `element`、`text` | 在光标处插入文字。输入框必须已获得焦点，先 `tap` 再读屏 |
-| `up`、`down` | 无 | 向上、向下滚动 |
+| `open_app` | `packageName` | 打开应用，填包名 |
+| `tap` | `elementId` | 点击控件 |
+| `type` | `elementId`、`text` | 在光标处插入文字。输入框必须已获得焦点，先 `tap` 再读屏 |
+| `scroll_up`、`scroll_down` | 无 | 向上、向下滚动 |
 | `back` | 无 | 返回 |
 | `home` | 无 | 回桌面。桌面属于另一个应用，之后要继续操作须重新开启会话 |
 
-`elements` 最多 200 个。每项都有编号 `element`、类型 `role` 和文字 `label`，可能另有 `editable`、`focused`、`filled`、`disabled`、`checked`。
+`elements` 最多 200 个。每项都有编号 `elementId`、类型 `role` 和文字 `label`，可能另有 `editable`、`focused`、`filled`、`disabled`、`checked`。
 
 ### 在智能体里使用
 
@@ -117,36 +109,36 @@ apksigner verify --print-certs Freehands-0.1.0-rc.1-runtime.apk
 
 ### 完整示例
 
-下面用命令行打开系统设置并读取页面。先按 [快速上手](../README.md#快速上手) 连接开发用网关，这种方式只适用于支持 `adb root` 的模拟器。开始前保持屏幕亮起并解锁。
+下面用命令行打开系统设置并读取页面。先按 [快速上手](../README.md#快速上手) 连接开发用网关，这种方式只适用于支持 `adb root` 的模拟器。开始前保持屏幕亮起并解锁。将“控制编号”替换为第一步返回的 `controlId`，“快照编号”替换为第二步返回的 `snapshotId`。
 
 ```sh
-# 1. 开启会话，从返回的 result.data 里取 id
-runtime-cli call dev.freehands phone.open 1.0 '{}' --session demo
+# 1. 开启会话，从返回的 result.data 里取 controlId
+runtime-cli call phone open 2.0 '{}' --session demo
 
-# 2. 读屏，从 result.data 里取 snapshot
-runtime-cli call dev.freehands phone.read 1.0 '{"id":"会话 id"}' --session demo
+# 2. 读屏，从 result.data 里取 snapshotId
+runtime-cli call phone read 2.0 '{"controlId":"控制编号"}' --session demo
 
 # 3. 打开系统设置
-runtime-cli call dev.freehands phone.act 1.0 \
-  '{"id":"会话 id","snapshot":"快照编号","op":"open","package":"com.android.settings"}' --session demo
+runtime-cli call phone act 2.0 \
+  '{"controlId":"控制编号","snapshotId":"快照编号","action":"open_app","packageName":"com.android.settings"}' --session demo
 
-# 4. 等页面稳定后再读屏，确认 package 已变为 com.android.settings
-runtime-cli call dev.freehands phone.read 1.0 '{"id":"会话 id"}' --session demo
+# 4. 等页面稳定后再读屏，确认 packageName 已变为 com.android.settings
+runtime-cli call phone read 2.0 '{"controlId":"控制编号"}' --session demo
 
 # 5. 关闭会话
-runtime-cli call dev.freehands phone.close 1.0 '{"id":"会话 id"}' --session demo
+runtime-cli call phone close 2.0 '{"controlId":"控制编号"}' --session demo
 ```
 
 Android 应用用 `client-sdk` 调用时，可参考 Freehands 的 [`Check.kt`](https://github.com/RuisongZhou/Freehands/blob/main/runtime-check/src/main/java/dev/freehands/runtimecheck/Check.kt)，它覆盖了打开、点击、输入、滚动和关闭。
 
 ### 调用规则
 
-1. **全程使用同一个 `sessionId`。** 它表示哪个智能体在调用，与 `phone.open` 返回的 `id` 不同，两者都要正确。
-2. **每操作一步都重新读屏。** `snapshot` 只能使用一次，控件编号只在这份快照内有效。
+1. **全程使用同一个 `sessionId`。** 它表示哪个智能体在调用，与 `open` 返回的 `controlId` 不同，两者都要正确。
+2. **每操作一步都重新读屏。** `snapshotId` 只能使用一次，再次读屏也会使上次快照失效，控件编号只在这份快照内有效。
 3. **以读屏结果判断是否成功。** `accepted: true` 只表示系统接收了操作。结果为 `unknown` 时也先读屏，不要直接重做。
 4. **会话最长 90 秒**，从开启时算起，读屏和操作都不会延长。较长的任务要分成几个会话。
-5. **无论成功还是失败，最后都调用 `phone.close`**，否则界面会一直被占用到会话过期。
-6. **只有 `open` 能切换到指定的其他应用。** 点击或返回后跳到了别的应用，会话会结束，需要重新开启。
+5. **无论成功还是失败，最后都调用 `close`**，否则界面会一直被占用到会话过期。
+6. **只有 `open_app` 能切换到指定的其他应用。** 点击或返回后跳到了别的应用，会话会结束，需要重新开启。
 
 ## 停止与安全
 
@@ -170,11 +162,11 @@ Android 应用用 `client-sdk` 调用时，可参考 Freehands 的 [`Check.kt`](
 |---|---|
 | 「Runtime 管理」里没有 Freehands | 装的可能是普通版，换成 Runtime 版。仍然没有时，按 [README](../README.md#排查问题) 查看诊断信息 |
 | 智能体看不到 Freehands 的工具 | 没有给这个智能体勾选 Freehands，或需要新开对话刷新工具列表 |
-| `phone.open` 返回 `PERMISSION_DENIED` | 看错误说明：没有开启无障碍服务，或 Freehands 与 Runtime 签名不同 |
-| `phone.open` 返回 `USER_INTERRUPTED` | 屏幕已熄灭或锁定，或 Freehands 正处于实时模式 |
+| `open` 返回 `PERMISSION_DENIED` | 看错误说明：没有开启无障碍服务，或 Freehands 与 Runtime 签名不同 |
+| `open` 返回 `USER_INTERRUPTED` | 屏幕已熄灭或锁定，或 Freehands 正处于实时模式 |
 | 其他能力返回 `PERMISSION_DENIED` | 会话已结束或过期，`sessionId` 前后不一致，或点击的是敏感按钮。前两种情况分别重新开启会话、改用原来的 `sessionId`；敏感按钮由用户自己点 |
 | `USER_INTERRUPTED` | 用户停止了操作，或窗口、控件在读屏后发生了变化。会话已结束，重新开启 |
-| `INVALID_REQUEST` | 参数不对、`snapshot` 不是最近一次的、包名打不开，或输入框没有焦点。重新读屏后再试 |
+| `INVALID_REQUEST` | 参数不对、`snapshotId` 不是最近一次的、包名打不开，或输入框没有焦点。重新读屏后再试 |
 | `ACTION_FAILED` | 系统没有接受操作。重新读屏，确认当前状态 |
 | `RESOURCE_BUSY` | 界面正被另一个会话占用，稍后再试 |
 | `SERVICE_BUSY` | Freehands 正在执行其他操作，稍后再试 |
@@ -183,14 +175,10 @@ Android 应用用 `client-sdk` 调用时，可参考 Freehands 的 [`Check.kt`](
 
 ## 验证情况
 
-以下结果来自 Freehands 仓库 2026-12-28 的 [验证记录](https://github.com/RuisongZhou/Freehands/blob/main/docs/verification.md) 和 [发布说明](https://github.com/RuisongZhou/Freehands/releases/tag/v0.1.0-rc.1)，测试使用调试构建：
-
-- 麒麟100 真机和 Android 16 模拟器均通过 16 项接入检查，包括独占、拒绝其他会话、点击只生效一次、拒绝模拟支付、输入、滚动和重新占用。
-- 真机上，获得授权的智能体完成了打开设置、读屏、请求下滑、回桌面和关闭会话。
-- 尚未覆盖虚拟机通道、息屏、平台重启后的恢复和取消的极限时序。预发行的 Release APK 只校验了签名，没有在真机上重跑这些检查。
+Runtime 0.8.0 调试版在 Android 16 真机和模拟器上均能发现并调用 `phone`。验证了打开应用、点击、输入、双向滚动、返回、关闭、前台独占、拒绝旧快照、用户停止和 90 秒到期。模拟器另以两个独立身份通过 `runtime-mcp` 列出并调用工具。详见 [Freehands 验证记录](https://github.com/RuisongZhou/Freehands/blob/main/docs/verification.md)。
 
 ## 更多资料
 
 - [Freehands 的 Runtime 接入说明](https://github.com/RuisongZhou/Freehands/blob/main/docs/runtime.md)，包括复测方法
 - [Freehands README](https://github.com/RuisongZhou/Freehands#readme)，介绍普通版的安装和使用
-- [`service.json`](https://github.com/RuisongZhou/Freehands/blob/main/app/src/runtime/assets/agent/service.json)，四项能力的声明
+- [`service.json`](https://github.com/RuisongZhou/Freehands/blob/main/app/src/runtime/assets/capability/service.json)，四项能力的声明
