@@ -19,7 +19,14 @@ flowchart LR
 
 ### 添加依赖
 
-**使用离线包。** 把 `agent-runtime-sdk-0.7.0.zip` 解压到应用工程根目录，保留整个 `maven/` 目录。拿到包就能开发，无需克隆 Runtime 或安装其他 Service。制包方在本仓库运行 `./gradlew sdkZip`，文件在 `build/distributions/`。包内有三个构件的 AAR、POM、Gradle 元数据和源码包，不包含 Android 工具链和第三方依赖。
+**使用离线包。** 从 [SDK 0.7.0 Release](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.7.0) 下载 `agent-runtime-sdk-0.7.0.zip` 和 `SHA256SUMS`。在下载目录执行以下命令，把 `my-app` 换成应用工程根目录：
+
+```sh
+grep '  agent-runtime-sdk-0.7.0.zip$' SHA256SUMS | shasum -a 256 -c -
+unzip agent-runtime-sdk-0.7.0.zip 'maven/*' -d my-app
+```
+
+解压后 `maven/` 和 `settings.gradle.kts` 同级。离线包包含三个构件的 AAR、POM、Gradle 元数据和源码包，不包含 Android 工具链和第三方依赖。无需克隆 Runtime 或安装其他 Service。要先试跑，可从同一页下载 `books-example.zip`，按[示例书架](../examples/books/README.md)操作。
 
 在现有的仓库列表里加入本地仓库。不要单独拷贝 AAR，那样会丢失传递依赖。
 

@@ -4,14 +4,18 @@
 
 ## 构建和安装
 
-复制整个 `books/`，单独打开该目录。准备 JDK 17、Android SDK 35 和 build-tools 34。把 `agent-runtime-sdk-0.7.0.zip` 解压到这里，使 `maven/` 与 `settings.gradle.kts` 同级。制包方可在 Runtime 仓库执行 `./gradlew sdkZip`，从 `build/distributions/` 取包。应用开发者不需要该仓库。
+准备 JDK 17、Android SDK 35 和 build-tools 34。从 [SDK 0.7.0 Release](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.7.0) 下载 `books-example.zip`、`agent-runtime-sdk-0.7.0.zip` 和 `SHA256SUMS` 到同一目录。在下载目录校验、解压并构建（已解压示例时跳过第二行）：
 
 ```sh
+shasum -a 256 -c SHA256SUMS
+unzip books-example.zip
+unzip agent-runtime-sdk-0.7.0.zip 'maven/*' -d books
+cd books
 ./gradlew assembleDebug testDebugUnitTest
 adb install -R build/outputs/apk/debug/books-debug.apk
 ```
 
-设备需 Android 14 以上。`-R` 禁止覆盖已有应用。首次构建仍需下载 Gradle、插件及通用依赖；缓存齐全后可加 `--offline`。
+单独打开 `books/` 即可。[settings.gradle.kts](settings.gradle.kts) 已把 `agent-runtime-service` 组限定到同级的 `maven/` 仓库，无需 Runtime 源码。首次构建仍需下载 Gradle、插件及通用依赖；缓存齐全后可加 `--offline`。安装要求 Android 14（API 34）及以上，`-R` 禁止覆盖已有应用。
 
 ## 调用验证
 
@@ -32,4 +36,4 @@ adb shell am broadcast --include-stopped-packages \
 - 改能力声明、[输入格式](src/main/assets/agent/lookup.json) 和业务逻辑。保留 Service 的绑定权限、取消和截止时间检查。若新能力会写入数据，不能沿用 `read_only`。
 - 只提供能力时，删掉 `client-sdk` 依赖、清单中的 `receiver`、`LookupReceiver.kt` 和 `LookupReceiverTest.kt` 即可。
 
-按 [Service 开发自查表](../../docs/Service开发自查表.md) 检查：SDK 负责登记和身份校验；查询只读、无共享可变状态，等待连接和结果均有限时，不自动重试。用 `BooksTest` 检查重复查询和参数边界，用 `LookupReceiverTest` 区分未授权、服务不可用和结果未知。订阅、写入、后台任务及界面占用不涉及。
+按 [Service 开发自查表](https://github.com/RuisongZhou/agent-runtime-service/blob/sdk-v0.7.0/docs/Service开发自查表.md) 检查：SDK 负责登记和身份校验；查询只读、无共享可变状态，等待连接和结果均有限时，不自动重试。用 `BooksTest` 检查重复查询和参数边界，用 `LookupReceiverTest` 区分未授权、服务不可用和结果未知。订阅、写入、后台任务及界面占用不涉及。
