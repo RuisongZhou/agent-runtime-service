@@ -8,11 +8,27 @@ plugins {
 }
 
 val sdkVersion = "0.7.0"
+val projectUrl = "https://github.com/RuisongZhou/agent-runtime-service"
 val sdkRepository = layout.buildDirectory.dir("sdk-maven/$sdkVersion")
 val sdkZip = tasks.register<Zip>("sdkZip") {
     archiveFileName = "agent-runtime-sdk-$sdkVersion.zip"
     destinationDirectory = layout.buildDirectory.dir("distributions")
     from(sdkRepository) { into("maven") }
+    from("LICENSE")
+}
+
+tasks.register<Zip>("booksZip") {
+    archiveFileName = "books-example.zip"
+    destinationDirectory = layout.buildDirectory.dir("distributions")
+    into("books") {
+        from("LICENSE", "THIRD_PARTY_NOTICES")
+        from("examples/books") {
+            include(".gitignore", "README.md", "build.gradle.kts", "settings.gradle.kts")
+            include("gradlew", "gradlew.bat", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties")
+            include("src/**")
+            filesMatching("gradlew") { permissions { unix("755") } }
+        }
+    }
 }
 
 configure(listOf(project(":contract"), project(":service-sdk"), project(":client-sdk"))) {
@@ -37,6 +53,20 @@ configure(listOf(project(":contract"), project(":service-sdk"), project(":client
                 url = sdkRepository.get().asFile.toURI()
             }
             publications.create<MavenPublication>("release") {
+                pom {
+                    url.set(projectUrl)
+                    licenses {
+                        license {
+                            name.set("Apache License, Version 2.0")
+                            url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+                            distribution.set("repo")
+                        }
+                    }
+                    scm {
+                        url.set(projectUrl)
+                        connection.set("scm:git:$projectUrl.git")
+                    }
+                }
                 afterEvaluate { from(components["release"]) }
             }
         }

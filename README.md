@@ -111,9 +111,15 @@ adb forward --remove tcp:7100
 
 ## 开发一个 Service
 
-外部 Service 可以直接用离线 Maven 包，不需要 Runtime 或其他 Service 的源码。在本仓库运行 `./gradlew sdkZip`，把 `build/distributions/agent-runtime-sdk-0.7.0.zip` 交给应用开发者。解压后按[添加依赖](docs/Service开发指南.md#添加依赖)配置仓库，引入 `agent-runtime-service:service-sdk:0.7.0`。
+从 [SDK 0.7.0 Release](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.7.0) 下载 `agent-runtime-sdk-0.7.0.zip`、`books-example.zip` 和 `SHA256SUMS`，放在同一个目录。无需 Runtime 或其他 Service 的源码。应用要求 Android 14（API 34）及以上，`compileSdk` 至少为 35。
 
-想先跑通一次调用，可以直接复制[示例书架](examples/books/README.md)。它是独立的 Android 工程，同一个 APK 既提供查书能力，也通过 Runtime 调用它。
+```sh
+shasum -a 256 -c SHA256SUMS
+unzip books-example.zip
+unzip agent-runtime-sdk-0.7.0.zip 'maven/*' -d books
+```
+
+[示例书架](examples/books/README.md) 已配置本地 Maven 仓库，同一个 APK 既提供查书能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `books` 换成工程根目录，按[添加依赖](docs/Service开发指南.md#添加依赖)在 `settings.gradle.kts` 中将 `agent-runtime-service` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
 
 完整步骤见 **[Service 开发指南](docs/Service开发指南.md)**，它回答三个问题：
 
@@ -540,11 +546,11 @@ adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
 准备 JDK 17、Android SDK 35 和 build-tools 34。示例工程自带 Gradle 8.11.1 Wrapper：
 
 ```sh
-./gradlew sdkZip
+./gradlew sdkZip booksZip
 scripts/test-sdk.sh build/distributions/agent-runtime-sdk-0.7.0.zip
 ```
 
-脚本把[示例书架](examples/books/README.md)复制到临时目录，只从解压的仓库解析这三个构件，编译 APK 并运行单测。Gradle、插件和第三方依赖已缓存时，可在脚本命令末尾加 `--offline`。
+脚本把同目录的两个 ZIP 解压到临时目录，检查许可证和 POM，只从解压的仓库解析三个构件，编译示例 APK 并运行单测。Gradle、插件和第三方依赖已缓存时，可在脚本命令末尾加 `--offline`。
 
 ### 设备测试
 
@@ -626,4 +632,6 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 
 ## 许可证
 
-尚未指定许可证。
+Copyright 2026 RuisongZhou
+
+本项目采用 [Apache-2.0](LICENSE) 许可证。Gradle Wrapper 的来源和许可证见[第三方声明](THIRD_PARTY_NOTICES)。

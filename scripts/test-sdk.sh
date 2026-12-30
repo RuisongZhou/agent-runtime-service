@@ -9,13 +9,26 @@ version=${version#agent-runtime-sdk-}
 version=${version%.zip}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp -R "$root/examples/books/"{*.gradle.kts,gradle,gradlew,src} "$work/"
+unzip -q "$(dirname "$archive")/books-example.zip" -d "$work"
+test ! -e "$work/books/maven"
 unzip -q "$archive" -d "$work"
+cmp "$root/LICENSE" "$work/LICENSE"
+cmp "$root/LICENSE" "$work/books/LICENSE"
+cmp "$root/THIRD_PARTY_NOTICES" "$work/books/THIRD_PARTY_NOTICES"
 for module in contract service-sdk client-sdk; do
     base="$work/maven/agent-runtime-service/$module/$version/$module-$version"
     for suffix in .aar .pom .module -sources.jar; do
         test -s "$base$suffix" || { echo "Missing $base$suffix" >&2; exit 1; }
     done
+    grep -Fq '<name>Apache License, Version 2.0</name>' "$base.pom"
+    if [[ "$module" == contract ]]; then
+        unzip -p "$base-sources.jar" '*.java' > "$work/aidl-sources.txt"
+        if grep -Fq ' * Using:' "$work/aidl-sources.txt"; then
+            echo "AIDL compiler command in sources jar" >&2
+            exit 1
+        fi
+    fi
 done
-cd "$work"
+mv "$work/maven" "$work/books/"
+cd "$work/books"
 ./gradlew assembleDebug testDebugUnitTest "$@"
