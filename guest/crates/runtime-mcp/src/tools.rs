@@ -199,20 +199,22 @@ mod tests {
 
     #[test]
     fn descriptions_tell_what_the_service_is_for_and_what_comes_back() {
-        let mut open = capability("phone.open", "1.0", "unsafe");
+        let mut open = capability("open", "2.0", "unsafe");
         open["description"] = json!("Starts a session.");
         open["outputSchema"] =
-            json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["id"]});
+            json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["controlId"]});
         open["details"] = json!({"maxSeconds": 90});
-        let mut long = capability("phone.read", "1.0", "read_only");
+        let mut long = capability("read", "2.0", "read_only");
         long["outputSchema"] = json!({"description": "x".repeat(MAX_INLINE_BYTES)});
         let services = [
             json!({"serviceId": "phone", "name": "Phone", "description": "Call open, read, close.", "capabilities": [open, long]}),
         ];
         let tools = Catalog::from_services(&services).tools;
+        assert_eq!(tools[0]["name"], "phone__open");
+        assert_eq!(tools[1]["name"], "phone__read");
         let text = tools[0]["description"].as_str().unwrap();
         assert!(text.starts_with("Phone: Starts a session.\nAbout this service: Call open, read, close.\n"));
-        assert!(text.contains(r#"JSON Schema of result.data on success: {"required":["id"],"type":"object"}"#));
+        assert!(text.contains(r#"JSON Schema of result.data on success: {"required":["controlId"],"type":"object"}"#));
         assert!(text.contains(r#"Notes: {"maxSeconds":90}"#));
         assert!(tools[0].get("outputSchema").is_none());
         let text = tools[1]["description"].as_str().unwrap();

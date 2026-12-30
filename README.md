@@ -352,12 +352,10 @@ private fun closePage(call: CapabilityCall, id: String) {
 
 ## 用 Freehands 操作界面
 
-以下示例对应迁移前的 Freehands，需使用已适配新版 SDK 的构建才能连接本版 Runtime。
+[Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，它的 Runtime 版提供 `phone` 服务。获得授权的智能体可以用它读取前台应用的控件，并点击、输入、滚动和打开应用。
 
-[Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，它的 Runtime 版提供 `dev.freehands` 服务。获得授权的智能体可以用它读取前台应用的控件，并点击、输入、滚动和打开应用。
-
-1. **接入**：安装与 Runtime 同签名的 Freehands Runtime 版，开启它的无障碍服务，再到「智能体接入」给智能体勾选 Freehands。
-2. **使用**：依次调用 `phone.open`、`phone.read`、`phone.act`、`phone.close`。每次操作一步，操作后重新读屏。会话最长 90 秒。
+1. **接入**：从源码构建并安装与 Runtime 0.8.0 同签名的 Freehands Runtime 版，开启它的无障碍服务，再到「智能体接入」给智能体勾选 Freehands。
+2. **使用**：通过 MCP 依次调用 `phone__open`、`phone__read`、`phone__act`、`phone__close`。每次操作一步，操作后重新读屏。会话最长 90 秒。
 3. **停止**：连按三次音量下键，或点通知里的停止按钮，立即收回界面。
 
 安装步骤、参数、示例和安全说明见 [Freehands 接入与使用](docs/Freehands.md)。
