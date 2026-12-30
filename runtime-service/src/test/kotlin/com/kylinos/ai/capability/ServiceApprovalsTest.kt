@@ -1,20 +1,16 @@
 package com.kylinos.ai.capability
 
-import com.kylinos.ai.capability.catalog.Approval
 import com.kylinos.ai.capability.catalog.Candidate
 import com.kylinos.ai.capability.catalog.CatalogIssue
 import com.kylinos.ai.capability.catalog.ComponentIdentity
 import com.kylinos.ai.capability.catalog.PackageScanner
 import com.kylinos.ai.capability.catalog.ServiceApprovals
-import com.kylinos.ai.capability.catalog.ServiceRecord
-import com.kylinos.ai.capability.catalog.ServiceRecords
 import com.kylinos.ai.capability.catalog.ServiceTrust
 import com.kylinos.ai.capability.catalog.owner
 import com.kylinos.ai.capability.contract.BoundedJson
 import com.kylinos.ai.capability.contract.Operation
 import com.kylinos.ai.capability.contract.sha256
 import com.kylinos.ai.capability.observe.Telemetry
-import com.kylinos.ai.capability.policy.AppIdentity
 import com.kylinos.ai.capability.policy.Caller
 import com.kylinos.ai.capability.policy.Pairings
 import java.io.Closeable
@@ -49,10 +45,10 @@ class ServiceApprovalsTest {
     }
 
     private fun policy() = Pairings(agents, telemetry, serviceFile = records)
-    private fun Pairings.seed(vararg services: String, key: Int = 5): Caller {
-        val code = present(10001, secret(key), "Sample", false, stream = Closeable {}).code!!
+    private fun Pairings.seed(): Caller {
+        val code = present(10001, secret(5), "Sample", false, stream = Closeable {}).code!!
         val id = requests().single().id()
-        assertEquals(Pairings.Outcome.DONE, allow(id, code, services.toSet(), services.toSet()))
+        assertEquals(Pairings.Outcome.DONE, allow(id, code, setOf("base"), setOf("base")))
         return Caller(id, Caller.Kind.AGENT, false)
     }
 
@@ -98,35 +94,9 @@ class ServiceApprovalsTest {
     }
 
     @Test
-    fun failureToRemoveTheMigrationMarkerDoesNotUndoCommittedGrants() {
-        val trusted = AppIdentity("pkg.trusted", secret(6))
-        val legacy = Pairings(agents, telemetry, resolve = { if (it == 10002) trusted else null })
-        val caller = legacy.seed("base")
-        val revoked = legacy.seed("base", key = 7)
-        assertEquals(Pairings.Outcome.DONE, legacy.revoke(revoked.callerId))
-        val selected = setOf("base")
-        assertEquals(Pairings.Outcome.DONE, legacy.trust(trusted, 10002, selected, selected))
-        val row = ServiceRecord(base.entry().owner, Approval.AUTO, selected)
-        assertTrue(ServiceRecords(records, false, telemetry).save(mapOf(base.packageName to row), selected))
-        val block = File(records.path + ".tmp").apply { mkdir() }
-        repeat(2) {
-            Run(policy(), base).use { run ->
-                assertEquals(selected, run.visible())
-                assertTrue(run.policy.allows(caller, Operation.CALL, base.entry(), null))
-                val active = run.policy.agents()
-                assertEquals(2, active.size)
-                val retained = run.policy.snapshot().getValue("revoked").jsonArray.single().jsonObject
-                for (agent in active + retained) assertEquals("[\"base\"]", agent.getValue("services").toString())
-            }
-            block.delete()
-        }
-        assertFalse(records.readText().contains("migration"))
-    }
-
-    @Test
     fun queuedDiscoveryCannotSeeAServiceAfterItIsEnabledAgain() {
-        val caller = Pairings(agents, telemetry).seed("base")
         Run(policy(), base).use { run ->
+            val caller = run.policy.seed()
             val client = TestClient(run.harness, caller)
             val gate = CountDownLatch(1)
             client.connection.lane.execute { gate.await(5, TimeUnit.SECONDS) }
@@ -160,26 +130,6 @@ class ServiceApprovalsTest {
             val now = client.call("other", "open")
             other.next().complete(hold = "released")
             assertEquals("ok", client.answer(now).status())
-        }
-    }
-
-    @Test
-    fun anInterruptedMigrationNeverReinterpretsAnAbsentOwnerOrAcceptsDecisions() {
-        val caller = Pairings(agents, telemetry).seed("base", "example.ocr", "missing")
-        val configured = thirdParty("pkg.configured").apply { trust = ServiceTrust.CONFIGURED }
-        val block = File(agents.path + ".tmp").apply { mkdir() }
-        Run(policy(), base, configured).use { run ->
-            assertTrue(run.visible().isEmpty())
-            val before = records.readText()
-            assertEquals("failed", run.decide(configured, "remove"))
-            assertEquals("failed", run.decide(base, "disable"))
-            assertEquals(before, records.readText())
-        }
-        block.delete()
-        Run(policy(), base, configured, FakeService("example.ocr", capability("read")), FakeService("missing", capability("read"))).use { run ->
-            assertEquals("[\"base\"]", run.selected())
-            assertFalse(run.policy.allows(caller, Operation.CALL, configured.entry(), null))
-            assertEquals(configured.entry(), run.catalog.snapshot.entries["example.ocr"])
         }
     }
 
@@ -282,34 +232,10 @@ class ServiceApprovalsTest {
     }
 
     @Test
-    fun migrationPinsOnlyUnambiguousInstalledServicesBeforeConsideringOtherPackages() {
-        val original = FakeService("example.source", capability("read"))
-        val caller = Pairings(agents, telemetry).seed("example.source", "absent")
-        val collision = FakeService("example.source", capability("read"), packageName = "aaa").apply {
-            signer = secret(2)
-            trust = ServiceTrust.USER
-        }
-        Run(policy(), collision, original).use { run ->
-            assertEquals(original.entry(), run.catalog.snapshot.entries["example.source"])
-            assertEquals("[\"example.source\"]", run.selected())
-            assertEquals("done", run.decide(collision, "allow"))
-            val client = TestClient(run.harness, caller)
-            val request = client.call("example.source", "read")
-            original.next().complete()
-            assertEquals("ok", client.answer(request).status())
-            assertEquals(0, collision.binds.get())
-        }
-        Run(policy(), FakeService("absent", capability("read")), collision).use { run ->
-            assertEquals(setOf("absent"), run.visible())
-            assertEquals("[\"example.source\"]", run.selected())
-            assertFalse(run.policy.allows(caller, Operation.CALL, collision.entry(), null))
-        }
-    }
-
-    @Test
     fun uninstallReservesTheIdButRemovalClearsEvenRestorableSelections() {
-        val caller = Pairings(agents, telemetry).seed("base")
+        val caller: Caller
         Run(policy(), base, first, second).use { run ->
+            caller = run.policy.seed()
             assertEquals(setOf("base"), run.visible())
             assertEquals("done", run.decide(first, "allow", caller.callerId))
             assertEquals("done", run.decide(second, "allow"))
@@ -344,8 +270,8 @@ class ServiceApprovalsTest {
 
     @Test
     fun sameSignerUpdateKeepsGrantsButNewCertificateMustBeApprovedAndSelectedAgain() {
-        val caller = Pairings(agents, telemetry).seed("base")
         Run(policy(), base, first).use { run ->
+            val caller = run.policy.seed()
             assertEquals("done", run.decide(first, "allow", caller.callerId))
             val updated = FakeService("example.ocr", capability("extra"), packageName = first.packageName).apply {
                 trust = ServiceTrust.USER
@@ -393,8 +319,9 @@ class ServiceApprovalsTest {
 
     @Test
     fun laterFileFailureCannotGrantAnAgentOrReleaseAnId() {
-        val caller = Pairings(agents, telemetry).seed("base")
+        val caller: Caller
         Run(policy(), base, first).use { run ->
+            caller = run.policy.seed()
             val block = File(agents.path + ".tmp").apply { mkdir() }
             assertEquals("partial", run.decide(first, "allow", caller.callerId))
             assertEquals("[\"base\"]", run.selected())
@@ -409,6 +336,41 @@ class ServiceApprovalsTest {
             assertEquals("done", run.decide(second, "allow"))
             assertEquals(setOf("base"), run.visible())
             assertFalse(run.policy.allows(caller, Operation.CALL, second.entry(), null))
+        }
+    }
+
+    @Test
+    fun damagedServiceFileIsNotAnEmptyCatalog() {
+        Run(policy(), base).use { it.policy.seed() }
+        val previous = agents.readText()
+        records.writeText("{")
+        Run(policy(), base).use { run ->
+            assertTrue(run.visible().isEmpty())
+            assertEquals(previous, agents.readText())
+            assertEquals("{", records.readText())
+            assertEquals("done", run.decide(base, "allow"))
+            assertEquals("[]", run.selected())
+        }
+    }
+
+    @Test
+    fun invalidAgentRecordBlocksAutomaticRegistrationWithoutOverwritingEitherFile() {
+        Run(policy(), base).use { it.policy.seed() }
+        val previous = records.readText()
+        val record = BoundedJson.parseObject(agents.readBytes()).getValue("record").jsonObject
+        val unknown = JsonObject(record + ("version" to JsonPrimitive(99)))
+        val versioned = buildJsonObject {
+            put("record", unknown)
+            put("sha256", sha256(BoundedJson.canonical(unknown)))
+        }.toString()
+        for (invalid in listOf("{", versioned)) {
+            agents.writeText(invalid)
+            Run(policy(), base, FakeService("extra", capability("read"))).use { run ->
+                assertTrue(run.visible().isEmpty())
+                assertTrue(run.policy.agents().isEmpty())
+            }
+            assertEquals(invalid, agents.readText())
+            assertEquals(previous, records.readText())
         }
     }
 
@@ -431,11 +393,14 @@ class ServiceApprovalsTest {
             put("record", later)
             put("sha256", sha256(BoundedJson.canonical(later)))
         }.toString())
-        Run(policy(), first).use { run ->
+        val unrecognized = records.readText()
+        Run(policy(), base, first).use { run ->
             assertTrue(run.visible().isEmpty())
+            assertEquals(unrecognized, records.readText())
             assertEquals("done", run.decide(first, "allow"))
         }
         records.writeText("{")
-        Run(policy(), first).use { assertTrue(it.visible().isEmpty()) }
+        Run(policy(), base, first).use { assertTrue(it.visible().isEmpty()) }
+        assertEquals("{", records.readText())
     }
 }

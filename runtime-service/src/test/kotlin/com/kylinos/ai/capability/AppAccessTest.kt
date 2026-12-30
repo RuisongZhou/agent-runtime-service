@@ -54,6 +54,7 @@ class AppAccessTest {
 
     private fun openPairings() = Pairings(
         File(folder.root, "agents.json"), Telemetry { _, _ -> }, { time }, resolve = { current }, label = { _, _ -> "Notes" },
+        serviceFile = File(folder.root, "services.json"),
     )
 
     @Before

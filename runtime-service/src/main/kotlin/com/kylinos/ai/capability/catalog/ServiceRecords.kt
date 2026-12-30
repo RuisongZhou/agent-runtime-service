@@ -27,10 +27,8 @@ internal data class ServiceRecord(val owner: AppIdentity, val approval: Approval
 internal class ServiceRecords(private val file: File?, previouslySaved: Boolean, private val telemetry: Telemetry) {
     var recovery = false
         private set
-    var initialized = false
-        private set
-    var migrationIds = emptySet<String>()
-        private set
+    private var initialized = false
+    val damaged get() = recovery && !initialized
     var records: Map<String, ServiceRecord> = load(previouslySaved)
         private set
 
@@ -56,10 +54,6 @@ internal class ServiceRecords(private val file: File?, previouslySaved: Boolean,
             }.associateBy { it.owner.packageName }
             require(loaded.size == rows.size && loaded.size <= MAX_APPS && seen.size <= MAX_IDS)
             recovery = (body.getValue("recovery") as JsonPrimitive).boolean
-            migrationIds = (body["migration"] as? JsonArray).orEmpty().map {
-                require(it is JsonPrimitive && it.isString && it.content in seen)
-                it.content
-            }.toSet()
             initialized = true
             return loaded
         } catch (_: Exception) {
@@ -69,13 +63,12 @@ internal class ServiceRecords(private val file: File?, previouslySaved: Boolean,
         }
     }
 
-    fun save(next: Map<String, ServiceRecord>, migration: Set<String> = emptySet()): Boolean {
-        if (initialized && next == records && migration == migrationIds) return true
+    fun save(next: Map<String, ServiceRecord>): Boolean {
+        if (next == records && initialized) return true
         if (file != null) {
             val body = buildJsonObject {
                 put("version", 1)
                 put("recovery", recovery)
-                if (migration.isNotEmpty()) put("migration", JsonArray(migration.map(::JsonPrimitive)))
                 put("apps", JsonArray(next.values.map { record ->
                     buildJsonObject {
                         put("packageName", record.owner.packageName)
@@ -108,7 +101,6 @@ internal class ServiceRecords(private val file: File?, previouslySaved: Boolean,
             }
         }
         initialized = true
-        migrationIds = migration
         records = next
         return true
     }

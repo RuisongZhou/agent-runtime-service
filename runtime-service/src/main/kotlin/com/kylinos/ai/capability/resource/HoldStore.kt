@@ -106,14 +106,14 @@ class FileHoldStore(private val file: File, private val bootMarker: String) : Ho
     private fun JsonObjectBuilder.putOwner(owner: HoldOwner) {
         put("serviceId", owner.serviceId)
         put("package", owner.packageName)
-        owner.signerDigest?.let { put("signerDigest", it) }
+        put("signerDigest", owner.signerDigest)
     }
 
     private fun owner(json: JsonObject) = HoldOwner(
         json.string("serviceId") ?: throw MalformedJsonException("serviceId is missing"),
         json.string("package") ?: throw MalformedJsonException("package is missing"),
-        if ("signerDigest" in json) json.string("signerDigest")?.takeIf { it.isNotBlank() }
-            ?: throw MalformedJsonException("signerDigest is invalid") else null,
+        json.string("signerDigest")?.takeIf { it.isNotBlank() }
+            ?: throw MalformedJsonException("signerDigest is invalid"),
     )
 
     private fun decode(json: JsonObject): Hold {

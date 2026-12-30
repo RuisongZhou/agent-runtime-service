@@ -211,9 +211,9 @@ Agent 运行在别的应用里（包括应用内的 proot 环境和 Termux）时
 
 Agent 随后自动连接，不需要重启。之后可以随时在「智能体接入」里修改服务或撤销。撤销后条目会标为「已撤销」。点「恢复接入」可恢复上次仍有效的勾选，无需核对配对码。期间已移除记录或更换提供方的服务须重新勾选。
 
-新版 `runtime-mcp` 收到撤销答复后，每 5 秒静默检查一次。Runtime 和接入程序正常运行时，恢复后最多等一个检查周期就会开始连接，另计本机握手时间。检查不提交申请，也不保持等待连接。如果旧连接还有已经派发的调用，先等它们结束或超时。应用被系统暂停、Runtime 不可用或连接名额已满时，连上所需的时间会更长。
+`runtime-mcp` 收到撤销答复后，每 5 秒静默检查一次。Runtime 和接入程序正常运行时，恢复后最多等一个检查周期就会开始连接，另计本机握手时间。检查不提交申请，也不保持等待连接。如果旧连接还有已经派发的调用，先等它们结束或超时。应用被系统暂停、Runtime 不可用或连接名额已满时，连上所需的时间会更长。
 
-首次申请就被拒绝的 Agent 没有恢复按钮。旧版 Runtime 已撤销的记录只有口令摘要和状态，无法找回服务清单。这两种情况都要用 `runtime_access` 带 `{"retry": true}` 重新申请并核对配对码。若接入程序启动时口令文件已存在，而 Runtime 中没有相应记录，也需这样主动申请。旧版管理页或旧版 Runtime 不显示恢复按钮。旧版接入程序收到撤销答复后会停止检查，用户恢复接入后，调用一次 `runtime_access` 或重启接入程序即可连接。
+首次申请被拒绝时没有可恢复的授权。如果接入程序已有口令文件，但 Runtime 没有相应记录，也不会自动申请。这两种情况都要用 `runtime_access` 带 `{"retry": true}` 重新申请并核对配对码。
 
 | 选项 | 作用 |
 |---|---|
@@ -488,7 +488,7 @@ adb shell am start -n com.kylinos.ai.capability.console/.ConsoleActivity
 2. 核对应用名、包名和签名证书 SHA-256 指纹。请通过可信渠道核对指纹。使用公开测试密钥签名的包可以被冒充，界面会提示风险。
 3. 勾选允许使用的服务（默认全不选），点「设为受信」。**这个应用里运行的任何程序都能免配对使用所选服务**，没有诊断权限。首次连接不产生申请，正在等待的 Agent 下次查询时也会自动连接。
 
-同一应用的各个程序和口令共用一条记录、一个新的 `callerId` 和 4 个连接名额。已有配对授权、待处理申请和可归属的撤销记录合为一条，只保留本次选择的服务。若合并了撤销记录，整条记录保持「已撤销」，需点「恢复接入」并核对应用和服务后确认。旧记录只有 UID 时按本次核实的 UID 归并。更早版本只留下摘要的历史无法关联应用。
+同一应用的各个程序和口令共用一条记录、一个新的 `callerId` 和 4 个连接名额。已有配对授权、待处理申请和可归属的撤销记录合为一条，只保留本次选择的服务。若合并了撤销记录，整条记录保持「已撤销」，需点「恢复接入」并核对应用和服务后确认。配对时未能核实应用身份的记录，按本次核实的 UID 归并。
 
 「修改服务」和「撤销接入」影响整个应用。撤销后换口令、重启或重新申请都不会自动恢复。「移出名单」会断开连接并删除该项授权和受信记录，原配对不会恢复。如需普通配对，已有口令的程序应主动重新申请。受信应用最多 32 个，包括已撤销的应用，普通配对历史不会挤掉这些记录。
 
@@ -500,19 +500,15 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 
 「智能体接入」列出已允许的 Agent、可用服务和连接状态，也保留最近 64 条尚未恢复的撤销记录。超过上限时，最早的记录不再提供恢复按钮。已允许的 Agent 最多 64 个，满额时要先撤销其他授权才能恢复。重名的 Agent 会附上标识的末 4 位，仍然相同时显示更多位。撤销总是立即生效。如果当时没能写入存储，Runtime 会自动重试，页面在保存成功前一直提示，这段时间不要重启设备。
 
-**版本兼容**
+**授权记录**
 
-请配套更新 Runtime 和「Runtime 管理」。旧管理页看不到应用的申请。管理快照为 v3。旧管理页不能提交新的服务授权，新管理页连接旧 Runtime 时只能查看。接入程序仍使用原有的 `pair` 首帧。
+界面通过 [IAgentAccess](contract/src/main/aidl/com/kylinos/ai/capability/api/IAgentAccess.aidl) 读取 v3 快照和提交决定，绑定的组件是 `com.kylinos.ai.capability/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。智能体授权和撤销记录保存在 Runtime 的私有目录，重启和更新后仍然有效。恢复只在保存成功后生效。Runtime 只读取 v4 格式的 `agents.json`。文件损坏或版本不符时，Runtime 不授予访问权限，也不覆盖原文件。快照里的 `unsaved` 表示有撤销还没有写入存储。详见[管理接口和存储规则](docs/RuntimeService设计.md#192-管理接口)。
 
-首次升级时，Runtime 先登记已启用且与自身同签名的服务。在这些服务中，只有 `serviceId` 唯一的才保留原勾选。升级时未安装或无法确定归属的服务要重新勾选。Runtime 可读取无版本和 v1 至 v3 的智能体记录，保存为 `agents.json` v4 后，旧 Runtime 无法识别，不支持降级。
-
-界面通过 [IAgentAccess](contract/src/main/aidl/com/kylinos/ai/capability/api/IAgentAccess.aidl) 读取快照和提交决定，绑定的组件是 `com.kylinos.ai.capability/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。智能体授权和撤销记录保存在 Runtime 的私有目录，重启和更新后仍然有效。恢复只在保存成功后生效。`agents.json` 损坏或版本无法识别时，按全部未授权处理，需要重新配对。快照里的 `unsaved` 表示有撤销还没有写入存储。详见[管理接口和存储规则](docs/RuntimeService设计.md#192-管理接口)。
-
-### 诊断接口与兼容性
+### 诊断接口
 
 界面显式绑定 `com.kylinos.ai.capability/.android.RuntimeDiagnosticsService`，**不使用 `BIND_AUTO_CREATE`**。Runtime 初始化核心后自行在进程内绑定这个组件。组件和每次 Binder 调用均检查诊断权限。读取不发起业务连接、不刷新目录、不探测健康，也不会启动未运行的 Runtime。未安装、未运行、断连、无权限和版本不兼容分别提示，窗口可见时自动重试。
 
-独立的 [IRuntimeDiagnostics](contract/src/main/aidl/com/kylinos/ai/capability/api/IRuntimeDiagnostics.aidl) 提供 `getSnapshot(1)`，返回 JSON 字符串，不支持的版本返回 `null`。版本 1 要求 `schemaVersion` 和 `instanceId`，允许增加可选字段，读取端忽略未知字段。破坏性变更需新增版本并保留原版本实现。旧 Runtime 缺少该组件时显示不兼容，不回退到业务接口。
+独立的 [IRuntimeDiagnostics](contract/src/main/aidl/com/kylinos/ai/capability/api/IRuntimeDiagnostics.aidl) 提供 `getSnapshot(1)`，返回 JSON 字符串，不支持的版本返回 `null`。版本 1 要求 `schemaVersion` 和 `instanceId`，允许增加可选字段，读取端忽略未知字段。破坏性变更需新增版本并保留原版本实现。缺少诊断组件时，管理页提示不兼容，不回退到业务接口。
 
 快照中的 `services`、`issues`、`calls`、`systemUi`、`guests` 和 `events` 分别从内存读取。各部分可能相差一个状态变化。数组超出 Binder 预算时按整条省略，用同名加 `Omitted` 的字段给出省略数。接口不包含请求和结果正文、会话内容、幂等键或异常堆栈。此接口只用于 Android Binder，不改变 Guest 线协议。
 

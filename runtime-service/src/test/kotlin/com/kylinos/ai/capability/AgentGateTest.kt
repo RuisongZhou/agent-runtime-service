@@ -49,7 +49,10 @@ class AgentGateTest {
     private val server = ServerSocket(0, 64, InetAddress.getLoopbackAddress())
     private val opened = mutableListOf<Closeable>()
 
-    private fun openPairings() = Pairings(File(folder.root, "agents.json"), Telemetry { _, _ -> }, resolve = { uid -> signed.takeIf { uid == 10_127 } })
+    private fun openPairings() = Pairings(
+        File(folder.root, "agents.json"), Telemetry { _, _ -> }, resolve = { uid -> signed.takeIf { uid == 10_127 } },
+        serviceFile = File(folder.root, "services.json"),
+    )
 
     @Before
     fun start() {
