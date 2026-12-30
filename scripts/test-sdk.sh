@@ -9,12 +9,12 @@ version=${version#agent-runtime-sdk-}
 version=${version%.zip}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-unzip -q "$(dirname "$archive")/books-example.zip" -d "$work"
-test ! -e "$work/books/maven"
+unzip -q "$(dirname "$archive")/notes-example.zip" -d "$work"
+test ! -e "$work/notes/maven"
 unzip -q "$archive" -d "$work"
 cmp "$root/LICENSE" "$work/LICENSE"
-cmp "$root/LICENSE" "$work/books/LICENSE"
-cmp "$root/THIRD_PARTY_NOTICES" "$work/books/THIRD_PARTY_NOTICES"
+cmp "$root/LICENSE" "$work/notes/LICENSE"
+cmp "$root/THIRD_PARTY_NOTICES" "$work/notes/THIRD_PARTY_NOTICES"
 for module in contract service-sdk client-sdk; do
     base="$work/maven/com/kylinos/ai/capability/$module/$version/$module-$version"
     for suffix in .aar .pom .module -sources.jar; do
@@ -29,6 +29,6 @@ for module in contract service-sdk client-sdk; do
         fi
     fi
 done
-mv "$work/maven" "$work/books/"
-cd "$work/books"
+mv "$work/maven" "$work/notes/"
+cd "$work/notes"
 ./gradlew assembleDebug testDebugUnitTest "$@"

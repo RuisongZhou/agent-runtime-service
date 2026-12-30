@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "query": { "type": "string", "minLength": 1, "maxLength": 100, "description": "要查找的文字，按原文匹配；省略时不过滤" },
+    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "最多返回几条，省略时为 10" }
+  }
+}

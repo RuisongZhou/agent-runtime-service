@@ -17,13 +17,13 @@ val sdkZip = tasks.register<Zip>("sdkZip") {
     from("LICENSE")
 }
 
-tasks.register<Zip>("booksZip") {
-    archiveFileName = "books-example.zip"
+tasks.register<Zip>("notesZip") {
+    archiveFileName = "notes-example.zip"
     destinationDirectory = layout.buildDirectory.dir("distributions")
-    into("books") {
+    into("notes") {
         from("LICENSE", "THIRD_PARTY_NOTICES")
-        from("examples/books") {
-            include(".gitignore", "README.md", "build.gradle.kts", "settings.gradle.kts")
+        from("examples/notes") {
+            include(".gitignore", "README.md", "build.gradle.kts", "settings.gradle.kts", "gradle.properties")
             include("gradlew", "gradlew.bat", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties")
             include("src/**")
             filesMatching("gradlew") { permissions { unix("755") } }
