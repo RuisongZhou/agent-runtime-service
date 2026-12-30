@@ -23,10 +23,11 @@ jobs:
           java-version: '17'
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - run: >-
-          ./gradlew assembleDebug testDebugUnitTest
+          ./gradlew sdkZip assembleDebug testDebugUnitTest
           :testing:fixture-service:testAlphaDebugUnitTest
           :testing:device-tests:assembleDebugAndroidTest
           :runtime-service:checkRuntimeDependencies
+      - run: scripts/test-sdk.sh build/distributions/agent-runtime-sdk-*.zip
   guest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
