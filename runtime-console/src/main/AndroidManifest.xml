@@ -1,8 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="dev.moss.runtime.permission.DIAGNOSTICS" />
-    <uses-permission android:name="dev.moss.runtime.permission.MANAGE_AGENTS" />
+    <uses-permission android:name="com.kylinos.ai.capability.permission.DIAGNOSTICS" />
+    <uses-permission android:name="com.kylinos.ai.capability.permission.MANAGE_AGENTS" />
     <queries>
-        <package android:name="dev.moss.runtime" />
+        <package android:name="com.kylinos.ai.capability" />
         <!-- To name the app in which an agent runs. -->
         <intent>
             <action android:name="android.intent.action.MAIN" />

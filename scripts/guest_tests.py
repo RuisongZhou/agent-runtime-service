@@ -29,7 +29,7 @@ BINARIES = ["guest-bridge", "runtime-cli", "runtime-mcp", "guest-testkit", "host
 ALPINE = "/data/local/ars-alpine"
 WORK = f"{ALPINE}/ars"
 BIN = f"{WORK}/bin"
-RUNTIME = "dev.moss.runtime"
+RUNTIME = "com.kylinos.ai.capability"
 CID = 42
 PORT, COMMAND_PORT = 7100, 7200
 LOCAL = "/data/local/tmp/ars-bridge.sock"
@@ -81,7 +81,7 @@ class Guest:
 
     def start(self):
         self.stop()
-        shell(f"am start-foreground-service -n {RUNTIME}/.android.AgentRuntimeService")
+        shell(f"am start-foreground-service -n {RUNTIME}/.android.RuntimeService")
         self.start_gateway()
         if self.transport == "vm":
             shell(f"PATH=/usr/bin:/bin chroot {ALPINE} /usr/bin/qemu-system-aarch64 -M virt -cpu cortex-a72 -accel tcg,thread=multi "
@@ -100,7 +100,7 @@ class Guest:
         program = " ".join(quote(w) for w in words)
         if self.transport == "vm":
             return ["adb", "shell", f"{BIN}/guest-testkit run vsock:{CID}:{COMMAND_PORT} {program}"]
-        return ["adb", "shell", f"AGENT_RUNTIME_ENDPOINT={self.endpoint} {BIN}/{program}"]
+        return ["adb", "shell", f"RUNTIME_ENDPOINT={self.endpoint} {BIN}/{program}"]
 
     def cli(self, *arguments):
         """Returns the exit code and the printed JSON objects."""
@@ -180,11 +180,11 @@ def install(name):
 
 
 def runtime_dump():
-    return shell(f"dumpsys activity service {RUNTIME}/.android.AgentRuntimeService", check=False)
+    return shell(f"dumpsys activity service {RUNTIME}/.android.RuntimeService", check=False)
 
 
 def invocations(fixture):
-    output = shell(f"content call --uri content://dev.moss.fixture.{fixture}.control --method stats")
+    output = shell(f"content call --uri content://com.example.fixture.{fixture}.control --method stats")
     return int(output.split("invocations=")[1].split(",")[0].split("}")[0])
 
 
@@ -275,7 +275,7 @@ def mcp_cancel_progress_and_keys(guest):
         result = mcp.result(number)
         expect((result["isError"], result["structuredContent"]["error"]["code"]), (True, "CANCELLED"))
 
-        meta = "dev.moss.runtime/idempotencyKey"
+        meta = "com.kylinos.ai.capability/idempotencyKey"
         first = mcp.request("tools/call", {"name": "fixture_alpha__record_put", "arguments": {"text": "x"}})
         again = mcp.request("tools/call", {"name": "fixture_alpha__record_put", "arguments": {"text": "x"}, "_meta": {meta: first["_meta"][meta]}})
         expect(again["structuredContent"]["result"], first["structuredContent"]["result"])
@@ -305,7 +305,7 @@ def transport_loss(guest):
 def runtime_restart(guest):
     """After a Runtime restart the Bridge connects to the new instance by itself."""
     old = guest.cli("info")[1][0]["instanceId"]
-    shell(f"am force-stop {RUNTIME}; am start-foreground-service -n {RUNTIME}/.android.AgentRuntimeService")
+    shell(f"am force-stop {RUNTIME}; am start-foreground-service -n {RUNTIME}/.android.RuntimeService")
 
     def renewed():
         code, lines = guest.cli("info")
@@ -357,10 +357,10 @@ def prepare(options):
 def reset(guest):
     guest.stop()
     for name in ("alpha", "beta", "raw"):
-        shell(f"pm uninstall dev.moss.fixture.{name}", check=False)
+        shell(f"pm uninstall com.example.fixture.{name}", check=False)
     shell(f"pm clear {RUNTIME}")
     # Writes an empty hold record before any Service is installed.
-    shell(f"am start-foreground-service -n {RUNTIME}/.android.AgentRuntimeService")
+    shell(f"am start-foreground-service -n {RUNTIME}/.android.RuntimeService")
     time.sleep(1)
     install("alpha")
     install("beta")

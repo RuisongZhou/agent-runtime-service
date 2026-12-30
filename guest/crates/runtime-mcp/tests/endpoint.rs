@@ -13,12 +13,9 @@ fn received(arguments: &[&str], variable: bool) -> Option<String> {
     let endpoint = format!("tcp:{}", listener.local_addr().unwrap());
     let folder = std::env::temp_dir().join(format!("runtime-mcp-{}", runtime_client::new_id()));
     let mut command = Command::new(env!("CARGO_BIN_EXE_runtime-mcp"));
-    command
-        .args(arguments)
-        .env("HOME", &folder)
-        .env_remove("AGENT_RUNTIME_ENDPOINT");
+    command.args(arguments).env("HOME", &folder).env_remove("RUNTIME_ENDPOINT");
     if variable {
-        command.env("AGENT_RUNTIME_ENDPOINT", &endpoint);
+        command.env("RUNTIME_ENDPOINT", &endpoint);
     } else {
         command.args(["--endpoint", &endpoint]);
     }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Agent Runtime</string>
+    <string name="app_name">Runtime</string>
 
     <!-- SHA-256 of additional certificates whose Services are trusted. Services signed like the
          Runtime are always trusted. A deployment overlays this list. -->

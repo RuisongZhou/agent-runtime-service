@@ -1,7 +1,7 @@
-package dev.moss.example.books
+package com.example.books
 
-import dev.moss.runtime.contract.ErrorCodes
-import dev.moss.runtime.contract.RuntimeResponse
+import com.kylinos.ai.capability.contract.ErrorCodes
+import com.kylinos.ai.capability.contract.RuntimeResponse
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

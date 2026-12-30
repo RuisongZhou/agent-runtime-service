@@ -3,14 +3,14 @@ plugins {
 }
 
 android {
-    namespace = "dev.moss.runtime"
+    namespace = "com.kylinos.ai.capability"
     compileSdk = 36
     defaultConfig {
-        applicationId = "dev.moss.runtime"
+        applicationId = "com.kylinos.ai.capability"
         minSdk = 34
         targetSdk = 36
         versionCode = providers.gradleProperty("runtimeVersionCode").map(String::toInt).getOrElse(16)
-        versionName = "0.7.0"
+        versionName = "0.8.0"
         // Reported to clients and in diagnostics, so tests can prove that the Runtime was not rebuilt.
         val buildId = providers.gradleProperty("runtimeBuildId").orElse("local")
         buildConfigField("String", "BUILD_ID", "\"$versionName+${buildId.get()}\"")

@@ -6,7 +6,7 @@ val avfPayloadDir = providers.gradleProperty("avfPayloadDir")
 
 // Runs against the installed Runtime and the fixture APKs. scripts/device_tests.py prepares both.
 android {
-    namespace = "dev.moss.runtime.devicetests"
+    namespace = "com.kylinos.ai.capability.devicetests"
     compileSdk = 36
     defaultConfig {
         minSdk = 34

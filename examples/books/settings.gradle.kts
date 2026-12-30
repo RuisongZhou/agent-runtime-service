@@ -10,7 +10,7 @@ dependencyResolutionManagement {
     repositories {
         exclusiveContent {
             forRepository { maven(rootDir.resolve("maven")) }
-            filter { includeGroup("agent-runtime-service") }
+            filter { includeGroup("com.kylinos.ai.capability") }
         }
         google()
         mavenCentral()

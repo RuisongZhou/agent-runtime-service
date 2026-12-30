@@ -1,13 +1,13 @@
-package dev.moss.example.books
+package com.example.books
 
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import dev.moss.runtime.client.AgentRuntimeClient
-import dev.moss.runtime.client.ConnectionRefusedException
-import dev.moss.runtime.contract.CallStatus
-import dev.moss.runtime.contract.ErrorCodes
-import dev.moss.runtime.contract.RuntimeResponse
+import com.kylinos.ai.capability.client.RuntimeClient
+import com.kylinos.ai.capability.client.ConnectionRefusedException
+import com.kylinos.ai.capability.contract.CallStatus
+import com.kylinos.ai.capability.contract.ErrorCodes
+import com.kylinos.ai.capability.contract.RuntimeResponse
 import java.time.Duration
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit.SECONDS
@@ -20,14 +20,14 @@ import kotlinx.serialization.json.put
 
 class LookupReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val id = intent.getStringExtra("id") ?: "B01"
+        val bookId = intent.getStringExtra("bookId") ?: "B01"
         val app = context.applicationContext
         val ordered = isOrderedBroadcast
         // 在后台限时等待，把结果交还给发起广播的 adb 命令。
         val pending = goAsync()
         thread(name = "book-lookup") {
             try {
-                val message = lookup(app, id)
+                val message = lookup(app, bookId)
                 if (ordered) pending.resultData = message
             } finally {
                 pending.finish()
@@ -35,20 +35,20 @@ class LookupReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun lookup(app: Context, id: String): String {
-        if (id.length !in 1..16) return "编号长度应为 1 到 16 个字符"
+    private fun lookup(app: Context, bookId: String): String {
+        if (bookId.length !in 1..16) return "编号长度应为 1 到 16 个字符"
         val awaitingAccess = AtomicBoolean(false)
-        val listener = object : AgentRuntimeClient.Listener {
+        val listener = object : RuntimeClient.Listener {
             override fun onAccessPending() = awaitingAccess.set(true)
         }
         return try {
-            AgentRuntimeClient(app, "示例读者", listener).use { client ->
+            RuntimeClient(app, "示例读者", listener).use { client ->
                 client.whenConnected().get(2, SECONDS)
                 val call = client.call(
-                    serviceId = "dev.moss.example.books",
+                    serviceId = "com.example.books",
                     capabilityId = "book.lookup",
                     version = "1.0",
-                    payload = buildJsonObject { put("id", id) },
+                    payload = buildJsonObject { put("bookId", bookId) },
                     timeout = Duration.ofSeconds(2),
                 )
                 formatReply(call.result.get(4, SECONDS))

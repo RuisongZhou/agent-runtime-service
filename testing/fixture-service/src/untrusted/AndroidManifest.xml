@@ -1,15 +1,21 @@
 <!-- An ordinary app that asks for what it cannot get, because the test script signs it with another key. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="dev.moss.runtime.permission.MANAGE_AGENTS" />
+    <uses-permission android:name="com.kylinos.ai.capability.permission.MANAGE_AGENTS" />
     <queries>
-        <package android:name="dev.moss.runtime" />
+        <package android:name="com.kylinos.ai.capability" />
     </queries>
     <application>
+        <service android:name=".ShortNameService" android:exported="true" android:permission="${bindPermission}">
+            <intent-filter>
+                <action android:name="com.kylinos.ai.capability.action.CAPABILITY_SERVICE" />
+            </intent-filter>
+            <meta-data android:name="com.kylinos.ai.capability.descriptor" android:value="capability/short.json" />
+        </service>
         <!-- Lets tests steer the client in this app. -->
         <provider
             android:name=".ClientProvider"
             android:authorities="${applicationId}.client"
             android:exported="true"
-            android:permission="dev.moss.runtime.permission.DIAGNOSTICS" />
+            android:permission="com.kylinos.ai.capability.permission.DIAGNOSTICS" />
     </application>
 </manifest>

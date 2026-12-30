@@ -21,10 +21,10 @@ pub use transport::{Endpoint, Link, Listener, Stream};
 pub const DEFAULT_ENDPOINT: &str = "unix:/run/agent-runtime/bridge.sock";
 
 /// Where the Runtime itself listens for agents that run in other apps of the same device.
-pub const AGENT_ENDPOINT: &str = "unix-abstract:dev.moss.runtime.guest";
+pub const AGENT_ENDPOINT: &str = "unix-abstract:com.kylinos.ai.capability.guest";
 
 /// Environment variable with the endpoint of the Guest Bridge.
-pub const ENDPOINT_VARIABLE: &str = "AGENT_RUNTIME_ENDPOINT";
+pub const ENDPOINT_VARIABLE: &str = "RUNTIME_ENDPOINT";
 
 /// Random identifier for requests, sessions and idempotency keys.
 pub fn new_id() -> String {

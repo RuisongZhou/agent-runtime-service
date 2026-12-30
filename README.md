@@ -1,8 +1,8 @@
-# AgentRuntimeService
+# Runtime
 
 [![CI](https://github.com/RuisongZhou/agent-runtime-service/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RuisongZhou/agent-runtime-service/actions/workflows/ci.yml)
 
-AgentRuntimeService 是 Android 上的能力调用平台，为麒麟100 开发。它让 AI Agent 用同一套接口发现和调用手机上的各种能力，例如搜索记忆、操作界面、拍照。
+Runtime 是 Android 上的能力调用平台，为麒麟100 开发。它让 AI Agent 用同一套接口发现和调用手机上的各种能力，例如搜索记忆、操作界面、拍照。
 
 - **能力提供方**写一个 Android Service，附上一份 JSON 说明。安装后 Runtime 就能发现它。其他开发者可以用自己的证书签名，用户在「Runtime 管理」里允许后即可启用，无需修改或重装平台。
 - **能力调用方**可以是 Android 应用、虚拟机里的 Agent，也可以是其他应用里的 Agent。与平台不同签名的应用和其中的 Agent 须经用户允许。平台负责查找、转发、超时、取消和事件推送。
@@ -20,7 +20,7 @@ flowchart LR
     Tools --> Bridge[guest-bridge]
   end
   subgraph Host[Android 宿主]
-    App[Android 应用] -->|client-sdk| Runtime[AgentRuntimeService]
+    App[Android 应用] -->|client-sdk| Runtime[Runtime]
     Runtime -->|绑定并调用| A[Service A]
     Runtime -->|绑定并调用| B[Service B]
   end
@@ -30,7 +30,7 @@ flowchart LR
 
 | 名词 | 含义 |
 |---|---|
-| Runtime | 本仓库的 AgentRuntimeService，每台设备只有一个 |
+| Runtime | 本仓库的能力调用平台，入口组件为 `RuntimeService` |
 | Service | 提供能力的 Android Service 组件，写在各自的 APK 里 |
 | 能力（capability） | Service 提供的一项功能，用 `serviceId` + `capabilityId` + 版本定位，例如 `demo.greeter` 的 `text.greet` 1.0 |
 | 描述符 | APK 里的 `service.json`，说明有哪些能力、参数格式和能否重试 |
@@ -79,7 +79,7 @@ adb install -r testing/fixture-service/build/outputs/apk/alpha/debug/fixture-ser
 (cd guest && cargo build --release --target aarch64-unknown-linux-musl -p host-gateway)
 
 adb root && adb wait-for-device
-adb shell am start-foreground-service -n dev.moss.runtime/.android.AgentRuntimeService
+adb shell am start-foreground-service -n com.kylinos.ai.capability/.android.RuntimeService
 adb push guest/target/aarch64-unknown-linux-musl/release/host-gateway /data/local/tmp/
 adb shell "nohup /data/local/tmp/host-gateway --listen tcp:127.0.0.1:7100 --guest dev >/dev/null 2>&1 &"
 adb forward tcp:7100 tcp:7100
@@ -89,7 +89,7 @@ adb forward tcp:7100 tcp:7100
 
 ```sh
 (cd guest && cargo build -p runtime-cli)
-export AGENT_RUNTIME_ENDPOINT=tcp:127.0.0.1:7100
+export RUNTIME_ENDPOINT=tcp:127.0.0.1:7100
 alias runtime-cli="'$PWD/guest/target/debug/runtime-cli'"
 
 runtime-cli discover
@@ -111,38 +111,39 @@ adb forward --remove tcp:7100
 
 ## 开发一个 Service
 
-从 [SDK 0.7.0 Release](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.7.0) 下载 `agent-runtime-sdk-0.7.0.zip`、`books-example.zip` 和 `SHA256SUMS`，放在同一个目录。无需 Runtime 或其他 Service 的源码。应用要求 Android 14（API 34）及以上，`compileSdk` 至少为 35。
+从旧版升级请先看 [SDK 0.8.0 迁移说明](docs/SDK迁移.md)。
+
+在 Runtime 仓库根目录执行 `./gradlew sdkZip booksZip` 构建 SDK 0.8.0 和示例。把 `build/distributions/` 中的两个压缩包复制到一个空目录，在该目录执行以下命令。解压后的示例无需 Runtime 源码，要求 Android 14（API 34）及以上，`compileSdk` 至少为 35。
 
 ```sh
-shasum -a 256 -c SHA256SUMS
 unzip books-example.zip
-unzip agent-runtime-sdk-0.7.0.zip 'maven/*' -d books
+unzip agent-runtime-sdk-0.8.0.zip 'maven/*' -d books
 ```
 
-[示例书架](examples/books/README.md) 已配置本地 Maven 仓库，同一个 APK 既提供查书能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `books` 换成工程根目录，按[添加依赖](docs/Service开发指南.md#添加依赖)在 `settings.gradle.kts` 中将 `agent-runtime-service` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
+[示例书架](examples/books/README.md) 已配置本地 Maven 仓库，同一个 APK 既提供查书能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `books` 换成工程根目录，按[添加依赖](docs/Service开发指南.md#添加依赖)在 `settings.gradle.kts` 中将 `com.kylinos.ai.capability` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
 
 完整步骤见 **[Service 开发指南](docs/Service开发指南.md)**，它回答三个问题：
 
 | 问题 | 要点 |
 |---|---|
-| [怎样让 Runtime 发现并使用](docs/Service开发指南.md#一让-runtime-发现并使用) | 继承 `AgentService`，在 Manifest 声明组件，随 APK 附上描述符 `service.json` |
+| [怎样让 Runtime 发现并使用](docs/Service开发指南.md#一让-runtime-发现并使用) | 继承 `CapabilityService`，在 Manifest 声明组件，随 APK 附上描述符 `service.json` |
 | [给 Agent 的接口怎么设计](docs/Service开发指南.md#二给-agent-的接口) | 每项能力会变成一个 MCP 工具，Agent 只靠说明、参数和返回格式使用它 |
 | [给其他 Android 应用的接口怎么设计](docs/Service开发指南.md#三给-android-应用的接口) | 与 Agent 共用同一套能力，经 Runtime 调用，不用另写接口 |
 
 Service 和 Runtime 各自发版，分别覆盖更新，双方不比较发布版本号。Runtime 只检查通信接口 `spiVersion` 的主版本，不同就不启用，并在「Runtime 管理」里说明原因。
 
-设计评审用[设计约束 C1 至 C17](docs/AgentRuntimeService设计.md#45-service-设计约束)。有些问题只在排队、断开、写盘失败或进程被杀时才出现，上线前请对照 [Service 开发自查表](docs/Service开发自查表.md)逐条检查。
+设计评审用[设计约束 C1 至 C17](docs/RuntimeService设计.md#45-service-设计约束)。有些问题只在排队、断开、写盘失败或进程被杀时才出现，上线前请对照 [Service 开发自查表](docs/Service开发自查表.md)逐条检查。
 
 ## 调用能力
 
 ### Android 应用
 
-按[添加依赖](docs/Service开发指南.md#添加依赖)引入 `agent-runtime-service:client-sdk:0.7.0`。同一个应用可以同时使用两个 SDK。
+按[添加依赖](docs/Service开发指南.md#添加依赖)引入 `com.kylinos.ai.capability:client-sdk:0.8.0`。同一个应用可以同时使用两个 SDK。
 
 与 Runtime 同签名的应用和系统特权应用可以直接连接。**其他应用首次连接时会自动提交申请**，用户在「Runtime 管理」里核对应用、勾选服务并允许后，SDK 自动连接。等待、拒绝和撤销的处理见[应用怎么获得授权](docs/Service开发指南.md#应用怎么获得授权)。
 
 ```kotlin
-val client = AgentRuntimeClient(context, "my-app")
+val client = RuntimeClient(context, "my-app")
 // get() 会阻塞到连上为止，不要在主线程调用。需要用户允许时可能等很久
 thread {
     client.whenConnected().get()
@@ -215,7 +216,7 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 
 | 选项 | 作用 |
 |---|---|
-| `--pair` | 以应用内 Agent 身份接入本机 Runtime，受信应用也用此参数，默认连接 `unix-abstract:dev.moss.runtime.guest`。口令会发到这个地址，因此这时不读取环境变量 `AGENT_RUNTIME_ENDPOINT`，只能用 `--endpoint` 改 |
+| `--pair` | 以应用内 Agent 身份接入本机 Runtime，受信应用也用此参数，默认连接 `unix-abstract:com.kylinos.ai.capability.guest`。口令会发到这个地址，因此这时不读取环境变量 `RUNTIME_ENDPOINT`，只能用 `--endpoint` 改 |
 | `--name NAME` | 显示给用户的名称，省略时用 MCP 客户端自报的名称 |
 | `--credential PATH` | 口令文件，默认 `~/.agent-runtime/credential`。首次启动时自动生成，权限 0600，被改动后在下次使用时恢复 |
 
@@ -252,7 +253,7 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 | 2 | 参数错误或无法连接 |
 | 3 | 结果未知，不确定是否已执行 |
 
-连接地址依次取 `--endpoint`、环境变量 `AGENT_RUNTIME_ENDPOINT`、`unix:/run/agent-runtime/bridge.sock`。支持 `unix:路径`、`unix-abstract:名称`、`tcp:主机:端口` 和 `vsock:CID:端口`。`runtime-mcp --pair` 例外，它不读取这个环境变量。
+连接地址依次取 `--endpoint`、环境变量 `RUNTIME_ENDPOINT`、`unix:/run/agent-runtime/bridge.sock`。支持 `unix:路径`、`unix-abstract:名称`、`tcp:主机:端口` 和 `vsock:CID:端口`。`runtime-mcp --pair` 例外，它不读取这个环境变量。
 
 ### MCP
 
@@ -264,7 +265,7 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
     "agent-runtime": {
       "command": "/path/to/runtime-mcp",
       "args": ["--session", "agent-1"],
-      "env": { "AGENT_RUNTIME_ENDPOINT": "tcp:127.0.0.1:7100" }
+      "env": { "RUNTIME_ENDPOINT": "tcp:127.0.0.1:7100" }
     }
   }
 }
@@ -272,7 +273,7 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 
 工具名由 `serviceId` 和 `capabilityId` 组成，例如 `demo_greeter__text_greet`。工具说明包含 Service 和能力的说明、返回格式及补充说明，见 [Agent 实际看到什么](docs/Service接口参考.md#agent-实际看到什么)。每个 Agent 的 `--session` 必须不同。
 
-对声明为 `safe` 的能力，调用方应在首次调用前保存幂等键，通过 `tools/call` 的 `params._meta["dev.moss.runtime/idempotencyKey"]` 传入。遇到结果不明时，保留原会话、项目、参数和幂等键重试。省略时适配器会生成键并在结果的 `_meta` 中返回，丢失整个响应后调用方就无法取回这个键。
+对声明为 `safe` 的能力，调用方应在首次调用前保存幂等键，通过 `tools/call` 的 `params._meta["com.kylinos.ai.capability/idempotencyKey"]` 传入。遇到结果不明时，保留原会话、项目、参数和幂等键重试。省略时适配器会生成键并在结果的 `_meta` 中返回，丢失整个响应后调用方就无法取回这个键。
 
 需要用其他语言接入时，按[协议文档](contract/wire/README.md)实现即可。
 
@@ -324,7 +325,7 @@ Service 也可以返回自己的错误码，平台会原样转发。
 
 ```kotlin
 // 会话：保留 system.ui，直到会话关闭
-private fun openPage(call: AgentCall) {
+private fun openPage(call: CapabilityCall) {
     val lease = call.lease!!
     val session = SessionRef().also {
         it.id = lease.holdId
@@ -333,7 +334,7 @@ private fun openPage(call: AgentCall) {
     call.complete(session = session, hold = HoldState.RESERVED)
 }
 
-private fun closePage(call: AgentCall, id: String) {
+private fun closePage(call: CapabilityCall, id: String) {
     holds.find(id)?.takeIf { it.callerId == call.callerId }?.release()
     call.complete()
 }
@@ -351,6 +352,8 @@ private fun closePage(call: AgentCall, id: String) {
 
 ## 用 Freehands 操作界面
 
+以下示例对应迁移前的 Freehands，需使用已适配新版 SDK 的构建才能连接本版 Runtime。
+
 [Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，它的 Runtime 版提供 `dev.freehands` 服务。获得授权的智能体可以用它读取前台应用的控件，并点击、输入、滚动和打开应用。
 
 1. **接入**：安装与 Runtime 同签名的 Freehands Runtime 版，开启它的无障碍服务，再到「智能体接入」给智能体勾选 Freehands。
@@ -365,7 +368,7 @@ private fun closePage(call: AgentCall, id: String) {
 
 Runtime 按系统应用设计，预装到系统镜像后 `android:persistent` 才会生效。普通安装也能使用。收到开机广播 `BOOT_COMPLETED` 或自身覆盖更新广播 `MY_PACKAGE_REPLACED` 时，Runtime 会请求启动前台服务。首次安装不触发更新广播。强停、后台启动限制和厂商广播策略都可能阻止恢复。
 
-麒麟100 的 GreatWall pd2508 测试固件上，系统日志记录了 `asController` 拦截这两种广播，另有 `com.kylinos.powerful:guard` 强停前台进程。可用 `adb shell dumpsys activity services dev.moss.runtime` 核实 `isForeground=true`，结合 `adb shell dumpsys activity broadcasts` 和 logcat 检查是否投递。「Runtime 管理」不会代为启动 Runtime。
+可用 `adb shell dumpsys activity services com.kylinos.ai.capability` 核实 `isForeground=true`，结合 `adb shell dumpsys activity broadcasts` 和 logcat 检查是否投递。「Runtime 管理」不会代为启动 Runtime。
 
 正式构建的 APK 没有签名，需要用你自己的证书签名：
 
@@ -377,11 +380,11 @@ Runtime 按系统应用设计，预装到系统镜像后 `android:persistent` �
 
 | 角色 | 要求 |
 |---|---|
-| Service | 组件须声明 `dev.moss.runtime.permission.BIND_AGENT_SERVICE`。除自动启用的应用外，由用户在「Runtime 管理」中按包名和签名证书允许 |
-| 调用能力的 Android 应用（同签名或系统特权） | 权限 `dev.moss.runtime.permission.ACCESS_RUNTIME`，可使用全部已启用的服务 |
+| Service | 组件须声明 `com.kylinos.ai.capability.permission.BIND_CAPABILITY_SERVICE`。除自动启用的应用外，由用户在「Runtime 管理」中按包名和签名证书允许 |
+| 调用能力的 Android 应用（同签名或系统特权） | 权限 `com.kylinos.ai.capability.permission.ACCESS_RUNTIME`，可使用全部已启用的服务 |
 | 调用能力的其他 Android 应用 | 不需要权限和签名，由用户在「Runtime 管理」里[逐个允许](#接入管理)，只能使用勾选的服务。部署时可把 [`config.xml`](runtime-service/src/main/res/values/config.xml) 的 `app_access` 设为 `false` 关闭 |
-| 「Runtime 管理」 | 权限 `dev.moss.runtime.permission.DIAGNOSTICS`，需要同签名或系统特权授权；接入管理另需 `dev.moss.runtime.permission.MANAGE_AGENTS`，只授予同签名应用 |
-| 管理虚拟机的系统组件 | 权限 `dev.moss.runtime.permission.MANAGE_GUESTS`，需要签名相同或为系统特权应用 |
+| 「Runtime 管理」 | 权限 `com.kylinos.ai.capability.permission.DIAGNOSTICS`，需要同签名或系统特权授权；接入管理另需 `com.kylinos.ai.capability.permission.MANAGE_AGENTS`，只授予同签名应用 |
+| 管理虚拟机的系统组件 | 权限 `com.kylinos.ai.capability.permission.MANAGE_GUESTS`，需要签名相同或为系统特权应用 |
 | 其他应用里的 Agent | 不需要权限和签名，由用户在「Runtime 管理」里[逐个允许](#其他应用里的-agent) |
 
 与 Runtime 同签名、签名在固定信任列表中或获得调试版动态信任的 Service 自动启用。自动启用仍受用户停用决定和 `serviceId` 归属限制，也不会自动给智能体勾选服务。正式版的固定列表默认为空。若部署时需要固定信任其他发布者，把签名证书的 SHA-256 写入 [`config.xml`](runtime-service/src/main/res/values/config.xml) 的静态列表，然后重新构建 Runtime。
@@ -396,22 +399,22 @@ Runtime 按系统应用设计，预装到系统镜像后 `android:persistent` �
 apksigner verify --print-certs my-service.apk    # 取 certificate SHA-256 digest，不要用公钥摘要
 ```
 
-调试版还会读取 `Settings.Global` 中的 `agent_runtime_trusted_signers`。正式版默认关闭 `dynamic_service_signers`，不读取也不监听这一项。只有具备 `WRITE_SECURE_SETTINGS` 权限的 shell 或系统组件才能修改。信任按证书生效，同一证书签名的所有 Service 都会通过签名检查。
+调试版还会读取 `Settings.Global` 中的 `capability_runtime_trusted_signers`。正式版默认关闭 `dynamic_service_signers`，不读取也不监听这一项。只有具备 `WRITE_SECURE_SETTINGS` 权限的 shell 或系统组件才能修改。信任按证书生效，同一证书签名的所有 Service 都会通过签名检查。
 
 先查看已有设置。每次 `put` 都会替换整个动态列表，多个摘要用英文逗号分隔。下面用 `CERT_A` 和 `CERT_B` 表示已核实的证书摘要，每个摘要为 64 位十六进制数，也可用冒号分隔各字节。格式错误的项会被忽略并记入日志。
 
 ```sh
-adb shell settings get global agent_runtime_trusted_signers
-adb shell settings put global agent_runtime_trusted_signers "$CERT_A,$CERT_B"
-adb shell settings put global agent_runtime_trusted_signers "$CERT_A"  # 仅撤销 B
-adb shell settings delete global agent_runtime_trusted_signers         # 撤销全部动态信任
+adb shell settings get global capability_runtime_trusted_signers
+adb shell settings put global capability_runtime_trusted_signers "$CERT_A,$CERT_B"
+adb shell settings put global capability_runtime_trusted_signers "$CERT_A"  # 仅撤销 B
+adb shell settings delete global capability_runtime_trusted_signers         # 撤销全部动态信任
 ```
 
 设置变化后 Runtime 自动重扫，无需重装或重启。撤销动态信任只影响依靠这项配置启用的 Service。失去准入资格的 Service 会从目录移除并解绑，新调用被拒绝。已发出且尚未收到答复的调用返回 `SERVICE_DISCONNECTED`，执行结果未知。解绑不会终止对方进程。若它仍可能占用 `system.ui`，Runtime 保留未确认的占用，拒绝冲突请求，直到重新启用后核对占用，或确认进程结束后按原有规则释放。
 
 ### 接入虚拟机
 
-管理虚拟机的系统组件负责建立 vsock 连接，再通过 [`IGuestChannels.attach(guestId, channel)`](contract/src/main/aidl/dev/moss/runtime/api/IGuestChannels.aidl) 交给 Runtime。虚拟机运行期间要保持绑定。Runtime 不创建虚拟机，也不自己打开 vsock。
+管理虚拟机的系统组件负责建立 vsock 连接，再通过 [`IGuestChannels.attach(guestId, channel)`](contract/src/main/aidl/com/kylinos/ai/capability/api/IGuestChannels.aidl) 交给 Runtime。虚拟机运行期间要保持绑定。Runtime 不创建虚拟机，也不自己打开 vsock。
 
 在禁止启动子进程的 Microdroid 载荷中，可把 `runtime-mcp` 作为 Rust 库链接进载荷。每个会话用一个独立线程运行 `runtime_mcp::serve(input, output, endpoint, context, timeout)`，传入两条单向管道的读端和写端、Bridge 地址、含会话和项目 ID 的 `Context` 及调用超时。请求和响应均为每行一条 JSON-RPC 消息，与命令行的标准输入输出共用实现。关闭输入结束会话，已派发的请求仍可完成。
 
@@ -429,7 +432,7 @@ adb shell settings delete global agent_runtime_trusted_signers         # 撤销�
 | 每个 Service 同时进行的调用 | 32 |
 | 单次调用时长 | 10 分钟 |
 
-更大的数据请传引用，不要放进请求里。完整配置见 [`RuntimeConfig`](runtime-service/src/main/kotlin/dev/moss/runtime/RuntimeConfig.kt) 和 [`ContractLimits`](contract/src/main/kotlin/dev/moss/runtime/contract/ContractNames.kt)。
+更大的数据请传引用，不要放进请求里。完整配置见 [`RuntimeConfig`](runtime-service/src/main/kotlin/com/kylinos/ai/capability/RuntimeConfig.kt) 和 [`ContractLimits`](contract/src/main/kotlin/com/kylinos/ai/capability/contract/ContractNames.kt)。
 
 ## Runtime 管理
 
@@ -441,7 +444,7 @@ adb shell settings delete global agent_runtime_trusted_signers         # 撤销�
 ./gradlew :runtime-service:assembleDebug :runtime-console:assembleDebug
 adb install -r runtime-service/build/outputs/apk/debug/runtime-service-debug.apk
 adb install -r runtime-console/build/outputs/apk/debug/runtime-console-debug.apk
-adb shell am start -n dev.moss.runtime.console/.ConsoleActivity
+adb shell am start -n com.kylinos.ai.capability.console/.ConsoleActivity
 ```
 
 只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=7` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=15` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建并按上表签名授权。
@@ -465,6 +468,8 @@ adb shell am start -n dev.moss.runtime.console/.ConsoleActivity
 | 卸载 | 保留允许或停用记录及勾选。用原包名、原证书装回后恢复原状态 |
 | 移除记录 | 清除允许记录和所有智能体对该应用的勾选，释放它占用的 `serviceId`。符合自动启用条件的应用仍可自动启用，智能体需要重新勾选 |
 | 更换签名证书（含密钥轮换） | 原勾选作废。重新允许同包名的新签名后可接替原服务，无需先移除旧记录 |
+
+**“短标识仅限可信签名的应用”** 表示 `serviceId` 不带点，且应用未使用 Runtime 的签名或配置的可信证书。第三方请用域名倒写，如 `com.example.books`。允许应用不能解除该限制。撤销签名信任会释放该证书的短标识，不会转移智能体授权。
 
 **“标识已被占用”** 表示已有服务先启用了同一 `serviceId`。原服务不受影响，停用或卸载也不会让出这个标识。换包名后即使用同一证书，也不能继承原来的勾选。若确实要换用另一个包，先移除原应用的记录，再为新服务重新勾选智能体。只改显示名称不影响勾选。
 
@@ -502,13 +507,13 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 
 首次升级时，Runtime 先登记已启用且与自身同签名的服务。在这些服务中，只有 `serviceId` 唯一的才保留原勾选。升级时未安装或无法确定归属的服务要重新勾选。Runtime 可读取无版本和 v1 至 v3 的智能体记录，保存为 `agents.json` v4 后，旧 Runtime 无法识别，不支持降级。
 
-界面通过 [IAgentAccess](contract/src/main/aidl/dev/moss/runtime/api/IAgentAccess.aidl) 读取快照和提交决定，绑定的组件是 `dev.moss.runtime/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。智能体授权和撤销记录保存在 Runtime 的私有目录，重启和更新后仍然有效。恢复只在保存成功后生效。`agents.json` 损坏或版本无法识别时，按全部未授权处理，需要重新配对。快照里的 `unsaved` 表示有撤销还没有写入存储。详见[管理接口和存储规则](docs/AgentRuntimeService设计.md#192-管理接口)。
+界面通过 [IAgentAccess](contract/src/main/aidl/com/kylinos/ai/capability/api/IAgentAccess.aidl) 读取快照和提交决定，绑定的组件是 `com.kylinos.ai.capability/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。智能体授权和撤销记录保存在 Runtime 的私有目录，重启和更新后仍然有效。恢复只在保存成功后生效。`agents.json` 损坏或版本无法识别时，按全部未授权处理，需要重新配对。快照里的 `unsaved` 表示有撤销还没有写入存储。详见[管理接口和存储规则](docs/RuntimeService设计.md#192-管理接口)。
 
 ### 诊断接口与兼容性
 
-界面显式绑定 `dev.moss.runtime/.android.RuntimeDiagnosticsService`，**不使用 `BIND_AUTO_CREATE`**。Runtime 初始化核心后自行在进程内绑定这个组件。组件和每次 Binder 调用均检查诊断权限。读取不发起业务连接、不刷新目录、不探测健康，也不会启动未运行的 Runtime。未安装、未运行、断连、无权限和版本不兼容分别提示，窗口可见时自动重试。
+界面显式绑定 `com.kylinos.ai.capability/.android.RuntimeDiagnosticsService`，**不使用 `BIND_AUTO_CREATE`**。Runtime 初始化核心后自行在进程内绑定这个组件。组件和每次 Binder 调用均检查诊断权限。读取不发起业务连接、不刷新目录、不探测健康，也不会启动未运行的 Runtime。未安装、未运行、断连、无权限和版本不兼容分别提示，窗口可见时自动重试。
 
-独立的 [IRuntimeDiagnostics](contract/src/main/aidl/dev/moss/runtime/api/IRuntimeDiagnostics.aidl) 提供 `getSnapshot(1)`，返回 JSON 字符串，不支持的版本返回 `null`。版本 1 要求 `schemaVersion` 和 `instanceId`，允许增加可选字段，读取端忽略未知字段。破坏性变更需新增版本并保留原版本实现。旧 Runtime 缺少该组件时显示不兼容，不回退到业务接口。
+独立的 [IRuntimeDiagnostics](contract/src/main/aidl/com/kylinos/ai/capability/api/IRuntimeDiagnostics.aidl) 提供 `getSnapshot(1)`，返回 JSON 字符串，不支持的版本返回 `null`。版本 1 要求 `schemaVersion` 和 `instanceId`，允许增加可选字段，读取端忽略未知字段。破坏性变更需新增版本并保留原版本实现。旧 Runtime 缺少该组件时显示不兼容，不回退到业务接口。
 
 快照中的 `services`、`issues`、`calls`、`systemUi`、`guests` 和 `events` 分别从内存读取。各部分可能相差一个状态变化。数组超出 Binder 预算时按整条省略，用同名加 `Omitted` 的字段给出省略数。接口不包含请求和结果正文、会话内容、幂等键或异常堆栈。此接口只用于 Android Binder，不改变 Guest 线协议。
 
@@ -517,15 +522,15 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 先看 Runtime 的诊断信息，其中列出了已发现的 Service、被拒绝的 Service 及原因，以及最近的事件：
 
 ```sh
-adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
+adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeService
 ```
 
 | 现象 | 检查 |
 |---|---|
-| Service 没有出现在 `discover` 里 | 先在「Runtime 管理」检查应用是否待允许、已停用或提示“标识已被占用”，再核对智能体勾选。诊断信息中的 `isolated` 还会列出描述符错误、SPI 主版本不兼容、缺少 `BIND_AGENT_SERVICE` 权限等原因 |
+| Service 没有出现在 `discover` 里 | 先在「Runtime 管理」检查应用是否待允许、已停用或提示“标识已被占用”，再核对智能体勾选。诊断信息中的 `isolated` 还会列出描述符错误、SPI 主版本不兼容、缺少 `BIND_CAPABILITY_SERVICE` 权限等原因 |
 | 刚装好就调用，返回 `CAPABILITY_UNAVAILABLE` | 能力列表还没更新。等收到目录变更通知，或执行 `runtime-cli discover --refresh` 后再试 |
 | 应用一直没有连上 | 在「Runtime 管理」里检查有没有它的申请。看 `onAccessPending` 和 `onRefused` 收到了哪个，按[授权状态](docs/Service接口参考.md#应用的授权状态)处理。使用共享 UID 或多个签名证书的应用无法接入 |
-| `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `AGENT_RUNTIME_ENDPOINT` 是否正确 |
+| `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `RUNTIME_ENDPOINT` 是否正确 |
 | Agent 一直连不上 Runtime | 确认 Runtime 正在运行，而且是开放了 `guest_gateway_socket` 的调试版 |
 | Agent 提示系统策略禁止连接 | SELinux 拒绝了应用之间的连接，`adb shell dmesg` 里有 `denied { connectto }`。需要在系统策略里放行 |
 | Agent 提示口令不被接受 | 口令文件是从另一个应用复制来的。删除后重新申请 |
@@ -547,7 +552,7 @@ adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
 
 ```sh
 ./gradlew sdkZip booksZip
-scripts/test-sdk.sh build/distributions/agent-runtime-sdk-0.7.0.zip
+scripts/test-sdk.sh build/distributions/agent-runtime-sdk-0.8.0.zip
 ```
 
 脚本把同目录的两个 ZIP 解压到临时目录，检查许可证和 POM，只从解压的仓库解析三个构件，编译示例 APK 并运行单测。Gradle、插件和第三方依赖已缓存时，可在脚本命令末尾加 `--offline`。
@@ -610,7 +615,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 更多资料：
 
 - [模块边界](docs/模块边界.md)
-- [设计文档](docs/AgentRuntimeService设计.md)
+- [设计文档](docs/RuntimeService设计.md)
 - [Service 开发指南](docs/Service开发指南.md)
 - [Service 接口参考](docs/Service接口参考.md)
 - [Service 开发自查表](docs/Service开发自查表.md)

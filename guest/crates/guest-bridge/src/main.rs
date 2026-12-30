@@ -4,7 +4,7 @@ use guest_bridge::{Bridge, Config, log};
 use runtime_client::{DEFAULT_ENDPOINT, Endpoint};
 
 const USAGE: &str = "\
-Connects clients inside this guest to the AgentRuntimeService on the host.
+Connects clients inside this guest to the RuntimeService on the host.
 
 usage: guest-bridge (--connect ENDPOINT | --accept ENDPOINT) [--listen ENDPOINT]
 

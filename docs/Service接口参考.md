@@ -2,16 +2,22 @@
 
 本文供开发 Service 时查阅，第一次接入请先看[开发指南](Service开发指南.md)。
 
+## 命名规则
+
+自有服务的 `serviceId` 用短词，如 `memory`、`phone`、`personal`；第三方用域名倒写，如 `com.example.books`。不含点的短名要求与 Runtime 同签名或证书已配置为可信。手动允许应用不改变签名信任。
+
+能力 `id` 用动词，需要区分对象时用「对象.动词」，如 `book.lookup`，不重复服务名。业务参数用完整单词和小驼峰，编号以 `Id` 结尾，如 `bookId`；固定选项使用有含义的词，不使用数字代号。协议字段名不变。
+
 ## 描述符字段
 
-描述符是 `assets` 下的 JSON 文件，由 Manifest 里的 `dev.moss.runtime.descriptor` 指定。
+描述符是 `assets` 下的 JSON 文件，由 Manifest 里的 `com.kylinos.ai.capability.descriptor` 指定。
 
 ### Service
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `descriptorVersion`、`spiVersion` | 是 | 目前都是 `1.0` |
-| `serviceId` | 是 | 全局标识，建议以自己的域名倒序开头。发布后不要改 |
+| `descriptorVersion`、`spiVersion` | 是 | 分别为 `1.0`、`2.0` |
+| `serviceId` | 是 | 全局标识，第三方用域名倒写。发布后不要改 |
 | `serviceVersion` | 是 | 你的发布版本，只用于显示和诊断 |
 | `name` | 是 | 用户和 Agent 都会看到 |
 | `description` | 否 | 会附在这个 Service 的每个工具说明里，只写各项能力都需要知道的内容 |
@@ -21,7 +27,7 @@
 
 | 字段 | 取值 | 说明 |
 |---|---|---|
-| `id`、`version` | 如 `note.search`、`1.0` | 必填。版本为 `主版本.次版本`。请求 1.0 时，Runtime 可以使用 1.3 |
+| `id`、`version` | 如 `search`、`1.0` | 必填。版本为 `主版本.次版本`。请求 1.0 时，Runtime 可以使用 1.3 |
 | `name` | 文本 | 必填 |
 | `description` | 文本 | 可省略，但 Agent 主要靠它选择工具，应当写 |
 | `encoding` | `application/json` | 必填，目前只支持这一种 |
@@ -77,7 +83,7 @@ thread {
 
 订阅事件在 MCP 中以日志通知送达，许多 Agent 不会处理。重要状态要另外提供可以主动读取的能力。
 
-所有方式的完整例子见 [`FixtureService`](../testing/fixture-service/src/main/kotlin/dev/moss/fixture/FixtureService.kt)。不用 SDK 时可以直接实现 `IAgentService`，参考 [`RawService`](../testing/fixture-service/src/main/kotlin/dev/moss/fixture/RawService.kt)，并自行完成[自查表末尾](Service开发自查表.md#runtime-和-sdk-已经负责的部分)列出的 SDK 职责。
+所有方式的完整例子见 [`FixtureService`](../testing/fixture-service/src/main/kotlin/com/example/fixture/FixtureService.kt)。不用 SDK 时可以直接实现 `ICapabilityService`，参考 [`RawService`](../testing/fixture-service/src/main/kotlin/com/example/fixture/RawService.kt)，并自行完成[自查表末尾](Service开发自查表.md#runtime-和-sdk-已经负责的部分)列出的 SDK 职责。
 
 ## Agent 实际看到什么
 
@@ -85,7 +91,7 @@ thread {
 
 | 描述符 | 变成 |
 |---|---|
-| `serviceId` 和能力 `id` | 工具名，如 `com_example_notes__note_search`。字母、数字、`_` 和 `-` 以外的字符换成 `_`，最长 60 个字符 |
+| `serviceId` 和能力 `id` | 工具名，如 `com_example_notes__search`。字母、数字、`_` 和 `-` 以外的字符换成 `_`，最长 60 个字符 |
 | 能力 `name` | 工具标题。没写 `description` 时也用作说明 |
 | Service `name` 和能力 `description` | 说明的开头 |
 | Service `description` | 附在每个工具的说明里 |
@@ -104,12 +110,13 @@ Agent 收到的是完整回执，你返回的内容在 `result.data` 里。
 「Runtime 管理」会显示这些代码，也可以用命令查看，`isolated` 开头的行就是没有通过的项：
 
 ```sh
-adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
+adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeService
 ```
 
 | 代码 | 常见原因 |
 |---|---|
-| `PERMISSION_MISMATCH` | 组件没有导出，或没有声明 `BIND_AGENT_SERVICE` |
+| `RESERVED_SERVICE_ID` | 短标识需要可信签名。第三方改用域名倒写的 `serviceId` |
+| `PERMISSION_MISMATCH` | 组件没有导出，或没有声明 `BIND_CAPABILITY_SERVICE` |
 | `INVALID_DESCRIPTOR` | `meta-data` 缺失，JSON 或 Schema 有错，字段取值不认识 |
 | `UNSUPPORTED_SPI` | `spiVersion` 主版本与 Runtime 不同 |
 | `DUPLICATE_SERVICE_ID` | 别的应用先启用了同一个 `serviceId` |

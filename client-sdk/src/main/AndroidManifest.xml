@@ -1,11 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="dev.moss.runtime.permission.ACCESS_RUNTIME" />
+    <uses-permission android:name="com.kylinos.ai.capability.permission.ACCESS_RUNTIME" />
     <queries>
         <intent>
-            <action android:name="dev.moss.runtime.action.AGENT_RUNTIME" />
+            <action android:name="com.kylinos.ai.capability.action.RUNTIME" />
         </intent>
         <intent>
-            <action android:name="dev.moss.runtime.action.APP_RUNTIME" />
+            <action android:name="com.kylinos.ai.capability.action.APP_RUNTIME" />
         </intent>
     </queries>
 </manifest>

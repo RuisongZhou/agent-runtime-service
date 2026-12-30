@@ -18,7 +18,7 @@ usage: runtime-cli [--endpoint ENDPOINT] COMMAND
   watch    print catalog notices until interrupted
   info     print what the Runtime reported on connection
 
-The endpoint defaults to $AGENT_RUNTIME_ENDPOINT, then unix:/run/agent-runtime/bridge.sock.
+The endpoint defaults to $RUNTIME_ENDPOINT, then unix:/run/agent-runtime/bridge.sock.
 Exit status: 0 ok or accepted, 1 error, 2 usage or connection problem, 3 result unknown.
 ";
 
