@@ -1,7 +1,7 @@
 Gradle Wrapper (https://github.com/gradle/gradle)
 
 The gradlew and gradlew.bat scripts and gradle/wrapper/gradle-wrapper.jar
-in the repository root and in the books example are from Gradle, licensed
+in the repository root and in the notes example are from Gradle, licensed
 under the Apache License, Version 2.0 (see LICENSE). The scripts retain
 their copyright notices and the JARs contain META-INF/LICENSE.
 

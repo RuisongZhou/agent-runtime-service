@@ -28,7 +28,7 @@ flowchart LR
     C --> B[Guest Bridge]
   end
   subgraph Host[Android 宿主]
-    A[Android 应用 / 系统组件] <-->|调用与事件| R[RuntimeService]
+    A["Android APP（含其他 Service）/ 系统组件"] <-->|调用与事件| R[RuntimeService]
     D[已安装 Service 的能力声明] -->|安装后发现| R
     R <-->|ICapabilityService| M[MemoryService]
     R <-->|ICapabilityService| S[FusionSearch]

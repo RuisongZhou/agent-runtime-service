@@ -20,7 +20,7 @@ flowchart LR
     Tools --> Bridge[guest-bridge]
   end
   subgraph Host[Android 宿主]
-    App[Android 应用] -->|client-sdk| Runtime[Runtime]
+    App["Android APP（含其他 Service）"] -->|client-sdk| Runtime[Runtime]
     Runtime -->|绑定并调用| A[Service A]
     Runtime -->|绑定并调用| B[Service B]
   end
@@ -111,25 +111,24 @@ adb forward --remove tcp:7100
 
 ## 开发一个 Service
 
-从 [Agent Runtime SDK 0.8.0](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.8.0) 下载 `agent-runtime-sdk-0.8.0.zip`、`books-example.zip` 和 `SHA256SUMS`，放在同一个空目录。先校验两个压缩包，再解压。示例无需 Runtime 源码，要求 Android 14（API 34）及以上，`compileSdk` 至少为 35。
+在 Runtime 仓库根目录执行 `./gradlew sdkZip notesZip`，把 `build/distributions/` 下的两个压缩包放在同一个空目录再解压。解压出的示例无需 Runtime 源码，要求 Android 14（API 34）及以上，`compileSdk` 至少为 35。
 
 ```sh
-shasum -a 256 -c SHA256SUMS
-unzip books-example.zip
-unzip agent-runtime-sdk-0.8.0.zip 'maven/*' -d books
+unzip notes-example.zip
+unzip agent-runtime-sdk-0.8.0.zip 'maven/*' -d notes
 ```
 
-也可以在 Runtime 仓库根目录执行 `./gradlew sdkZip booksZip`，直接使用 `build/distributions/` 下的两个压缩包。自行构建时跳过上述校验命令。
+只需要 SDK 时，可从 [Agent Runtime SDK 0.8.0](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.8.0) 下载。该版本的发布附件里是旧的书架示例，记事本示例需要按上面的方式从源码打包。
 
-[示例书架](examples/books/README.md) 已配置本地 Maven 仓库，同一个 APK 既提供查书能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `books` 换成工程根目录，按[添加依赖](docs/Service开发指南.md#添加依赖)在 `settings.gradle.kts` 中将 `com.kylinos.ai.capability` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
+[示例记事本](examples/notes/README.md) 已配置本地 Maven 仓库，同一个 APK 有记事界面，提供记事能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `notes` 换成工程根目录，按[添加依赖](docs/Service开发指南.md#添加依赖)在 `settings.gradle.kts` 中将 `com.kylinos.ai.capability` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
 
-完整步骤见 **[Service 开发指南](docs/Service开发指南.md)**，它回答三个问题：
+完整步骤见 **[Service 开发指南](docs/Service开发指南.md)**，开头有目录。常用章节：
 
-| 问题 | 要点 |
+| 章节 | 要点 |
 |---|---|
-| [怎样让 Runtime 发现并使用](docs/Service开发指南.md#一让-runtime-发现并使用) | 继承 `CapabilityService`，在 Manifest 声明组件，随 APK 附上描述符 `service.json` |
-| [给 Agent 的接口怎么设计](docs/Service开发指南.md#二给-agent-的接口) | 每项能力会变成一个 MCP 工具，Agent 只靠说明、参数和返回格式使用它 |
-| [给其他 Android 应用的接口怎么设计](docs/Service开发指南.md#三给-android-应用的接口) | 与 Agent 共用同一套能力，经 Runtime 调用，不用另写接口 |
+| [设计能力](docs/Service开发指南.md#二设计能力) | 每项能力会变成一个 MCP 工具，Agent 只靠说明、参数和返回格式使用它 |
+| [编写代码](docs/Service开发指南.md#三编写代码) | 继承 `CapabilityService`，在 Manifest 声明组件，随 APK 附上描述符 `service.json` |
+| [调用能力](docs/Service开发指南.md#五调用能力) | 其他 Android 应用与 Agent 共用同一套能力，经 Runtime 调用，不用另写接口 |
 
 Service 和 Runtime 各自发版，分别覆盖更新，双方不比较发布版本号。Runtime 只检查通信接口 `spiVersion` 的主版本，不同就不启用，并在「Runtime 管理」里说明原因。
 
@@ -468,7 +467,7 @@ adb shell am start -n com.kylinos.ai.capability.console/.ConsoleActivity
 | 移除记录 | 清除允许记录和所有智能体对该应用的勾选，释放它占用的 `serviceId`。符合自动启用条件的应用仍可自动启用，智能体需要重新勾选 |
 | 更换签名证书（含密钥轮换） | 原勾选作废。重新允许同包名的新签名后可接替原服务，无需先移除旧记录 |
 
-**“短标识仅限可信签名的应用”** 表示 `serviceId` 不带点，且应用未使用 Runtime 的签名或配置的可信证书。第三方请用域名倒写，如 `com.example.books`。允许应用不能解除该限制。撤销签名信任会释放该证书的短标识，不会转移智能体授权。
+**“短标识仅限可信签名的应用”** 表示 `serviceId` 不带点，且应用未使用 Runtime 的签名或配置的可信证书。第三方请用域名倒写，如 `com.example.notes`。允许应用不能解除该限制。撤销签名信任会释放该证书的短标识，不会转移智能体授权。
 
 **“标识已被占用”** 表示已有服务先启用了同一 `serviceId`。原服务不受影响，停用或卸载也不会让出这个标识。换包名后即使用同一证书，也不能继承原来的勾选。若确实要换用另一个包，先移除原应用的记录，再为新服务重新勾选智能体。只改显示名称不影响勾选。
 
@@ -546,7 +545,7 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 准备 JDK 17、Android SDK 35 和 build-tools 34。示例工程自带 Gradle 8.11.1 Wrapper：
 
 ```sh
-./gradlew sdkZip booksZip
+./gradlew sdkZip notesZip
 scripts/test-sdk.sh build/distributions/agent-runtime-sdk-0.8.0.zip
 ```
 
@@ -597,7 +596,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 | `contract/` | 各方共用的接口、数据格式和协议 |
 | `service-sdk/` | 开发 Service 用的 SDK |
 | `client-sdk/` | Android 应用调用能力用的 SDK |
-| `examples/books/` | 可单独构建的书目查询示例，使用离线 Maven 包 |
+| `examples/notes/` | 可单独构建的记事本示例，使用离线 Maven 包 |
 | `runtime-service/` | Runtime 本体 |
 | `runtime-console/` | 独立的「Runtime 管理」应用，仅依赖共享契约 |
 | `guest/crates/` | 虚拟机和其他应用里的 Agent 使用的 Rust 程序：`guest-bridge`、`runtime-cli`、`runtime-mcp`、`runtime-client`，以及开发用的 `host-gateway` |
