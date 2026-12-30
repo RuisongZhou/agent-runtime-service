@@ -111,8 +111,6 @@ adb forward --remove tcp:7100
 
 ## 开发一个 Service
 
-从旧版升级请先看 [SDK 0.8.0 迁移说明](docs/SDK迁移.md)。
-
 从 [Agent Runtime SDK 0.8.0](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.8.0) 下载 `agent-runtime-sdk-0.8.0.zip`、`books-example.zip` 和 `SHA256SUMS`，放在同一个空目录。先校验两个压缩包，再解压。示例无需 Runtime 源码，要求 Android 14（API 34）及以上，`compileSdk` 至少为 35。
 
 ```sh
