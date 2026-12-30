@@ -17,7 +17,7 @@ internal class ServiceApprovals(
     private val agents: Pairings?,
     telemetry: Telemetry,
 ) {
-    private val store = ServiceRecords(agents?.serviceFile, agents?.hasOwnerRecord == true, telemetry)
+    private val store = ServiceRecords(agents?.serviceFile, agents?.hasStoredRecord == true, telemetry)
     private var offered = emptyList<CatalogEntry>()
     private var error: String? = null
     private var routed = emptyMap<String, CatalogEntry>()
@@ -34,7 +34,6 @@ internal class ServiceApprovals(
     fun reservations() = store.records.owners()
 
     fun check(decision: Decision): String? {
-        if (agents?.hasOwnerRecord == false) return "failed"
         val (action, owner, uid, selected) = decision
         val record = store.records[owner.packageName]
         val current = offered.filter { it.owner == owner }
@@ -115,13 +114,14 @@ internal class ServiceApprovals(
         val eligible = owners.filterValues { next.getValue(it.packageName).approval != Approval.REPLACED }
         fun reconcile(map: Map<String, AppIdentity>) = agents == null || agents.reconcileOwners(map) == Pairings.Outcome.DONE
         val saved = when {
-            agents != null && !agents.hasOwnerRecord -> migrate(entries, next, eligible, agents)
+            store.damaged && decision == null -> true
+            store.damaged && !reconcile(emptyMap()) -> false
             removed != null && !reconcile(eligible.filterValues { it != removed }) -> false
             else -> reconcile(eligible) && store.save(next)
         }
         if (!saved) {
             problem = "failed"
-            if (agents?.hasOwnerRecord == true) reconcile(store.records.filterValues { it.approval != Approval.REPLACED }.owners())
+            reconcile(store.records.filterValues { it.approval != Approval.REPLACED }.owners())
         }
         val accepted = sortedMapOf<String, CatalogEntry>()
         for (entry in entries) {
@@ -144,22 +144,6 @@ internal class ServiceApprovals(
         routed = accepted
         error = problem
         return if (saved) "done" else "failed"
-    }
-
-    private fun migrate(
-        entries: List<CatalogEntry>,
-        next: Map<String, ServiceRecord>,
-        eligible: Map<String, AppIdentity>,
-        policy: Pairings,
-    ): Boolean {
-        if (!store.initialized) {
-            val legacy = entries.filter { it.trust == ServiceTrust.SAME_SIGNER }.groupBy { it.serviceId }
-                .filter { (id, group) -> group.size == 1 && group.single().owner == eligible[id] }.keys
-            if (!store.save(next, legacy)) return false
-        }
-        val frozen = reservations().filterKeys { it in store.migrationIds }
-        if (policy.reconcileOwners(eligible, frozen) != Pairings.Outcome.DONE) return false
-        return store.save(next) || next == store.records
     }
 
     fun entries() = routed

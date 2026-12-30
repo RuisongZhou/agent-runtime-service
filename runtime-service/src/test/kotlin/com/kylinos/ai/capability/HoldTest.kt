@@ -4,6 +4,8 @@ import android.os.DeadObjectException
 import com.kylinos.ai.capability.binding.ServiceProcesses
 import com.kylinos.ai.capability.catalog.ServiceApprovals
 import com.kylinos.ai.capability.catalog.ServiceTrust
+import com.kylinos.ai.capability.contract.BoundedJson
+import com.kylinos.ai.capability.contract.sha256
 import com.kylinos.ai.capability.catalog.owner
 import com.kylinos.ai.capability.contract.HoldState
 import com.kylinos.ai.capability.observe.Telemetry
@@ -20,6 +22,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -406,45 +413,18 @@ class HoldTest {
     }
 
     @Test
-    fun aLegacyRecordOnlyAcceptsTheOriginalPackageSignedByTheRuntime() {
+    fun missingSignerMakesTheHoldRecordIncomplete() {
         val file = folder.root.resolve("holds.json")
-        val legacy = stored(first).copy(signerDigest = null)
-        FileHoldStore(file, "boot").save(listOf(legacy), complete = true)
-        assertFalse(file.readText().contains("signerDigest"))
-        val registry = HoldRegistry(FileHoldStore(file, "boot"), telemetry)
-        val entry = first.entry()
-        for (other in listOf(entry.copy(trust = ServiceTrust.USER), entry.copy(trust = ServiceTrust.CONFIGURED),
-            entry.copy(identity = entry.identity.copy(packageName = "other.app")))) {
-            assertEquals(legacy.owner, registry.pinLegacy(legacy.owner, other))
-            registry.applySnapshot(other, 1, readySnapshot(), registry.beginCheck())
-            assertFalse(registry.onReleased(legacy.holdId, other))
-            assertEquals(listOf(legacy), registry.holds())
-        }
-        val blocker = folder.root.resolve("holds.json.tmp")
-        assertTrue(blocker.mkdir())
-        assertEquals(legacy.owner, registry.pinLegacy(legacy.owner, entry))
-        assertEquals(listOf(legacy), registry.holds())
-        assertTrue(blocker.delete())
-        assertEquals(HoldOwner(entry), registry.pinLegacy(legacy.owner, entry))
-        assertEquals(listOf(stored(first)), FileHoldStore(file, "boot").initial.holds)
-        registry.applySnapshot(entry, 2, readySnapshot(), registry.beginCheck())
-        assertTrue(registry.holds().isEmpty())
-    }
-
-    @Test
-    fun aLegacyRecordDoesNotCauseABindToAConfiguredSigner() {
-        first.trust = ServiceTrust.CONFIGURED
-        val legacy = stored(first).copy(signerDigest = null)
-        Harness(first, store = MemoryHoldStore(listOf(legacy))).use { harness ->
-            eventually("no verified signer for the legacy hold") { harness.core.dump().contains("suspended first") }
-            assertEquals(0, first.binds.get())
-            assertEquals(listOf(legacy), harness.store.saved)
-        }
-        first.trust = ServiceTrust.SAME_SIGNER
-        Harness(first, store = MemoryHoldStore(listOf(legacy))).use { harness ->
-            eventually("the Runtime-signed Service confirmed the release") { harness.store.saved.isEmpty() }
-            assertEquals(1, first.binds.get())
-        }
+        FileHoldStore(file, "boot").save(listOf(stored(first)), complete = true)
+        val body = BoundedJson.parseObject(file.readBytes()).getValue("record").jsonObject
+        val unsigned = JsonObject(body.getValue("holds").jsonArray.single().jsonObject - "signerDigest")
+        val invalid = JsonObject(body + ("holds" to JsonArray(listOf(unsigned))))
+        val encoded = JsonObject(mapOf("record" to invalid, "sha256" to JsonPrimitive(sha256(BoundedJson.canonical(invalid)))))
+        file.writeText(encoded.toString())
+        val initial = FileHoldStore(file, "boot").initial
+        assertTrue(initial.lost)
+        assertTrue(initial.holds.isEmpty())
+        assertEquals(encoded.toString(), file.readText())
     }
 
     @Test

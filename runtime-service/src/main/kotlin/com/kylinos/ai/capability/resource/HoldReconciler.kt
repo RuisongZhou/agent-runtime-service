@@ -86,12 +86,8 @@ class HoldReconciler(
         }
     }
 
-    private fun start(target: HoldOwner) {
-        val owner = if (target.signerDigest == null) {
-            bindingOf(target.serviceId)?.let { registry.pinLegacy(target, it.entry) } ?: target
-        } else target
+    private fun start(owner: HoldOwner) {
         synchronized(lock) {
-            if (owner != target) suspended.remove(target)
             if (owner in running) return
             running[owner] = Check()
         }

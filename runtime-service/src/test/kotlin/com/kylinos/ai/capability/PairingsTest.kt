@@ -14,7 +14,6 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import kotlin.concurrent.thread
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -49,7 +48,11 @@ class PairingsTest {
     private var time = 0L
 
     private val file: File get() = File(folder.root, "agents.json")
-    private fun open(target: File = file) = Pairings(target, telemetry, { time }, saveRetryMillis = 50)
+    private fun Pairings.withServices(ids: Set<String> = installed) = apply {
+        reconcileOwners(ids.associateWith { AppIdentity("pkg.$it", sha256("signer:$it")) })
+    }
+
+    private fun open(target: File = file) = Pairings(target, telemetry, { time }, saveRetryMillis = 50).withServices()
 
     private class Stream : Closeable {
         override fun close() = Unit
@@ -66,7 +69,7 @@ class PairingsTest {
 
     private val signed = AppIdentity("example.agent", secret(100))
     private val packages = mutableMapOf(APP to signed)
-    private fun runtime() = Pairings(file, telemetry, resolve = packages::get)
+    private fun runtime() = Pairings(file, telemetry, resolve = packages::get).withServices()
     private fun Pairings.trust() = trust(signed, APP, setOf("screen"), installed)
 
     @Test
@@ -78,7 +81,7 @@ class PairingsTest {
             assertEquals(APP, uid)
             lookups++
             label
-        })
+        }).withServices()
         assertEquals(Outcome.DONE, policy.trust())
         val first = policy.ask(1, name = "Fake").caller!!
         assertEquals("Notes", first.name)
@@ -247,7 +250,7 @@ class PairingsTest {
 
     @Test
     fun aMovedAppDoesNotReserveItsOldUidForPairing() {
-        val policy = Pairings(file, telemetry, resolve = packages::get, installedUid = { OTHER_APP })
+        val policy = Pairings(file, telemetry, resolve = packages::get, installedUid = { OTHER_APP }).withServices()
         policy.trust()
         packages.clear()
         policy.ask(5)
@@ -357,35 +360,6 @@ class PairingsTest {
         assertEquals(Status.BUSY, policy.ask(5).status)
         assertEquals(Outcome.DONE, policy.removeTrust(app.id()))
         assertEquals(Status.PENDING, runtime().ask(1).status)
-    }
-
-    @Test
-    fun versionTwoRevocationsSurviveMigrationAndBlockTrustUntilExplicitRestore() {
-        val previous = open()
-        previous.ask(1)
-        val old = previous.allowOnly("memory")
-        previous.revoke(old)
-        previous.ask(2, OTHER_APP)
-        val other = previous.allowOnly("memory")
-        val record = BoundedJson.parseObject(file.readBytes()).getValue("record").jsonObject
-        val v2 = JsonObject(record + ("version" to JsonPrimitive(2)))
-        file.writeText(JsonObject(mapOf("sha256" to JsonPrimitive(sha256(BoundedJson.canonical(v2))), "record" to v2)).toString())
-        assertEquals(Status.REVOKED, runtime().ask(1).status)
-        assertEquals(Outcome.DONE, runtime().trust())
-        val policy = runtime()
-        assertEquals(other, policy.ask(2, OTHER_APP).caller!!.callerId)
-        assertEquals(Outcome.GONE, policy.restore(old))
-        assertEquals(Status.REVOKED, policy.ask(3, renew = true).status)
-        val blocked = policy.snapshot().getValue("revoked").jsonArray.single().jsonObject.id()
-        assertEquals(Outcome.DONE, policy.restore(blocked))
-        val current = policy.ask(4).caller!!
-        assertNotEquals(blocked, current.callerId)
-        assertEquals(Outcome.DONE, policy.revoke(current.callerId))
-        assertEquals(Outcome.GONE, policy.trust())
-        packages[OTHER_APP] = signed
-        assertEquals(Status.REVOKED, runtime().ask(5, OTHER_APP, renew = true).status)
-        assertEquals(Outcome.DONE, runtime().removeTrust(current.callerId))
-        assertEquals(Status.PENDING, runtime().ask(6).status)
     }
 
     @Test
@@ -582,6 +556,7 @@ class PairingsTest {
     fun identityMetadataAndTrustedAppsLeaveTheOriginalPairingBudgetAvailable() {
         val policy = runtime()
         val services = (1..15).map { it.toString().padStart(128, 'a') }.toSet()
+        policy.withServices(services)
         repeat(60) { index ->
             val uid = 12_000 + index
             packages[uid] = signed.copy(packageName = "example.package" + index)
@@ -589,13 +564,14 @@ class PairingsTest {
             assertEquals(Outcome.DONE, policy.allow(policy.requests().single().id(), code, services, services))
         }
         assertEquals(Outcome.DONE, policy.trust(signed, APP, services, services))
-        assertEquals(61, runtime().agents().size)
+        assertEquals(61, Pairings(file, telemetry, resolve = packages::get).agents().size)
     }
 
     @Test
     fun aFullRecordCanAlwaysStoreARevocationEvenAfterMoreDenials() {
         val pairings = open()
         val services = (1..15).map { it.toString().padStart(128, 'a') }.toSet()
+        pairings.withServices(services)
         val ids = mutableListOf<String>()
         for (number in 1..64) {
             val code = pairings.ask(number, uid = APP + number).code!!
@@ -823,25 +799,25 @@ class PairingsTest {
     }
 
     @Test
-    fun recordsFromBeforeTheVersionWasNamedStayValidAndLaterVersionsDoNot() {
+    fun onlyCurrentRecordsGrantAccessAndRejectedRecordsAreNotOverwritten() {
         val id = open().run { ask(1); allowOnly("memory") }
-        fun rewrite(change: (JsonObject) -> Map<String, JsonElement>) {
-            val record = JsonObject(change(BoundedJson.parseObject(file.readBytes()).getValue("record").jsonObject))
-            file.writeText(JsonObject(mapOf("sha256" to JsonPrimitive(sha256(BoundedJson.canonical(record))), "record" to record)).toString())
+        val current = file.readText()
+        val record = BoundedJson.parseObject(file.readBytes()).getValue("record").jsonObject
+        assertEquals(JsonPrimitive(4), record["version"])
+        for (version in listOf(null, JsonPrimitive(1), JsonPrimitive(2), JsonPrimitive(3), JsonPrimitive(5), JsonPrimitive("4"), JsonNull)) {
+            val invalid = JsonObject(if (version == null) record - "version" else record + ("version" to version))
+            val encoded = JsonObject(mapOf("sha256" to JsonPrimitive(sha256(BoundedJson.canonical(invalid))), "record" to invalid)).toString()
+            file.writeText(encoded)
+            val policy = open()
+            assertTrue(policy.agents().isEmpty())
+            val request = policy.ask(1)
+            assertEquals(Status.PENDING, request.status)
+            assertEquals(Outcome.FAILED, policy.allow(policy.requests().single().id(), request.code!!, installed, installed))
+            assertEquals(encoded, file.readText())
         }
-        rewrite { it - "version" - "revoked" }
+        file.writeText(current)
         assertEquals(id, open().ask(1).caller?.callerId)
-        rewrite { it + ("version" to JsonPrimitive(1)) + ("closed" to JsonObject(mapOf(sha256(secret(2)) to JsonPrimitive("REVOKED")))) }
-        val old = open()
-        assertEquals(Status.REVOKED, old.ask(2).status)
-        assertTrue(old.snapshot().getValue("revoked").jsonArray.isEmpty())
-        assertEquals(Status.PENDING, old.ask(2, renew = true).status)
-        old.allowOnly("screen")
-        assertEquals(id, open().ask(1).caller?.callerId)
-        for (later in listOf(JsonPrimitive(4), JsonPrimitive("1"), JsonNull)) {
-            rewrite { it + ("version" to later) }
-            assertTrue(open().agents().isEmpty())
-        }
+        assertEquals(current, file.readText())
     }
 
     @Test

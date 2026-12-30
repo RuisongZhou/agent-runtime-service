@@ -1,7 +1,6 @@
 package com.kylinos.ai.capability.resource
 
 import com.kylinos.ai.capability.catalog.CatalogEntry
-import com.kylinos.ai.capability.catalog.ServiceTrust
 import com.kylinos.ai.capability.contract.HoldState
 import com.kylinos.ai.capability.contract.wireValueOrNull
 import com.kylinos.ai.capability.observe.Telemetry
@@ -12,8 +11,7 @@ import java.util.UUID
 /** Who holds a resource. [sessionId] is the Agent session or an internal ID of a local connection. */
 data class Holder(val callerId: String, val sessionId: String)
 
-/** Only records written before signer tracking can have an unknown signer. */
-data class HoldOwner(val serviceId: String, val packageName: String, val signerDigest: String?) {
+data class HoldOwner(val serviceId: String, val packageName: String, val signerDigest: String) {
     constructor(entry: CatalogEntry) : this(entry.serviceId, entry.identity.packageName, entry.identity.signerDigest)
 }
 
@@ -24,7 +22,7 @@ data class Hold(
     val serviceId: String,
     val packageName: String,
     val state: HoldState,
-    val signerDigest: String? = null,
+    val signerDigest: String,
 ) {
     val owner = HoldOwner(serviceId, packageName, signerDigest)
 }
@@ -158,32 +156,6 @@ class HoldRegistry(private val store: HoldStore, private val telemetry: Telemetr
             records[record.hold.holdId] = record.copy(confirmed = false, change = ++changes)
         }
         changes
-    }
-
-    /** Only a Runtime-signed entry of the original package can confirm a pre-approval record. */
-    fun pinLegacy(owner: HoldOwner, entry: CatalogEntry): HoldOwner = synchronized(lock) {
-        if (owner.signerDigest != null || owner.serviceId != entry.serviceId || owner.packageName != entry.identity.packageName ||
-            entry.trust != ServiceTrust.SAME_SIGNER || entry.identity.signerDigest.isBlank()) return owner
-        val previous = records.filterValues { it.hold.owner == owner }
-        if (previous.isEmpty() && owner !in unreported) return owner
-        val pinned = HoldOwner(entry)
-        for ((id, record) in previous) {
-            records[id] = record.copy(hold = record.hold.copy(signerDigest = pinned.signerDigest))
-        }
-        val waiting = unreported.remove(owner)
-        if (waiting) unreported += pinned
-        try {
-            write()
-        } catch (error: IOException) {
-            records.putAll(previous)
-            if (waiting) {
-                unreported.remove(pinned)
-                unreported += owner
-            }
-            telemetry.failure("hold_record", error)
-            return owner
-        }
-        pinned
     }
 
     /** Marks the start of a check. Changes made after it win over the snapshot. */
