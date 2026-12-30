@@ -17,7 +17,36 @@ flowchart LR
 
 ### 添加依赖
 
-SDK 还没有发布到 Maven。把本仓库克隆到你的工程旁边，直接引用源码。需要 Android Gradle Plugin 9.5.3，`minSdk` 不低于 34。
+**使用离线包。** 把 `agent-runtime-sdk-0.7.0.zip` 解压到应用工程根目录，保留整个 `maven/` 目录。拿到包就能开发，无需克隆 Runtime 或安装其他 Service。制包方在本仓库运行 `./gradlew sdkZip`，文件在 `build/distributions/`。包内有三个构件的 AAR、POM、Gradle 元数据和源码包，不包含 Android 工具链和第三方依赖。
+
+在现有的仓库列表里加入本地仓库。不要单独拷贝 AAR，那样会丢失传递依赖。
+
+```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        exclusiveContent {
+            forRepository { maven(rootDir.resolve("maven")) }
+            filter { includeGroup("agent-runtime-service") }
+        }
+        google()
+        mavenCentral()
+    }
+}
+
+// 应用模块的 build.gradle.kts
+dependencies {
+    implementation("agent-runtime-service:service-sdk:0.7.0")
+    // 仅在应用也要调用能力时添加
+    implementation("agent-runtime-service:client-sdk:0.7.0")
+}
+```
+
+两个 SDK 都会引入 `agent-runtime-service:contract:0.7.0`。三个构件使用同一版本，请一起升级。应用只调用能力时只加 `client-sdk`。构件版本和通信版本的区别见[模块边界](模块边界.md#依赖关系)。
+
+消费端需要 `compileSdk` 至少 35、`minSdk` 至少 34。已验证的组合是 JDK 17、Gradle 8.11.1、Android Gradle Plugin 8.7.3、Kotlin 2.0.21 和 kotlinx-serialization-json 1.7.3。如果应用还支持 Android 14 以下版本，可以单独建一个 `minSdk = 34` 的产品变体，只在这个变体中加入 SDK、组件声明和接入代码。
+
+**与 Runtime 源码联调。** 也可以沿用组合构建，把本仓库克隆到工程旁边。此时需要能构建本仓库的工具链（包括 Android Gradle Plugin 9.5.3）。不要同时配置离线包和源码替换。
 
 ```kotlin
 // settings.gradle.kts
@@ -273,7 +302,7 @@ call.fail("CONFLICT", "这条记事已被修改，请重新搜索后再试", Exe
 
 ### 应用怎么调用
 
-应用依赖 `agent-runtime-service:client-sdk`，引用方式与[添加依赖](#添加依赖)相同：
+应用引入 `client-sdk` 后（见[添加依赖](#添加依赖)），可以这样调用：
 
 ```kotlin
 val client = AgentRuntimeClient(context, "reader", object : AgentRuntimeClient.Listener {

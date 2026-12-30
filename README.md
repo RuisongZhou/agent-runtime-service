@@ -111,6 +111,8 @@ adb forward --remove tcp:7100
 
 ## 开发一个 Service
 
+外部 Service 可以直接用离线 Maven 包，不需要 Runtime 或其他 Service 的源码。在本仓库运行 `./gradlew sdkZip`，把 `build/distributions/agent-runtime-sdk-0.7.0.zip` 交给应用开发者。解压后按[添加依赖](docs/Service开发指南.md#添加依赖)配置仓库，引入 `agent-runtime-service:service-sdk:0.7.0`。
+
 完整步骤见 **[Service 开发指南](docs/Service开发指南.md)**，它回答三个问题：
 
 | 问题 | 要点 |
@@ -127,7 +129,7 @@ Service 和 Runtime 各自发版，分别覆盖更新，双方不比较发布版
 
 ### Android 应用
 
-按[添加依赖](docs/Service开发指南.md#添加依赖)的方式引用源码，依赖改为 `agent-runtime-service:client-sdk`。
+按[添加依赖](docs/Service开发指南.md#添加依赖)引入 `agent-runtime-service:client-sdk:0.7.0`。同一个应用可以同时使用两个 SDK。
 
 与 Runtime 同签名的应用和系统特权应用可以直接连接。**其他应用首次连接时会自动提交申请**，用户在「Runtime 管理」里核对应用、勾选服务并允许后，SDK 自动连接。等待、拒绝和撤销的处理见[应用怎么获得授权](docs/Service开发指南.md#应用怎么获得授权)。
 
@@ -530,6 +532,17 @@ adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
 ```
 
 构建产物可以放到其他磁盘：Gradle 加 `-PbuildRoot=<目录>`，Rust 设置 `CARGO_TARGET_DIR`。此时前文命令中的产物路径也要相应修改。
+
+### 验证 SDK 离线包
+
+在 JDK 17 下，用 Gradle 8.11.1（命令 `gradle`，或用 `GRADLE_8` 指定可执行文件）和 Android SDK 35、build-tools 34 验证：
+
+```sh
+./gradlew sdkZip
+scripts/test-sdk.sh build/distributions/agent-runtime-sdk-0.7.0.zip
+```
+
+脚本把最小应用复制到临时目录，只从解压的仓库解析这三个构件，编译 APK 并运行单测。插件和第三方依赖已缓存时，可在脚本命令末尾加 `--offline`。
 
 ### 设备测试
 
