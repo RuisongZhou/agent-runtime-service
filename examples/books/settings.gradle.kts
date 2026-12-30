@@ -17,4 +17,4 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "sdk-consumer"
+rootProject.name = "books"

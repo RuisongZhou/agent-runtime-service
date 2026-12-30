@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "required": ["id"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 16, "description": "图书编号，示例为 B01、B02" }
+  },
+  "additionalProperties": false
+}

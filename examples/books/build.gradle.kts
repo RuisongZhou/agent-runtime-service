@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.moss.example.consumer"
+    namespace = "dev.moss.example.books"
     compileSdk = 35
     defaultConfig {
         minSdk = 34
@@ -18,7 +18,7 @@ android {
 
 kotlin { jvmToolchain(17) }
 
-val sdkVersion: String by project
+val sdkVersion = "0.7.0"
 
 dependencies {
     implementation("agent-runtime-service:service-sdk:$sdkVersion")

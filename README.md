@@ -113,6 +113,8 @@ adb forward --remove tcp:7100
 
 外部 Service 可以直接用离线 Maven 包，不需要 Runtime 或其他 Service 的源码。在本仓库运行 `./gradlew sdkZip`，把 `build/distributions/agent-runtime-sdk-0.7.0.zip` 交给应用开发者。解压后按[添加依赖](docs/Service开发指南.md#添加依赖)配置仓库，引入 `agent-runtime-service:service-sdk:0.7.0`。
 
+想先跑通一次调用，可以直接复制[示例书架](examples/books/README.md)。它是独立的 Android 工程，同一个 APK 既提供查书能力，也通过 Runtime 调用它。
+
 完整步骤见 **[Service 开发指南](docs/Service开发指南.md)**，它回答三个问题：
 
 | 问题 | 要点 |
@@ -535,14 +537,14 @@ adb shell dumpsys activity service dev.moss.runtime/.android.AgentRuntimeService
 
 ### 验证 SDK 离线包
 
-在 JDK 17 下，用 Gradle 8.11.1（命令 `gradle`，或用 `GRADLE_8` 指定可执行文件）和 Android SDK 35、build-tools 34 验证：
+准备 JDK 17、Android SDK 35 和 build-tools 34。示例工程自带 Gradle 8.11.1 Wrapper：
 
 ```sh
 ./gradlew sdkZip
 scripts/test-sdk.sh build/distributions/agent-runtime-sdk-0.7.0.zip
 ```
 
-脚本把最小应用复制到临时目录，只从解压的仓库解析这三个构件，编译 APK 并运行单测。插件和第三方依赖已缓存时，可在脚本命令末尾加 `--offline`。
+脚本把[示例书架](examples/books/README.md)复制到临时目录，只从解压的仓库解析这三个构件，编译 APK 并运行单测。Gradle、插件和第三方依赖已缓存时，可在脚本命令末尾加 `--offline`。
 
 ### 设备测试
 
@@ -589,6 +591,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 | `contract/` | 各方共用的接口、数据格式和协议 |
 | `service-sdk/` | 开发 Service 用的 SDK |
 | `client-sdk/` | Android 应用调用能力用的 SDK |
+| `examples/books/` | 可单独构建的书目查询示例，使用离线 Maven 包 |
 | `runtime-service/` | Runtime 本体 |
 | `runtime-console/` | 独立的「Runtime 管理」应用，仅依赖共享契约 |
 | `guest/crates/` | 虚拟机和其他应用里的 Agent 使用的 Rust 程序：`guest-bridge`、`runtime-cli`、`runtime-mcp`、`runtime-client`，以及开发用的 `host-gateway` |
