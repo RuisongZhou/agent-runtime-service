@@ -4,9 +4,10 @@
 
 ## 构建和安装
 
-准备 JDK 17、Android SDK 35 和 build-tools 34。用 Runtime 仓库根目录的 `./gradlew sdkZip booksZip` 生成两个压缩包，或向构建者索取。将 `build/distributions/` 中的两个压缩包复制到空目录，在该目录执行（已解压示例时跳过第一行）：
+准备 JDK 17、Android SDK 35 和 build-tools 34。从 [Agent Runtime SDK 0.8.0](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.8.0) 下载 `agent-runtime-sdk-0.8.0.zip`、`books-example.zip` 和 `SHA256SUMS`，放在同一个空目录。在该目录执行以下命令。已解压示例时，跳过 `unzip books-example.zip`。
 
 ```sh
+shasum -a 256 -c SHA256SUMS
 unzip books-example.zip
 unzip agent-runtime-sdk-0.8.0.zip 'maven/*' -d books
 cd books

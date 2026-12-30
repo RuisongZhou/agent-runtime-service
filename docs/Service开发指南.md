@@ -19,9 +19,10 @@ flowchart LR
 
 ### 添加依赖
 
-**使用离线包。** 在 Runtime 仓库根目录执行 `./gradlew sdkZip booksZip`。进入 `build/distributions/`，执行以下命令，把 `my-app` 换成应用工程根目录的绝对路径：
+**使用离线包。** 从 [Agent Runtime SDK 0.8.0](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.8.0) 下载 `agent-runtime-sdk-0.8.0.zip`、`books-example.zip` 和 `SHA256SUMS`，放在同一个目录。进入该目录，校验压缩包后把 SDK 解压到应用工程。将下面的 `my-app` 换成工程根目录的绝对路径：
 
 ```sh
+shasum -a 256 -c SHA256SUMS
 unzip agent-runtime-sdk-0.8.0.zip 'maven/*' -d my-app
 ```
 

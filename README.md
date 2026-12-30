@@ -113,12 +113,15 @@ adb forward --remove tcp:7100
 
 从旧版升级请先看 [SDK 0.8.0 迁移说明](docs/SDK迁移.md)。
 
-在 Runtime 仓库根目录执行 `./gradlew sdkZip booksZip` 构建 SDK 0.8.0 和示例。把 `build/distributions/` 中的两个压缩包复制到一个空目录，在该目录执行以下命令。解压后的示例无需 Runtime 源码，要求 Android 14（API 34）及以上，`compileSdk` 至少为 35。
+从 [Agent Runtime SDK 0.8.0](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.8.0) 下载 `agent-runtime-sdk-0.8.0.zip`、`books-example.zip` 和 `SHA256SUMS`，放在同一个空目录。先校验两个压缩包，再解压。示例无需 Runtime 源码，要求 Android 14（API 34）及以上，`compileSdk` 至少为 35。
 
 ```sh
+shasum -a 256 -c SHA256SUMS
 unzip books-example.zip
 unzip agent-runtime-sdk-0.8.0.zip 'maven/*' -d books
 ```
+
+也可以在 Runtime 仓库根目录执行 `./gradlew sdkZip booksZip`，直接使用 `build/distributions/` 下的两个压缩包。自行构建时跳过上述校验命令。
 
 [示例书架](examples/books/README.md) 已配置本地 Maven 仓库，同一个 APK 既提供查书能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `books` 换成工程根目录，按[添加依赖](docs/Service开发指南.md#添加依赖)在 `settings.gradle.kts` 中将 `com.kylinos.ai.capability` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
 
