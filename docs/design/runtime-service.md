@@ -52,7 +52,7 @@ Guest Bridge 内置在虚拟机镜像中，是 Guest 访问宿主的唯一出口
 | FusionSearch | 设备多源搜索和内容同步 | 同步进度与业务索引 |
 | PhoneUseService | 提供界面操作能力，声明资源需求并报告占用状态 | 业务会话与实际执行状态 |
 
-代码中各模块的输入、输出和不负责的事项见[模块边界](模块边界.md)。
+代码中各模块的输入、输出和不负责的事项见[模块边界](modules.md)。
 
 ### 2.3 边界原则
 
@@ -180,7 +180,7 @@ Runtime、Service 和调用方各自更新，不比较发布版本号，只看�
 
 ### 4.5 Service 设计约束
 
-开发步骤和接口写法见 [Service 开发指南](Service开发指南.md)。新 Service 在设计时逐条确认下列约束，评审时按编号核对。“必须”是接入条件，“应当”允许例外，但要写明理由。标有 SDK 的部分已由 Service SDK 实现，直接实现 `ICapabilityService` 时须自行完成。每条约束对应的故障现象和测试方法见 [Service 开发自查表](Service开发自查表.md)，末列为其条目编号。
+开发步骤和接口写法见 [Service 开发指南](../guides/develop-service.md)。新 Service 在设计时逐条确认下列约束，评审时按编号核对。“必须”是接入条件，“应当”允许例外，但要写明理由。标有 SDK 的部分已由 Service SDK 实现，直接实现 `ICapabilityService` 时须自行完成。每条约束对应的故障现象和测试方法见 [Service 开发自查表](../reference/service-checklist.md)，末列为其条目编号。
 
 **声明与受理**
 
@@ -892,7 +892,7 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 - **Guest Bridge**。随虚拟机镜像部署和启动，统一管理跨虚拟机连接、复用和重连，转发调用、回执、业务事件与目录通知。
 - **虚拟机生命周期**。由系统管理。Runtime 只根据跨虚拟机连接的建立和断开调整自身状态，不启动、停止或保活虚拟机。
 - **目录同步**。Runtime 可向支持通知的连接推送目录变更及 catalogRevision，Bridge 只转发通知，Client 据此失效能力与 Schema 缓存。MCP 支持工具列表变更通知时，适配器转发变更提示，由客户端重新执行 tools/list。链路或客户端不支持推送时，Client 在重连、显式刷新、缓存到期或能力不可用时重新 discover。新增 Service 无需重新编译 Bridge、CLI、Runtime Client、MCP 或 Harness。
-- **控制通道**。Guest 与 Runtime 之间使用自定义的分帧 JSON 协议，格式见[协议文档](../contract/wire/README.md)。它只要求可靠的字节流，正式环境使用 vsock，由管理虚拟机的系统组件建立连接，再通过 `IGuestChannels.attach` 交给 Runtime。没有采用 Binder RPC over vsock，因为它只能通过 AVF 或未公开的库使用。Android 本机调用使用内核 Binder 和 AIDL。
+- **控制通道**。Guest 与 Runtime 之间使用自定义的分帧 JSON 协议，格式见[协议文档](../../contract/wire/README.md)。它只要求可靠的字节流，正式环境使用 vsock，由管理虚拟机的系统组件建立连接，再通过 `IGuestChannels.attach` 交给 Runtime。没有采用 Binder RPC over vsock，因为它只能通过 AVF 或未公开的库使用。Android 本机调用使用内核 Binder 和 AIDL。
 - **数据通道**。大文件按需使用专用通道，调用封装只携带受控引用、大小、访问方式和有效期。virtiofs 的可用性、访问隔离和实际数据路径需目标设备验证。
 - **其他应用里的 Agent**。复用 Guest 的帧协议和本地套接字，不经过虚拟机。Agent 提交自己生成的口令，受信应用按当前证书和包名接入，普通应用首次申请时产生待处理申请和随机配对码。用户在管理界面核对配对码并选择 Service 后，授权绑定到口令和内核给出的 UID，自报名称不参与判断。管理接口是单独的 Binder 组件，使用单独的签名级权限。协议见 `contract/wire/README.md` 的「配对」一节。
 - **本机接入**。Android 本机的 Agent 能力调用和事件统一经 RuntimeService 代理。平台不向调用方分发下层 Service 的 Binder 接口。

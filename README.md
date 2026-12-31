@@ -40,7 +40,7 @@ flowchart LR
 
 Service 平时不运行。第一次被调用时，Runtime 才启动并绑定它。
 
-每个模块的职责、输入输出和边界见[模块边界](docs/模块边界.md)。
+每个模块的职责、输入输出和边界见[模块边界](docs/design/modules.md)。
 
 ## 快速上手
 
@@ -120,27 +120,27 @@ unzip agent-runtime-sdk-1.0.0-alpha.2.zip 'maven/*' -d notes
 
 已发布的 SDK 0.8.0 是测试版，不能用于 1.0 的 Runtime。
 
-[示例记事本](examples/notes/README.md) 已配置本地 Maven 仓库，同一个 APK 有记事界面，提供记事能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `notes` 换成工程根目录，按[添加依赖](docs/Service开发指南.md#添加依赖)在 `settings.gradle.kts` 中将 `com.kylinos.ai.capability` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
+[示例记事本](examples/notes/README.md) 已配置本地 Maven 仓库，同一个 APK 有记事界面，提供记事能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `notes` 换成工程根目录，按[添加依赖](docs/guides/develop-service.md#添加依赖)在 `settings.gradle.kts` 中将 `com.kylinos.ai.capability` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
 
-完整步骤见 **[Service 开发指南](docs/Service开发指南.md)**，开头有目录。常用章节：
+完整步骤见 **[Service 开发指南](docs/guides/develop-service.md)**，开头有目录。常用章节：
 
 | 章节 | 要点 |
 |---|---|
-| [设计能力](docs/Service开发指南.md#二设计能力) | 每项能力会变成一个 MCP 工具，Agent 只靠说明、参数和返回格式使用它 |
-| [编写代码](docs/Service开发指南.md#三编写代码) | 继承 `CapabilityService`，在 Manifest 声明组件，随 APK 附上描述符 `service.json` |
-| [调用能力](docs/Service开发指南.md#五调用能力) | 其他 Android 应用与 Agent 共用同一套能力，经 Runtime 调用，不用另写接口 |
+| [设计能力](docs/guides/develop-service.md#二设计能力) | 每项能力会变成一个 MCP 工具，Agent 只靠说明、参数和返回格式使用它 |
+| [编写代码](docs/guides/develop-service.md#三编写代码) | 继承 `CapabilityService`，在 Manifest 声明组件，随 APK 附上描述符 `service.json` |
+| [调用能力](docs/guides/develop-service.md#五调用能力) | 其他 Android 应用与 Agent 共用同一套能力，经 Runtime 调用，不用另写接口 |
 
-**版本兼容只看 SDK。** 用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用，Runtime 更新后不用重新构建。SDK 比设备上的 Runtime 新时，原有功能照常使用，用到新功能的能力会停用，「Runtime 管理」里显示“更新 Runtime 后可用”。0.7.0 和 0.8.0 是测试版，用它们构建的应用会显示“应用需要更新”，要换成 1.0 的 SDK 重新构建。这项保证从 1.0 正式版开始，`1.0.0-alpha.2` 这样的预发布版本接口还可能变化，换版本时请重新构建应用。完整规则见[版本规则](docs/RuntimeService设计.md#44-版本规则)。
+**版本兼容只看 SDK。** 用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用，Runtime 更新后不用重新构建。SDK 比设备上的 Runtime 新时，原有功能照常使用，用到新功能的能力会停用，「Runtime 管理」里显示“更新 Runtime 后可用”。0.7.0 和 0.8.0 是测试版，用它们构建的应用会显示“应用需要更新”，要换成 1.0 的 SDK 重新构建。这项保证从 1.0 正式版开始，`1.0.0-alpha.2` 这样的预发布版本接口还可能变化，换版本时请重新构建应用。完整规则见[版本规则](docs/design/runtime-service.md#44-版本规则)。
 
-设计评审用[设计约束 C1 至 C17](docs/RuntimeService设计.md#45-service-设计约束)。有些问题只在排队、断开、写盘失败或进程被杀时才出现，上线前请对照 [Service 开发自查表](docs/Service开发自查表.md)逐条检查。
+设计评审用[设计约束 C1 至 C17](docs/design/runtime-service.md#45-service-设计约束)。有些问题只在排队、断开、写盘失败或进程被杀时才出现，上线前请对照 [Service 开发自查表](docs/reference/service-checklist.md)逐条检查。
 
 ## 调用能力
 
 ### Android 应用
 
-按[添加依赖](docs/Service开发指南.md#添加依赖)引入 `com.kylinos.ai.capability:client-sdk:1.0.0-alpha.2`。同一个应用可以同时使用两个 SDK。
+按[添加依赖](docs/guides/develop-service.md#添加依赖)引入 `com.kylinos.ai.capability:client-sdk:1.0.0-alpha.2`。同一个应用可以同时使用两个 SDK。
 
-与 Runtime 同签名的应用和系统特权应用可以直接连接。**其他应用首次连接时会自动提交申请**，用户在「Runtime 管理」里核对应用、勾选服务并允许后，SDK 自动连接。等待、拒绝和撤销的处理见[应用怎么获得授权](docs/Service开发指南.md#应用怎么获得授权)。
+与 Runtime 同签名的应用和系统特权应用可以直接连接。**其他应用首次连接时会自动提交申请**，用户在「Runtime 管理」里核对应用、勾选服务并允许后，SDK 自动连接。等待、拒绝和撤销的处理见[应用怎么获得授权](docs/guides/develop-service.md#应用怎么获得授权)。
 
 ```kotlin
 val client = RuntimeClient(context, "my-app")
@@ -269,7 +269,7 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 }
 ```
 
-工具名由 `serviceId` 和 `capabilityId` 组成，例如 `com_example_notes__search`。工具说明包含 Service 和能力的说明、返回格式及补充说明，见 [Agent 实际看到什么](docs/Service接口参考.md#agent-实际看到什么)。每个 Agent 的 `--session` 必须不同。
+工具名由 `serviceId` 和 `capabilityId` 组成，例如 `com_example_notes__search`。工具说明包含 Service 和能力的说明、返回格式及补充说明，见 [Agent 实际看到什么](docs/reference/service-api.md#agent-实际看到什么)。每个 Agent 的 `--session` 必须不同。
 
 每次工具调用默认最多等 50 秒，用 `--timeout` 指定其他毫秒数。许多 MCP 客户端等 60 秒就会放弃，所以这个值要比客户端的超时短几秒，否则 Agent 只看到客户端超时，收不到 `unknown` 和幂等键。
 
@@ -364,7 +364,7 @@ private fun closePage(call: CapabilityCall, id: String) {
 2. **使用**：通过 MCP 依次调用 `phone__open`、`phone__read`、`phone__act`、`phone__close`。每次操作一步，操作后重新读屏。会话最长 90 秒。
 3. **停止**：连按三次音量下键，或点通知里的停止按钮，立即收回界面。
 
-安装步骤、参数、示例和安全说明见 [Freehands 接入与使用](docs/Freehands.md)。
+安装步骤、参数、示例和安全说明见 [Freehands 接入与使用](docs/guides/freehands.md)。
 
 ## 部署
 
@@ -536,7 +536,7 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 
 **授权记录**
 
-界面通过 [IAgentAccess](contract/src/main/aidl/com/kylinos/ai/capability/api/IAgentAccess.aidl) 读取 v3 快照和提交决定，绑定的组件是 `com.kylinos.ai.capability/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。智能体授权和撤销记录保存在 Runtime 的私有目录，重启和更新后仍然有效。恢复只在保存成功后生效。Runtime 只读取 v4 格式的 `agents.json`。文件损坏或版本不符时，Runtime 不授予访问权限，也不覆盖原文件。快照里的 `unsaved` 表示有撤销还没有写入存储。详见[管理接口和存储规则](docs/RuntimeService设计.md#192-管理接口)。
+界面通过 [IAgentAccess](contract/src/main/aidl/com/kylinos/ai/capability/api/IAgentAccess.aidl) 读取 v3 快照和提交决定，绑定的组件是 `com.kylinos.ai.capability/.android.AgentAccessService`。它与诊断接口分开，每次调用都检查 `MANAGE_AGENTS`，不能从套接字调用。智能体授权和撤销记录保存在 Runtime 的私有目录，重启和更新后仍然有效。恢复只在保存成功后生效。Runtime 只读取 v4 格式的 `agents.json`。文件损坏或版本不符时，Runtime 不授予访问权限，也不覆盖原文件。快照里的 `unsaved` 表示有撤销还没有写入存储。详见[管理接口和存储规则](docs/design/runtime-service.md#192-管理接口)。
 
 ### 诊断接口
 
@@ -544,7 +544,7 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 
 独立的 [IRuntimeDiagnostics](contract/src/main/aidl/com/kylinos/ai/capability/api/IRuntimeDiagnostics.aidl) 提供 `getSnapshot(1)`，返回 JSON 字符串，不支持的版本返回 `null`。版本 1 要求 `schemaVersion` 和 `instanceId`，允许增加可选字段，读取端忽略未知字段。破坏性变更需新增版本并保留原版本实现。缺少诊断组件时，管理页提示不兼容，不回退到业务接口。
 
-快照中的 `services`、`issues`、`calls`、`connections`、`systemUi`、`guests` 和 `events` 分别从内存读取。各项监控数据的来源和限制见[运行观测](docs/RuntimeService设计.md#18-运行观测)。各部分可能相差一个状态变化。数组超出 Binder 预算时按整条省略，用同名加 `Omitted` 的字段给出省略数。接口不包含请求和结果正文、会话内容、幂等键或异常堆栈。此接口只用于 Android Binder，不改变 Guest 线协议。
+快照中的 `services`、`issues`、`calls`、`connections`、`systemUi`、`guests` 和 `events` 分别从内存读取。各项监控数据的来源和限制见[运行观测](docs/design/runtime-service.md#18-运行观测)。各部分可能相差一个状态变化。数组超出 Binder 预算时按整条省略，用同名加 `Omitted` 的字段给出省略数。接口不包含请求和结果正文、会话内容、幂等键或异常堆栈。此接口只用于 Android Binder，不改变 Guest 线协议。
 
 `getLog(after)` 返回序号大于 `after` 的日志，从 `0` 开始读。返回的 JSON 含 `instanceId`、`more` 和 `entries`，每条日志有 `sequence`、`time`、`kind` 和 `fields`。`more` 为 `true` 时，用最后一条的 `sequence` 接着读。`instanceId` 变了表示 Runtime 已重启，序号重新计算，要从 `0` 读起。序号不连续表示中间的日志已被覆盖。日志遵守与快照相同的权限和内容限制。没有这个方法的旧 Runtime 返回 `null`。
 
@@ -560,7 +560,7 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 |---|---|
 | Service 没有出现在 `discover` 里 | 先在「Runtime 管理」检查应用是否待允许、已停用或提示“标识已被占用”，再核对智能体勾选。诊断信息中的 `isolated` 还会列出描述符错误、Runtime 或应用的 SDK 太旧、缺少 `BIND_CAPABILITY_SERVICE` 权限等原因 |
 | 刚装好就调用，返回 `CAPABILITY_UNAVAILABLE` | 能力列表还没更新。等收到目录变更通知，或执行 `runtime-cli discover --refresh` 后再试 |
-| 应用一直没有连上 | 在「Runtime 管理」里检查有没有它的申请。看 `onAccessPending` 和 `onRefused` 收到了哪个，按[授权状态](docs/Service接口参考.md#应用的授权状态)处理。使用共享 UID 或多个签名证书的应用无法接入 |
+| 应用一直没有连上 | 在「Runtime 管理」里检查有没有它的申请。看 `onAccessPending` 和 `onRefused` 收到了哪个，按[授权状态](docs/reference/service-api.md#应用的授权状态)处理。使用共享 UID 或多个签名证书的应用无法接入 |
 | `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `RUNTIME_ENDPOINT` 是否正确 |
 | Agent 一直连不上 Runtime | 确认 Runtime 正在运行，而且是开放了 `guest_gateway_socket` 的调试版 |
 | Agent 提示系统策略禁止连接 | SELinux 拒绝了应用之间的连接，`adb shell dmesg` 里有 `denied { connectto }`。需要在系统策略里放行 |
@@ -640,7 +640,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 
 ### 验证情况
 
-原有模拟器验证见[验证报告](docs/验证报告.md)。麒麟100 真机已验证只读快照、独立升级界面和 Runtime 恢复运行后的自动重连。1.0.0-alpha.2 的功能测试也在麒麟100 上跑过（2026-12-31）：57 项通过，AVF 和动态信任 2 项因缺少载荷或参数跳过。该固件的前台自启限制见[部署](#部署)。
+原有模拟器验证见[验证报告](docs/reports/2026-12-22-emulator.md)。麒麟100 真机已验证只读快照、独立升级界面和 Runtime 恢复运行后的自动重连。1.0.0-alpha.2 的功能测试也在麒麟100 上跑过（2026-12-31）：57 项通过，AVF 和动态信任 2 项因缺少载荷或参数跳过。该固件的前台自启限制见[部署](#部署)。
 
 ## 项目结构
 
@@ -661,14 +661,14 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 
 更多资料：
 
-- [模块边界](docs/模块边界.md)
-- [设计文档](docs/RuntimeService设计.md)
-- [Service 开发指南](docs/Service开发指南.md)
-- [Service 接口参考](docs/Service接口参考.md)
-- [Service 开发自查表](docs/Service开发自查表.md)
-- [Freehands 接入与使用](docs/Freehands.md)
+- [模块边界](docs/design/modules.md)
+- [设计文档](docs/design/runtime-service.md)
+- [Service 开发指南](docs/guides/develop-service.md)
+- [Service 接口参考](docs/reference/service-api.md)
+- [Service 开发自查表](docs/reference/service-checklist.md)
+- [Freehands 接入与使用](docs/guides/freehands.md)
 - [协议文档](contract/wire/README.md)
-- [验证报告](docs/验证报告.md)
+- [验证报告](docs/reports/2026-12-22-emulator.md)
 
 ## 参与开发
 

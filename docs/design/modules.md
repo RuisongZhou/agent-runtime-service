@@ -52,7 +52,7 @@ Runtime 的包名是 `com.kylinos.ai.capability`，管理端是 `com.kylinos.ai.
 | Android 调用方 | `.client.RuntimeClient` | SDK 通过 `.api.IRuntime` 调用。持有 `ACCESS_RUNTIME` 权限时使用 `.action.RUNTIME`，否则使用 `.action.APP_RUNTIME` |
 | 管理端 | `.console.ConsoleActivity` | 通过 `.api.IAgentAccess` 管理接入，须与 Runtime 同签名 |
 
-公共类型在 `.contract` 包中。依赖配置和清单声明见 [Service 开发指南](Service开发指南.md#添加依赖)。
+公共类型在 `.contract` 包中。依赖配置和清单声明见 [Service 开发指南](../guides/develop-service.md#添加依赖)。
 
 ## 一次调用怎么走
 
@@ -99,7 +99,7 @@ Runtime 会处理并发限制、超时、取消和界面占用，并保存授权
 
 ## 虚拟机的连接由谁建立
 
-Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟机的系统组件完成：建立 vsock 连接，再通过 `IGuestChannels.attach` 交给 Runtime，并担保这台虚拟机的身份。它不在本仓库里，没有它，正式环境的虚拟机连不上 Runtime。接入要求见 [README](../README.md#接入虚拟机)。
+Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟机的系统组件完成：建立 vsock 连接，再通过 `IGuestChannels.attach` 交给 Runtime，并担保这台虚拟机的身份。它不在本仓库里，没有它，正式环境的虚拟机连不上 Runtime。接入要求见 [README](../../README.md#接入虚拟机)。
 
 `host-gateway` 是它在开发环境里的替代品，需要 root 和调试版 Runtime，不能用于正式环境。
 
@@ -111,7 +111,7 @@ Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟
 | 让支持 MCP 的 Agent 使用能力 | 直接配置 `runtime-mcp` |
 | 虚拟机里的程序直接调用能力 | 用 `runtime-client` 或 `runtime-cli` 连接 `guest-bridge` |
 | Android 应用调用能力 | 使用 `client-sdk` |
-| 一个 Service 使用另一个 Service | 在 Service 里使用 `client-sdk`，见[开发指南](Service开发指南.md#在-service-里调用其他-service) |
+| 一个 Service 使用另一个 Service | 在 Service 里使用 `client-sdk`，见[开发指南](../guides/develop-service.md#在-service-里调用其他-service) |
 | 提供名称固定的 MCP 工具，例如只提供记忆功能 | 自己写一个 MCP 程序，放在 `runtime-mcp` 的位置，下游仍然连接 `guest-bridge` |
 
 最后一种不需要接入 LLM。在代码里写明每个工具对应哪项能力，例如 `search_memory` 对应 `memory` 的 `fact.search` 1.0，再按对应关系转发即可。换用另一个 Service 时，只有能力标识和参数格式都相同，对应关系才继续有效。
@@ -120,10 +120,10 @@ Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟
 
 `runtime-service`、`runtime-console`、`client-sdk` 和 `service-sdk` 都只依赖 `contract`，彼此不依赖。Service 一般只用 `service-sdk`，需要调用其他 Service 时才加上 `client-sdk`，因为它会让应用申请调用 Runtime 的权限。
 
-外部 Service 可用[离线 Maven 包或源码组合构建](Service开发指南.md#添加依赖)。两个 SDK 都通过 `api` 传递同一份 `contract`。构建 APK 不需要平台实现或其他 Service；运行时调用能力仍需要设备上有 Runtime、提供该能力的 Service 和相应授权。
+外部 Service 可用[离线 Maven 包或源码组合构建](../guides/develop-service.md#添加依赖)。两个 SDK 都通过 `api` 传递同一份 `contract`。构建 APK 不需要平台实现或其他 Service；运行时调用能力仍需要设备上有 Runtime、提供该能力的 Service 和相应授权。
 
-三个构件共用根构建脚本的 `sdkVersion`（当前为 `1.0.0-alpha.2`）。按 SDK 的公开 API 变更发版：不兼容改动升主版本，兼容新增升次版本，修复升补丁版本。Runtime APK 单独发版，不要求与 SDK 同版。双方能否通信由 `InterfaceVersions` 里的接口版本决定，不比较构件版本，规则见[设计文档 §4.4](RuntimeService设计.md#44-版本规则)。
+三个构件共用根构建脚本的 `sdkVersion`（当前为 `1.0.0-alpha.2`）。按 SDK 的公开 API 变更发版：不兼容改动升主版本，兼容新增升次版本，修复升补丁版本。Runtime APK 单独发版，不要求与 SDK 同版。双方能否通信由 `InterfaceVersions` 里的接口版本决定，不比较构件版本，规则见[设计文档 §4.4](runtime-service.md#44-版本规则)。
 
 `contract` 的一部分内容只供 Runtime 和 SDK 使用，标有 `@InternalCapabilityApi`。本仓库的模块在根构建脚本里统一允许使用，外部应用直接使用会编译失败。
 
-Rust 程序不引用 Kotlin 代码，两边按同一份[协议文档](../contract/wire/README.md)实现。设计上的理由见[设计文档](RuntimeService设计.md)。
+Rust 程序不引用 Kotlin 代码，两边按同一份[协议文档](../../contract/wire/README.md)实现。设计上的理由见[设计文档](runtime-service.md)。

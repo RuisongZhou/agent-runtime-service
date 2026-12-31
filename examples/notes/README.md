@@ -38,4 +38,4 @@ adb install -R build/outputs/apk/debug/notes-debug.apk
 - 改能力声明、输入格式和业务逻辑。保留 Service 的绑定权限、取消和截止时间检查，写操作保留幂等键去重。
 - 只提供能力时，删掉 `client-sdk` 依赖、清单中的 `activity`、`MainActivity.kt` 和 `Replies.kt`，以及 `DescriptorTest.kt` 里的 `failuresAreNotAnEmptyList`。
 
-上线前按 [Service 开发自查表](https://github.com/RuisongZhou/agent-runtime-service/blob/main/docs/Service开发自查表.md) 检查。
+上线前按 [Service 开发自查表](https://github.com/RuisongZhou/agent-runtime-service/blob/main/docs/reference/service-checklist.md) 检查。

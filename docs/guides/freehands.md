@@ -30,7 +30,7 @@ flowchart LR
   Service -->|无障碍服务| App[前台应用]
 ```
 
-智能体先开启一个会话，独占 `system.ui`，然后反复“读屏、操作一步、再读屏”，最后关闭会话。会话期间，其他需要占用界面的调用会收到 `RESOURCE_BUSY`，规则见 [README 的界面占用](../README.md#界面占用)。
+智能体先开启一个会话，独占 `system.ui`，然后反复“读屏、操作一步、再读屏”，最后关闭会话。会话期间，其他需要占用界面的调用会收到 `RESOURCE_BUSY`，规则见 [README 的界面占用](../../README.md#界面占用)。
 
 ### 能做和不能做的事
 
@@ -41,7 +41,7 @@ flowchart LR
 
 ### 1. 安装 Runtime
 
-先按 [README](../README.md#runtime-管理) 安装 Runtime 和「Runtime 管理」，确认 Runtime 正在运行。
+先按 [README](../../README.md#runtime-管理) 安装 Runtime 和「Runtime 管理」，确认 Runtime 正在运行。
 
 ### 2. 安装 Freehands 的 Runtime 版
 
@@ -68,7 +68,7 @@ apksigner verify --print-certs "$apk"
 1. 打开「Runtime 管理」，确认服务列表里有 Freehands。同签名的服务会自动启用，不需要点「允许」。
 2. 在「智能体接入」里选择要使用它的智能体，点「修改服务」，勾选 Freehands。安装 Freehands 不会自动给已有的智能体授权。
 
-使用新版 `runtime-mcp` 接入调试版 Runtime 时，先按 [其他应用里的 Agent](../README.md#其他应用里的-agent) 配对，在处理申请时一并勾选。虚拟机里的 Agent 和同签名的 Android 应用不走逐个勾选，见 [调用能力](../README.md#调用能力)。
+使用新版 `runtime-mcp` 接入调试版 Runtime 时，先按 [其他应用里的 Agent](../../README.md#其他应用里的-agent) 配对，在处理申请时一并勾选。虚拟机里的 Agent 和同签名的 Android 应用不走逐个勾选，见 [调用能力](../../README.md#调用能力)。
 
 > [!IMPORTANT]
 > 获得授权的智能体能读到屏幕上的文字，并能操作其他应用。只授权给信任的智能体。
@@ -109,7 +109,7 @@ apksigner verify --print-certs "$apk"
 
 ### 完整示例
 
-下面用命令行打开系统设置并读取页面。先按 [快速上手](../README.md#快速上手) 连接开发用网关，这种方式只适用于支持 `adb root` 的模拟器。开始前保持屏幕亮起并解锁。将“控制编号”替换为第一步返回的 `controlId`，“快照编号”替换为第二步返回的 `snapshotId`。
+下面用命令行打开系统设置并读取页面。先按 [快速上手](../../README.md#快速上手) 连接开发用网关，这种方式只适用于支持 `adb root` 的模拟器。开始前保持屏幕亮起并解锁。将“控制编号”替换为第一步返回的 `controlId`，“快照编号”替换为第二步返回的 `snapshotId`。
 
 ```sh
 # 1. 开启会话，从返回的 result.data 里取 controlId
@@ -161,7 +161,7 @@ Android 应用用 `client-sdk` 调用时，可参考 Freehands 的 [`Check.kt`](
 
 | 现象 | 原因和处理 |
 |---|---|
-| 「Runtime 管理」里没有 Freehands | 装的可能是普通版，换成 Runtime 版。仍然没有时，按 [README](../README.md#排查问题) 查看诊断信息 |
+| 「Runtime 管理」里没有 Freehands | 装的可能是普通版，换成 Runtime 版。仍然没有时，按 [README](../../README.md#排查问题) 查看诊断信息 |
 | 智能体看不到 Freehands 的工具 | 没有给这个智能体勾选 Freehands，或需要新开对话刷新工具列表 |
 | `open` 返回 `PERMISSION_DENIED` | 看错误说明：没有开启无障碍服务，或 Freehands 与 Runtime 签名不同 |
 | `open` 返回 `USER_INTERRUPTED` | 屏幕已熄灭或锁定，或 Freehands 正处于实时模式 |
@@ -172,7 +172,7 @@ Android 应用用 `client-sdk` 调用时，可参考 Freehands 的 [`Check.kt`](
 | `RESOURCE_BUSY` | 界面正被另一个会话占用，稍后再试 |
 | `SERVICE_BUSY` | Freehands 正在执行其他操作，稍后再试 |
 
-其余错误码见 [返回结果与重试](../README.md#返回结果与重试)。
+其余错误码见 [返回结果与重试](../../README.md#返回结果与重试)。
 
 ## 验证情况
 
