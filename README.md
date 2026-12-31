@@ -40,7 +40,7 @@ flowchart LR
     Runtime -->|绑定并调用| A[Service A]
     Runtime -->|绑定并调用| B[Service B]
   end
-  Bridge -->|vsock| Runtime
+  Bridge -->|TCP，用户允许后| Runtime
   Other["其他应用里的 Agent<br>runtime-mcp --pair"] -->|用户允许后| Runtime
 ```
 

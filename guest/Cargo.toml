@@ -10,9 +10,11 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+hmac = "0.12"
 libc = "0.2"
 # Numbers pass through the Bridge exactly as they were written.
 serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
 runtime-client = { path = "crates/runtime-client" }
 
 [workspace.lints.rust]

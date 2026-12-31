@@ -279,7 +279,7 @@ class CallRouter(
         }
         bound.eventLane.execute {
             val content = try {
-                BoundedJson.parse(data, ContractLimits.MAX_PROGRESS_BYTES)
+                BoundedJson.raw(data, ContractLimits.MAX_PROGRESS_BYTES)
             } catch (e: MalformedJsonException) {
                 telemetry.count("progress_dropped")
                 return@execute
@@ -397,7 +397,7 @@ class CallRouter(
     private fun payload(encoding: String?, data: ByteArray?): JsonObject? {
         if (data == null) return null
         if (encoding != ContractNames.ENCODING_JSON) throw MalformedJsonException("result encoding is not supported")
-        val content = if (data.isEmpty()) JsonNull else BoundedJson.parse(data, ContractLimits.MAX_PAYLOAD_BYTES)
+        val content = if (data.isEmpty()) JsonNull else BoundedJson.raw(data, ContractLimits.MAX_PAYLOAD_BYTES)
         return Payload(encoding, content).toJson()
     }
 

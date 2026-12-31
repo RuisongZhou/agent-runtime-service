@@ -17,7 +17,7 @@ flowchart LR
     Console[runtime-console] -->|管理接口| Runtime
     Runtime -->|ICapabilityService| Service[各 Service]
   end
-  Bridge ==>|"帧协议，经 vsock"| Runtime
+  Bridge ==>|"帧协议，经 TCP"| Runtime
 ```
 
 单独运行的模块：
@@ -26,7 +26,7 @@ flowchart LR
 |---|---|---|---|
 | `runtime-mcp` | 在 MCP 和 Runtime 协议之间翻译 | Agent 发来的 MCP 消息 | 发给 Runtime 的请求，还给 Agent 的 MCP 结果 |
 | `runtime-cli` | 让脚本不经过 MCP 也能调用能力 | 命令行参数 | 每行一个 JSON，以及退出码 |
-| `guest-bridge` | 维持虚拟机到宿主的连接，供虚拟机里的程序共用 | 本地程序的请求 | 同样的请求，经 vsock 发往宿主 |
+| `guest-bridge` | 维持虚拟机到宿主的连接，供虚拟机里的程序共用 | 本地程序的请求 | 同样的请求，经 TCP 发往宿主 |
 | `runtime-service` | 发现 Service，检查权限，转发请求和结果 | 各类调用方的请求 | 对 Service 的调用，还给调用方的结果 |
 | Service | 执行业务，保存业务数据 | Runtime 转来的调用 | 业务结果 |
 | `runtime-console` | 供用户查看状态、处理授权 | 用户操作和 Runtime 的状态 | 允许、拒绝、撤销等决定 |
@@ -60,7 +60,7 @@ Runtime 的包名是 `com.kylinos.ai.capability`，管理端是 `com.kylinos.ai.
 
 1. Agent 调用 MCP 工具 `memory__fact_search`，参数是 `{"query":"偏好","limit":3}`。
 2. `runtime-mcp` 查到它对应 `memory` 的 `fact.search` 1.0，改写成一个 Runtime 请求。
-3. `guest-bridge` 记下请求来自哪个程序，经 vsock 发给宿主。
+3. `guest-bridge` 记下请求来自哪个程序，经 TCP 发给宿主。
 4. `runtime-service` 确认调用方有权使用，按需启动记忆 Service，再把请求转给它。
 5. Service 检查参数，执行搜索，返回结果。
 
@@ -72,7 +72,7 @@ Runtime 的包名是 `com.kylinos.ai.capability`，管理端是 `com.kylinos.ai.
 
 `runtime-mcp` 由 Agent 启动，每个会话一个，通过标准输入输出通信，不监听端口。它要知道有哪些能力，才能生成工具列表。工具只是数据，新增 Service 时不用改它的代码。调用方有权使用的 Service 都会列出来，目前不能只列其中一个。
 
-`guest-bridge` 随虚拟机启动，整个虚拟机一个。它不懂 MCP，也不知道有哪些能力，只管让多个程序共用一条连接，断线后重连。断线时还没有结果的请求，它会逐一答复是“未执行”还是“结果未知”。它不核实本地程序的身份，能连上它的程序，就能使用这台虚拟机可用的全部能力。
+`guest-bridge` 随虚拟机启动，整个虚拟机一个。它不懂 MCP，也不知道有哪些能力，只管让多个程序共用一条连接，断线或虚拟机休眠后重连。断线时还没有结果的请求，它会逐一答复是“未执行”还是“结果未知”。它不核实本地程序的身份，能连上它的程序，就能使用这台虚拟机可用的全部能力。
 
 如果 Agent 运行在其他 Android 应用里，就不需要 `guest-bridge`，用 `runtime-mcp --pair` 直接连接 Runtime。
 
@@ -88,7 +88,8 @@ Runtime 决定谁能使用哪个 Service，Service 决定对方能访问哪些�
 |---|---|---|
 | 同签名或系统特权应用 | `ACCESS_RUNTIME` 权限 | 所有已启用的 Service |
 | 其他 Android 应用 | 系统提供的 UID、包名和签名证书 | 用户勾选的 Service |
-| 虚拟机 | 由建立连接的宿主组件担保 | 所有已启用的 Service |
+| 经 TCP 连接的虚拟机 | 口令，由用户核对配对码 | 用户勾选的 Service |
+| 由系统组件经 vsock 接入的虚拟机 | 由这个组件担保 | 所有已启用的 Service |
 | 其他应用里的 Agent，目前只在调试版开放 | 口令和 UID，由用户核对配对码；或已添加为受信应用 | 用户勾选的 Service |
 
 在 Runtime 看来，一台虚拟机就是一个调用方。里面的 Agent 靠 `sessionId` 区分，但它由调用方自己填写，不能当作安全边界。
@@ -99,9 +100,9 @@ Runtime 会处理并发限制、超时、取消和界面占用，并保存授权
 
 ## 虚拟机的连接由谁建立
 
-Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟机的系统组件完成：建立 vsock 连接，再通过 `IGuestChannels.attach` 交给 Runtime，并担保这台虚拟机的身份。它不在本仓库里，没有它，正式环境的虚拟机连不上 Runtime。接入要求见[部署](../guides/deploy.md#接入虚拟机)。
+`guest-bridge` 主动连接 Runtime，因为只有虚拟机知道自己何时启动和唤醒。Runtime 只监听，不启动、唤醒或停止虚拟机，15 秒没有收到心跳就认为虚拟机离线。
 
-`host-gateway` 是它在开发环境里的替代品，需要 root 和调试版 Runtime，不能用于正式环境。
+默认经 TCP 连接，Runtime 自己监听，不依赖其他组件，身份由用户确认。系统镜像里有管理虚拟机的组件时，也可以由它经 vsock 接收连接，再通过 `IGuestChannels.attach` 交给 Runtime，并担保这台虚拟机的身份。这个组件不在本仓库里，`host-gateway` 是它在开发环境里的替代品，需要 root 和调试版 Runtime，不能用于正式环境。两种方式的要求见[部署](../guides/deploy.md#接入虚拟机)。
 
 ## 新增程序放在哪里
 

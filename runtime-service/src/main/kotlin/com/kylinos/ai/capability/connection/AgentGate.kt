@@ -7,19 +7,23 @@ import com.kylinos.ai.capability.contract.Frames
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.observe.Telemetry
 import com.kylinos.ai.capability.policy.Caller
+import com.kylinos.ai.capability.policy.GUEST_UID
 import com.kylinos.ai.capability.policy.Pairings
+import com.kylinos.ai.capability.policy.Proof
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Entrance for agents in other apps. The first frame presents the secret of the agent. Everybody but an
- * allowed agent gets one answer and loses the stream, so waiting for the user takes no session.
+ * Entrance for agents in other apps and for virtual machines on the network. The first frame presents the
+ * secret of the agent, or names one that was presented before. Everybody but an allowed agent gets one answer
+ * and loses the stream, so waiting for the user takes no session.
  */
 internal class AgentGate(
     private val core: RuntimeCore,
@@ -30,7 +34,7 @@ internal class AgentGate(
     /** Streams by UID that have no answer yet. */
     private val waiting = HashMap<Int, Int>()
 
-    /** [uid] is the one the kernel reports for the peer. */
+    /** [uid] is the one the kernel reports for the peer, or [GUEST_UID]. */
     fun accept(uid: Int, input: InputStream, output: OutputStream, stream: Closeable) {
         if (!enter(uid)) {
             telemetry.count("agent_crowded")
@@ -56,7 +60,7 @@ internal class AgentGate(
         try {
             val timeout = core.after(config.presentMillis, stream::close)
             try {
-                val reply = present(uid, frames, stream) ?: return
+                val reply = present(uid, frames, output, stream) ?: return
                 caller = reply.caller
                 Frames.write(output, Frames.PAIR_RESULT, buildJsonObject {
                     put("status", reply.status.name.lowercase())
@@ -66,19 +70,45 @@ internal class AgentGate(
                 timeout.cancel(false)
                 leave(uid)
             }
-            caller?.let { GuestSession(core, config, it.callerId, frames, output, stream, it).run() }
+            val limits = if (uid == GUEST_UID) config.copy(silenceMillis = config.guestSilenceMillis) else config
+            caller?.let { GuestSession(core, limits, it.callerId, frames, output, stream, it).run() }
         } finally {
             caller?.let { pairings.release(it, stream) }
         }
     }
 
-    private fun present(uid: Int, frames: FrameReader, stream: Closeable): Pairings.Reply? {
-        val frame = frames.next()
-        if (frame?.type != Frames.PAIR) return null
-        val renew = (frame.body["renew"] as? JsonPrimitive)?.booleanOrNull == true
-        val checkOnly = (frame.body["checkOnly"] as? JsonPrimitive)?.booleanOrNull == true
-        return pairings.present(uid, frame.body.string("secret").orEmpty(), frame.body.string("name").orEmpty(), renew, checkOnly, stream)
+    private fun present(uid: Int, frames: FrameReader, output: OutputStream, stream: Closeable): Pairings.Reply? {
+        val frame = frames.next() ?: return null
+        val name = frame.body.string("name").orEmpty()
+        val renew = frame.body.flag("renew")
+        val checkOnly = frame.body.flag("checkOnly")
+        return when (frame.type) {
+            Frames.PAIR -> pairings.present(uid, frame.body.string("secret").orEmpty(), name, renew, checkOnly, stream)
+            Frames.IDENTIFY -> {
+                val digest = pairings.digestOf(frame.body.string("key").orEmpty()) ?: return Pairings.Reply(Pairings.Status.UNKNOWN)
+                if (prove(digest, frame.body, frames, output)) pairings.presentDigest(uid, digest, name, renew, checkOnly, stream) else null
+            }
+            else -> null
+        }
     }
+
+    /**
+     * Another program can take the address of the Runtime while that does not run, and any app can reach it. So the
+     * Runtime shows first that it knows the secret, and then expects the same. The numbers of both sides are new on
+     * every stream, so nothing that was overheard or asked elsewhere is of use.
+     */
+    private fun prove(digest: String, request: JsonObject, frames: FrameReader, output: OutputStream): Boolean {
+        val theirs = request.string("nonce")?.takeIf(Proof::isNonce) ?: return false
+        val own = Proof.newNonce()
+        Frames.write(output, Frames.PROOF, buildJsonObject {
+            put("nonce", own)
+            put("proof", Proof.ofRuntime(digest, theirs, own))
+        })
+        val answer = frames.next()?.takeIf { it.type == Frames.PROOF }?.body?.string("proof") ?: return false
+        return Proof.matches(answer, Proof.ofClient(digest, theirs, own)).also { if (!it) telemetry.count("agent_unproved") }
+    }
+
+    private fun JsonObject.flag(key: String) = (this[key] as? JsonPrimitive)?.booleanOrNull == true
 
     private fun enter(uid: Int): Boolean = synchronized(waiting) {
         val own = waiting[uid] ?: 0

@@ -37,6 +37,7 @@ internal fun secret(n: Int) = n.toString(16).padStart(64, '0')
 /** The entries the user would see. */
 internal fun Pairings.requests() = snapshot().getValue("requests").jsonArray.map { it.jsonObject }
 internal fun Pairings.agents() = snapshot().getValue("agents").jsonArray.map { it.jsonObject }
+internal fun Pairings.streams(id: String) = agents().single { it.string("id") == id }.getValue("streams").toString().toInt()
 internal fun JsonObject.id() = string("id")!!
 
 class PairingsTest {

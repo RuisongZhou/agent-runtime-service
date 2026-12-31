@@ -1,15 +1,15 @@
 //! Microdroid payload for the AVF device test. Runs the real Guest Bridge in a virtual machine
 //! started by the Android Virtualization Framework, next to a stand-in for the Harness.
 //!
-//! With AVF the host connects to the guest, so the Bridge waits for the Runtime on [`BRIDGE_PORT`].
-//! The test sends calls to [`HARNESS_PORT`], and they come back to the host through the Bridge.
+//! The Bridge dials [`BRIDGE_PORT`] on the host, where `host-gateway` listens during the test. The test
+//! sends calls to [`HARNESS_PORT`] in the machine, and they come back to the host through the Bridge.
 
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use guest_bridge::{Bridge, Config};
-use runtime_client::{Call, Client, Context, Endpoint, Frame, Listener, Stream};
+use runtime_client::{Call, Client, Context, Endpoint, Frame, Stream};
 use serde_json::{Value, json};
 
 const BRIDGE_PORT: u32 = 7100;
@@ -27,21 +27,20 @@ pub extern "C" fn AVmPayload_main() -> i32 {
     }
 }
 
-fn listen(port: u32) -> io::Result<Listener> {
-    Endpoint::Vsock {
-        cid: libc::VMADDR_CID_ANY,
-        port,
-    }
-    .listen()
-}
-
 fn run() -> io::Result<()> {
     let bridge = Bridge::new(Config {
         connect_wait: Duration::from_secs(60),
         ..Config::default()
     });
-    let runtime = listen(BRIDGE_PORT)?;
-    let harness = listen(HARNESS_PORT)?;
+    let runtime = Endpoint::Vsock {
+        cid: libc::VMADDR_CID_HOST,
+        port: BRIDGE_PORT,
+    };
+    let harness = Endpoint::Vsock {
+        cid: libc::VMADDR_CID_ANY,
+        port: HARNESS_PORT,
+    }
+    .listen()?;
     let upstream = bridge.clone();
     std::thread::spawn(move || upstream.run_upstream(runtime));
     notify_ready();

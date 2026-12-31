@@ -25,9 +25,10 @@ class AgentAccessService : Service() {
     override fun onBind(intent: Intent): IBinder = object : IAgentAccess.Stub() {
         private val runtime = application as RuntimeApplication
 
-        /** Agents use the socket, apps use Binder. The records are the same. */
+        /** Agents use the socket, virtual machines the network and apps Binder. The records are the same. */
         private val acceptsAgents get() = resources.getBoolean(R.bool.guest_gateway_socket)
-        private val acceptsAnybody get() = acceptsAgents || resources.getBoolean(R.bool.app_access)
+        private val acceptsGuests get() = runtime.guestAddress() != null
+        private val acceptsAnybody get() = acceptsAgents || acceptsGuests || resources.getBoolean(R.bool.app_access)
 
         private fun manage(action: Catalog.(Pairings) -> String): String {
             enforceCallingPermission(ContractNames.PERMISSION_MANAGE_AGENTS, "agent access")
@@ -81,7 +82,7 @@ class AgentAccessService : Service() {
                 val selected = serviceIds.toSet()
                 val available = snapshot.entries.keys
                 when (action) {
-                    "allow" -> if (acceptsAgents) policy.allow(id, code, selected, available) else Pairings.Outcome.GONE
+                    "allow" -> if (acceptsAgents || acceptsGuests) policy.allow(id, code, selected, available) else Pairings.Outcome.GONE
                     "change" -> policy.change(id, selected, available)
                     "trust" -> policy.trust(AppIdentity(id, certificate), uid, selected, available)
                     else -> Pairings.Outcome.INVALID

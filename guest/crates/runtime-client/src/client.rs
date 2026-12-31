@@ -9,8 +9,8 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::clock::HostClock;
-use crate::envelope::{self, Context, PROTOCOL_VERSION, Response, code};
-use crate::frame::{self, Frame};
+use crate::envelope::{self, Context, Response, code};
+use crate::frame::{self, Encoding, Frame};
 use crate::outbox::Outbox;
 use crate::transport::Stream;
 
@@ -76,6 +76,7 @@ struct Shared {
     outbox: Outbox<Vec<u8>>,
     waiting: Mutex<Waiting>,
     welcome: RwLock<(Map<String, Value>, HostClock)>,
+    encoding: Encoding,
     stream: Stream,
 }
 
@@ -118,8 +119,8 @@ impl Client {
     /// Performs the handshake and starts the reader and writer threads.
     pub fn open(mut stream: Stream, name: &str) -> Result<(Self, Receiver<Notice>), ConnectError> {
         stream.set_read_timeout(HANDSHAKE_TIMEOUT)?;
-        Frame::new(frame::HELLO, json!({"protocolVersions": [PROTOCOL_VERSION], "client": name})).write(&mut stream)?;
-        let welcome = loop {
+        frame::hello(name).write(&mut stream)?;
+        let mut welcome = loop {
             let Some(answer) = Frame::read(&mut stream)? else {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             };
@@ -136,6 +137,7 @@ impl Client {
         };
         let clock = clock_of(&welcome).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "welcome has no valid time"))?;
         stream.set_read_timeout(Duration::ZERO)?;
+        let encoding = Encoding::take_chosen(&mut welcome);
 
         let shared = Arc::new(Shared {
             outbox: Outbox::new(256),
@@ -144,6 +146,7 @@ impl Client {
                 connected: true,
             }),
             welcome: RwLock::new((welcome, clock)),
+            encoding,
             stream: stream.try_clone()?,
         });
         let (notices, receiver) = channel();
@@ -216,7 +219,10 @@ impl Client {
     pub fn acknowledge(&self, event: &Map<String, Value>) {
         let body = json!({"serviceId": event.get("serviceId"), "subscriptionId": event.get("subscriptionId"), "count": 1});
         // Losing the connection also ends the subscription.
-        let _ = self.0.outbox.push_urgent(Frame::new(frame::ACK_EVENTS, body).encode());
+        let _ = self
+            .0
+            .outbox
+            .push_urgent(Frame::new(frame::ACK_EVENTS, body).encode_as(self.0.encoding));
     }
 
     pub fn close(&self) {
@@ -226,9 +232,9 @@ impl Client {
     fn send(&self, kind: &str, context: &Context, timeout: Duration, fields: Value) -> Pending {
         let request_id = crate::new_id();
         let deadline = self.0.welcome.read().unwrap().1.deadline(timeout);
-        let bytes = Frame::new(kind, envelope::request(&request_id, &deadline, context, fields)).encode();
+        let bytes = Frame::new(kind, envelope::request(&request_id, &deadline, context, fields)).encode_as(self.0.encoding);
         let (sender, answer) = channel();
-        let refusal = if bytes.len() > frame::MAX_FRAME_BYTES {
+        let refusal = if bytes.len() > 4 + frame::MAX_FRAME_BYTES {
             Some((code::INVALID_REQUEST, "the request is too large"))
         } else {
             let mut waiting = self.0.waiting.lock().unwrap();
@@ -259,7 +265,7 @@ impl Client {
 }
 
 impl Shared {
-    fn receive(&self, frame: Frame, notices: &Sender<Notice>) {
+    fn receive(&self, mut frame: Frame, notices: &Sender<Notice>) {
         // Nobody has to listen for notices.
         let notify = |notice| drop(notices.send(notice));
         match frame.kind.as_str() {
@@ -281,6 +287,7 @@ impl Shared {
                 frame.text("catalogRevision").unwrap_or_default().to_owned(),
             )),
             frame::WELCOME => {
+                Encoding::take_chosen(&mut frame.body);
                 if let Some(clock) = clock_of(&frame.body) {
                     *self.welcome.write().unwrap() = (frame.body, clock);
                     notify(Notice::Renewed);

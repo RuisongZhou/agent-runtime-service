@@ -1,10 +1,12 @@
-//! Length-prefixed JSON frames.
+//! Length-prefixed frames, in JSON or in their compact form.
 
 use std::io::{self, Read, Write};
 
 use serde_json::{Map, Value, json};
 
-/// Largest JSON body of a frame, matching the Runtime.
+use crate::proto;
+
+/// Largest content of a frame, matching the Runtime.
 pub const MAX_FRAME_BYTES: usize = 260 * 1024;
 
 pub const HELLO: &str = "hello";
@@ -26,12 +28,58 @@ pub const PONG: &str = "pong";
 pub const GUEST: &str = "guest";
 pub const PAIR: &str = "pair";
 pub const PAIR_RESULT: &str = "pairResult";
+pub const IDENTIFY: &str = "identify";
+pub const PROOF: &str = "proof";
 
 /// Kind of a frame whose content is not a valid message. Its length was fine, so the stream goes on.
 pub const MALFORMED: &str = "malformed";
 
 /// Deepest nesting the Runtime accepts in a request envelope.
 pub const MAX_ENVELOPE_DEPTH: usize = 40;
+
+/// What a peer has agreed to read. JSON is always possible.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Encoding {
+    #[default]
+    Json,
+    /// See [`crate::proto`].
+    Protobuf,
+}
+
+impl Encoding {
+    /// Picks one that the client offered in its `hello`.
+    pub fn offered(hello: &Map<String, Value>) -> Self {
+        let encodings = hello.get("encodings").and_then(Value::as_array);
+        match encodings.is_some_and(|encodings| encodings.contains(&json!(proto::ENCODING))) {
+            true => Self::Protobuf,
+            false => Self::Json,
+        }
+    }
+
+    /// Takes the answer out of a `welcome`. It only concerns the stream on which it arrived.
+    pub fn take_chosen(welcome: &mut Map<String, Value>) -> Self {
+        match welcome.remove("encoding") {
+            Some(encoding) if encoding == proto::ENCODING => Self::Protobuf,
+            _ => Self::Json,
+        }
+    }
+
+    /// Puts the answer into a `welcome`.
+    pub fn choose(self, welcome: &mut Map<String, Value>) {
+        if self == Self::Protobuf {
+            welcome.insert("encoding".to_owned(), json!(proto::ENCODING));
+        }
+    }
+}
+
+/// The first frame of a client.
+pub fn hello(client: &str) -> Frame {
+    let versions = [crate::envelope::PROTOCOL_VERSION];
+    Frame::new(
+        HELLO,
+        json!({"protocolVersions": versions, "encodings": [proto::ENCODING], "client": client}),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -56,11 +104,15 @@ impl Frame {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let json = json!({"type": self.kind, "body": self.body}).to_string();
-        let mut bytes = Vec::with_capacity(4 + json.len());
-        bytes.extend_from_slice(&(json.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(json.as_bytes());
-        bytes
+        with_length(json!({"type": self.kind, "body": self.body}).to_string().as_bytes())
+    }
+
+    /// In JSON as well when the frame has no other form.
+    pub fn encode_as(&self, encoding: Encoding) -> Vec<u8> {
+        match encoding {
+            Encoding::Json => self.encode(),
+            Encoding::Protobuf => proto::encode(self).map_or_else(|| self.encode(), |content| with_length(&content)),
+        }
     }
 
     pub fn write(&self, output: &mut impl Write) -> io::Result<()> {
@@ -72,35 +124,27 @@ impl Frame {
     /// resynchronised and has to be closed. Other callers may share the stream, so bad content in a
     /// complete frame is not an error but a frame of kind [`MALFORMED`].
     pub fn read(input: &mut impl Read) -> io::Result<Option<Self>> {
-        let mut length = [0u8; 4];
-        let first = loop {
-            match input.read(&mut length[..1]) {
-                Ok(count) => break count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+        Ok(read_content(input)?.map(|content| Self::parse(&content)))
+    }
+
+    /// Reads the content of a frame in either form.
+    pub fn parse(content: &[u8]) -> Self {
+        let frame = if proto::is_proto(content) {
+            proto::decode(content)
+        } else {
+            match serde_json::from_slice(content) {
+                Ok(Value::Object(mut frame)) => match (frame.remove("type"), frame.remove("body")) {
+                    (Some(Value::String(kind)), Some(Value::Object(body))) => Some(Self { kind, body }),
+                    _ => None,
+                },
+                _ => None,
             }
         };
-        if first == 0 {
-            return Ok(None);
-        }
-        input.read_exact(&mut length[1..])?;
-        let length = u32::from_be_bytes(length) as usize;
-        if length == 0 || length > MAX_FRAME_BYTES {
-            return Err(invalid("invalid frame length"));
-        }
-        let mut bytes = vec![0u8; length];
-        input.read_exact(&mut bytes)?;
-        let content = match serde_json::from_slice(&bytes) {
-            Ok(Value::Object(mut frame)) => match (frame.remove("type"), frame.remove("body")) {
-                (Some(Value::String(kind)), Some(Value::Object(body))) => Some(Self { kind, body }),
-                _ => None,
-            },
-            _ => None,
-        };
-        Ok(Some(content.unwrap_or_else(|| Self {
-            kind: MALFORMED.to_owned(),
-            body: Map::new(),
-        })))
+        frame.unwrap_or_else(Self::malformed)
+    }
+
+    pub fn malformed() -> Self {
+        Self::new(MALFORMED, json!({}))
     }
 
     /// Whether the Runtime would accept the nesting of this message.
@@ -109,7 +153,39 @@ impl Frame {
     }
 }
 
-fn fits(value: &Value, levels: usize) -> bool {
+/// Puts the length in front of the content.
+pub fn with_length(content: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(4 + content.len());
+    bytes.extend_from_slice(&(content.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(content);
+    bytes
+}
+
+/// The content of the next frame, see [`Frame::read`].
+pub fn read_content(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut length = [0u8; 4];
+    let first = loop {
+        match input.read(&mut length[..1]) {
+            Ok(count) => break count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    };
+    if first == 0 {
+        return Ok(None);
+    }
+    input.read_exact(&mut length[1..])?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > MAX_FRAME_BYTES {
+        return Err(invalid("invalid frame length"));
+    }
+    let mut content = vec![0u8; length];
+    input.read_exact(&mut content)?;
+    Ok(Some(content))
+}
+
+/// Whether objects and lists are nested at most this many levels deep.
+pub(crate) fn fits(value: &Value, levels: usize) -> bool {
     match value {
         Value::Object(map) => levels > 0 && map.values().all(|item| fits(item, levels - 1)),
         Value::Array(items) => levels > 0 && items.iter().all(|item| fits(item, levels - 1)),

@@ -5,8 +5,8 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use guest_bridge::{Bridge, Config};
-use runtime_client::frame::{self, Frame};
-use runtime_client::{Call, Client, Context, Endpoint, Listener, Notice, Status, Stream};
+use runtime_client::frame::{self, Encoding, Frame};
+use runtime_client::{Call, Client, Context, Endpoint, Listener, Notice, Status, Stream, proto};
 use serde_json::{Value, json};
 
 const SHORT: Duration = Duration::from_secs(3);
@@ -46,15 +46,24 @@ impl Setup {
         setup
     }
 
-    /// Accepts the Bridge as the Runtime would.
+    /// Accepts the Bridge as a Runtime that only knows JSON would.
     fn accept(&self, instance: &str) -> Runtime {
+        self.accept_with(instance, Encoding::Json)
+    }
+
+    fn accept_with(&self, instance: &str, encoding: Encoding) -> Runtime {
         let (mut stream, _) = self.runtime.accept().unwrap();
         stream.set_read_timeout(SHORT).unwrap();
-        assert_eq!(Frame::read(&mut stream).unwrap().unwrap().kind, frame::HELLO);
-        let welcome = json!({
+        let hello = Frame::read(&mut stream).unwrap().unwrap();
+        assert_eq!(
+            (hello.kind.as_str(), Encoding::offered(&hello.body)),
+            (frame::HELLO, Encoding::Protobuf)
+        );
+        let mut welcome = json!({
             "protocolVersion": "1", "instanceId": instance, "buildId": "test",
             "catalogRevision": "r1", "maxInFlight": 32, "time": "2026-12-22T02:00:00Z",
         });
+        encoding.choose(welcome.as_object_mut().unwrap());
         Frame::new(frame::WELCOME, welcome).write(&mut stream).unwrap();
         Runtime(stream)
     }
@@ -211,6 +220,25 @@ fn without_a_host_requests_are_certain_not_to_have_started() {
     );
 }
 
+/// The host closes a connection when it does not know the machine yet or has no Runtime to hand it to.
+#[test]
+fn a_host_that_turns_the_bridge_away_is_asked_again() {
+    let setup = Setup::new();
+    std::thread::scope(|scope| {
+        // Programs in the guest start before the host is ready for the machine.
+        let waiting = scope.spawn(|| setup.client());
+        for _ in 0..5 {
+            drop(setup.runtime.accept().unwrap());
+        }
+        let mut runtime = setup.accept("one");
+        let (client, _notices) = waiting.join().unwrap();
+        let pending = client.call(call("a"));
+        let request = runtime.next(frame::CALL);
+        runtime.answer(&request, json!({}));
+        assert_eq!(pending.wait().status, Status::Ok);
+    });
+}
+
 #[test]
 fn events_reach_their_subscriber_and_end_with_it() {
     let setup = Setup::new();
@@ -277,6 +305,115 @@ fn a_client_that_does_not_read_is_dropped_alone() {
     runtime.answer(&request, json!({}));
     assert_eq!(pending.wait().status, Status::Ok);
     while let Ok(Some(_)) = Frame::read(&mut stuck) {}
+}
+
+/// A client that shows the frames as they are.
+fn raw_client(setup: &Setup, encoding: Encoding) -> Stream {
+    let mut stream = endpoint(&setup.directory, "down").connect().unwrap();
+    stream.set_read_timeout(SHORT).unwrap();
+    let mut hello = frame::hello("raw");
+    if encoding == Encoding::Json {
+        hello.body.remove("encodings");
+    }
+    hello.write(&mut stream).unwrap();
+    let mut welcome = Frame::read(&mut stream).unwrap().unwrap();
+    assert_eq!(welcome.text("instanceId"), Some("one"));
+    assert_eq!(Encoding::take_chosen(&mut welcome.body), encoding);
+    stream
+}
+
+#[test]
+fn clients_and_runtimes_with_and_without_the_compact_form_work_together() {
+    use Encoding::{Json, Protobuf};
+    for (inside, host) in [(Json, Json), (Json, Protobuf), (Protobuf, Json), (Protobuf, Protobuf)] {
+        let setup = Setup::new();
+        let mut runtime = setup.accept_with("one", host);
+        let mut client = raw_client(&setup, inside);
+        // Sends a frame and returns how it arrives on the other side.
+        let pass = |from: &mut Stream, to: &mut Stream, sent: &Frame, encoding| {
+            std::io::Write::write_all(from, &sent.encode_as(encoding)).unwrap();
+            let content = frame::read_content(to).unwrap().unwrap();
+            assert_eq!(&Frame::parse(&content), sent, "{inside:?} {host:?}");
+            proto::is_proto(&content)
+        };
+        let payload = json!({"encoding": "application/json", "data": {"exact": 0.10, "text": "示例"}});
+        let call = Frame::new(frame::CALL, json!({"requestId": "r", "serviceId": "svc", "payload": payload}));
+        assert_eq!(pass(&mut client, &mut runtime.0, &call, inside), host == Protobuf);
+        let progress = Frame::new(frame::PROGRESS, json!({"requestId": "r", "sequence": 1, "payload": payload}));
+        assert_eq!(pass(&mut runtime.0, &mut client, &progress, host), inside == Protobuf);
+        let reference = json!({"serviceId": "svc", "subscriptionId": "s"});
+        let answer = json!({"requestId": "r", "status": "ok", "result": payload, "subscriptionRef": reference});
+        assert_eq!(
+            pass(&mut runtime.0, &mut client, &Frame::new(frame::RESPONSE, answer), host),
+            inside == Protobuf
+        );
+        let event = json!({"serviceId": "svc", "subscriptionId": "s", "sequence": 1, "payload": payload});
+        assert_eq!(
+            pass(&mut runtime.0, &mut client, &Frame::new(frame::EVENT, event), host),
+            inside == Protobuf
+        );
+        let acknowledged = Frame::new(
+            frame::ACK_EVENTS,
+            json!({"serviceId": "svc", "subscriptionId": "s", "count": 1}),
+        );
+        assert_eq!(pass(&mut client, &mut runtime.0, &acknowledged, inside), host == Protobuf);
+        // Something the compact form cannot express, for example from a later version, still arrives.
+        let later = Frame::new(frame::GET_HEALTH, json!({"requestId": "h", "serviceId": "svc", "later": [1]}));
+        assert!(!pass(&mut client, &mut runtime.0, &later, inside));
+
+        // After a reconnect the client is told in the form that it has agreed to.
+        drop(runtime);
+        let _runtime = setup.accept_with("two", if host == Json { Protobuf } else { Json });
+        let mut welcome = loop {
+            let frame = Frame::read(&mut client).unwrap().unwrap();
+            if frame.kind == frame::WELCOME {
+                break frame;
+            }
+        };
+        assert_eq!(Encoding::take_chosen(&mut welcome.body), inside);
+    }
+}
+
+#[test]
+fn compact_content_is_not_touched_and_only_the_runtime_judges_it() {
+    let setup = Setup::new();
+    let mut runtime = setup.accept_with("one", Encoding::Protobuf);
+    let mut client = raw_client(&setup, Encoding::Protobuf);
+    let request = |content: &str| {
+        let body = json!({"requestId": "r", "payload": {"encoding": "application/json", "data": "?".repeat(content.len() - 2)}});
+        let bytes = proto::encode(&Frame::new(frame::CALL, body)).unwrap();
+        let placeholder = format!("\"{}\"", "?".repeat(content.len() - 2));
+        let at = bytes
+            .windows(content.len())
+            .position(|bytes| bytes == placeholder.as_bytes())
+            .unwrap();
+        [&bytes[..at], content.as_bytes(), &bytes[at + content.len()..]].concat()
+    };
+    for content in [r#" {"b" : 1e999, "a":[ ] } "#, "{\"a\":NaN}"] {
+        let sent = request(content);
+        std::io::Write::write_all(&mut client, &frame::with_length(&sent)).unwrap();
+        assert_eq!(frame::read_content(&mut runtime.0).unwrap().unwrap(), sent);
+        runtime.send(frame::RESPONSE, json!({"requestId": "r", "status": "ok"}));
+        assert_eq!(Frame::read(&mut client).unwrap().unwrap().kind, frame::RESPONSE);
+    }
+}
+
+#[test]
+fn a_request_that_only_fits_in_the_compact_form_does_not_end_the_connection() {
+    let setup = Setup::new();
+    let mut runtime = setup.accept("one");
+    let mut client = raw_client(&setup, Encoding::Protobuf);
+    let data = "x".repeat(frame::MAX_FRAME_BYTES - 64);
+    let large = Frame::new(frame::CALL, json!({"requestId": "large", "payload": {"data": data}}));
+    let bytes = large.encode_as(Encoding::Protobuf);
+    assert!(bytes.len() <= 4 + frame::MAX_FRAME_BYTES && large.encode().len() > 4 + frame::MAX_FRAME_BYTES);
+    std::io::Write::write_all(&mut client, &bytes).unwrap();
+    let refusal = Frame::read(&mut client).unwrap().unwrap();
+    assert_eq!(refusal.body["error"]["message"], "the request is too large");
+    Frame::new(frame::GET_HEALTH, json!({"requestId": "small"}))
+        .write(&mut client)
+        .unwrap();
+    assert_eq!(runtime.next(frame::GET_HEALTH).text("requestId"), Some("small"));
 }
 
 #[test]

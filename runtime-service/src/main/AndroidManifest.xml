@@ -20,6 +20,8 @@
         android:protectionLevel="signature" />
 
     <uses-permission android:name="com.kylinos.ai.capability.permission.BIND_CAPABILITY_SERVICE" />
+    <!-- Android asks for it even when a socket only accepts virtual machines. The Runtime never connects anywhere. -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />

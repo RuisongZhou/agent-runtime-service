@@ -69,14 +69,18 @@ python3 scripts/device_tests.py --filter DiagnosticsTest  # 被动观察、权�
 
 ```sh
 scripts/guest_vm/prepare.sh                   # 只在首次使用 vm 方式前执行
-python3 scripts/guest_tests.py                # unix、loopback、vm 三种传输方式
+python3 scripts/guest_tests.py                # tcp、unix、loopback、vm 四种传输方式
 ```
+
+先运行一次设备测试，它会装好测试应用和测试 Service。`tcp` 用一个网络命名空间代替虚拟机，网络接口与 AVF 相同，用户允许虚拟机的步骤由测试应用代做。设备上正在运行 AVF 虚拟机时不能使用。
 
 ## AVF 测试
 
-需要支持 AVF 的设备，其他设备会自动跳过。先用 NDK 构建载荷：
+需要支持 AVF 的设备，其他设备会自动跳过。测试经 vsock 连接，由 `host-gateway` 代替管理虚拟机的组件，要先以 root 启动它，再用 NDK 构建载荷：
 
 ```sh
+adb push guest/target/aarch64-unknown-linux-musl/release/host-gateway /data/local/tmp/
+adb shell "nohup /data/local/tmp/host-gateway --listen vsock:any:7100 >/dev/null 2>&1 &"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android34-clang
 rustup target add aarch64-linux-android
 (cd guest && cargo build --release --target aarch64-linux-android -p avf-payload)

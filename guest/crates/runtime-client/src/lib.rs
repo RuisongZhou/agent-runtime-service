@@ -10,6 +10,7 @@ pub mod envelope;
 pub mod frame;
 pub mod outbox;
 pub mod pairing;
+pub mod proto;
 pub mod transport;
 
 pub use client::{Call, Client, ConnectError, Notice, Pending};
@@ -39,5 +40,9 @@ fn random_hex<const N: usize>() -> String {
         &mut bytes,
     )
     .expect("/dev/urandom is readable");
+    hex(&bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
