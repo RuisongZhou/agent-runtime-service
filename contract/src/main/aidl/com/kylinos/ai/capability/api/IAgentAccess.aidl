@@ -9,7 +9,7 @@ package com.kylinos.ai.capability.api;
  * Runtime keeps trying to store it, and the snapshot has "unsaved" set to true until then.
  */
 interface IAgentAccess {
-    /** JSON object with requests, agents and installed Services, see README. */
+    /** JSON object with requests, agents and installed Services, see docs/reference/management-api.md. */
     String getSnapshot();
     /** The code is the one the user compared, so the decision cannot apply to a later request. */
     String allow(String requestId, String code, in String[] serviceIds);

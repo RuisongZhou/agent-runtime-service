@@ -1,22 +1,23 @@
 # Service 接口参考
 
-本文供开发 Service 时查阅，第一次接入请先看[开发指南](Service开发指南.md)。
+本文供开发 Service 时查阅，第一次接入请先看[开发指南](../guides/develop-service.md)。
 
 ## 命名规则
 
-自有服务的 `serviceId` 用短词，如 `memory`、`phone`、`personal`；第三方用域名倒写，如 `com.example.notes`。不含点的短名要求与 Runtime 同签名或证书已配置为可信。手动允许应用不改变签名信任。
-
-能力 `id` 用动词，需要区分对象时用「对象.动词」，如 `tag.list`，不重复服务名。业务参数用完整单词和小驼峰，编号以 `Id` 结尾，如 `noteId`；固定选项使用有含义的词，不使用数字代号。协议字段名不变。
+- **`serviceId`**：第三方用域名倒写，如 `com.example.notes`。自有服务用短词，如 `memory`、`phone`、`personal`。不含点的短标识只接受与 Runtime 同签名或证书已配置为可信的应用，用户点「允许」不能解除这个限制。发布后不要再改，否则 Runtime 会把它当成另一个 Service，用户得重新授权。
+- **能力 `id`**：用动词，如 `search`、`add`。需要区分对象时用「对象.动词」，如 `tag.list`。不重复服务名。
+- **业务参数**：用完整单词和小驼峰，编号以 `Id` 结尾，如 `noteId`。固定选项用有含义的词，如 `summary` 和 `detail`，不用数字代号。
+- **协议字段**：`serviceId`、`capabilityId`、`sessionId` 等保持原名。
 
 ## 描述符字段
 
-描述符是 `assets` 下的 JSON 文件，由 Manifest 里的 `com.kylinos.ai.capability.descriptor` 指定。文件里不能有注释。Runtime 忽略不认识的字段名，[描述符测试](Service开发指南.md#描述符测试)遇到时会报错。
+描述符是 `assets` 下的 JSON 文件，由 Manifest 里的 `com.kylinos.ai.capability.descriptor` 指定。文件里不能有注释。Runtime 忽略不认识的字段名，[描述符测试](../guides/develop-service.md#描述符测试)遇到时会报错。
 
 ### Service
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `serviceId` | 是 | 全局标识，第三方用域名倒写。发布后不要改 |
+| `serviceId` | 是 | 全局标识，见[命名规则](#命名规则)。发布后不要改 |
 | `serviceVersion` | 是 | 你的发布版本，只用于显示和诊断 |
 | `name` | 是 | 用户和 Agent 都会看到 |
 | `description` | 否 | 会附在这个 Service 的每个工具说明里，只写各项能力都需要知道的内容 |
@@ -39,7 +40,7 @@
 | `cancellable` | `true`、`false` | 可选，默认 `false`，这时取消请求不会送到 Service |
 | `session` | `none`、`optional`、`required` | 可选，是否需要先打开业务会话，默认 `none` |
 | `interaction` | `none`、`user` | 可选，是否需要用户在屏幕上操作，默认 `none` |
-| `exclusiveResource` | `system.ui` | 可选，默认不占用。会弹出界面或自动点击时必须声明，见 [README 的界面占用](../README.md#界面占用) |
+| `exclusiveResource` | `system.ui` | 可选，默认不占用。会弹出界面或自动点击时必须声明，见[占用界面](../guides/develop-service.md#占用界面) |
 | `details` | JSON 对象 | 可选，补充数量上限、保留时间等 |
 
 ### 限制
@@ -49,9 +50,13 @@
 | 标识 | 128 个字符，可用字母、数字和 `_ . : @ / -` |
 | 描述符和每个 Schema 文件 | 64 KB |
 | 一个 Service 的能力 | 128 项 |
-| 单次调用的参数或返回 | 240 KB |
+| 单次调用的参数或返回 | 240 KB。加上外层字段后，单条请求或响应最多 256 KB |
+| 单个事件 | 32 KB |
+| 同时进行的调用 | 每个连接 32 个，每个 Service 32 个 |
 | 单次调用的时间 | 10 分钟。默认值由调用方决定：`client-sdk` 和 `runtime-cli` 为 10 秒，`runtime-mcp` 为 50 秒 |
 | `service-sdk` 默认的工作线程和排队位置 | 8 个和 32 个，占满后返回 `SERVICE_BUSY` |
+
+更大的数据请传引用，不要放进请求里。完整配置见 [`RuntimeConfig`](../../runtime-service/src/main/kotlin/com/kylinos/ai/capability/RuntimeConfig.kt) 和 [`ContractLimits`](../../contract/src/main/kotlin/com/kylinos/ai/capability/contract/ContractNames.kt)。
 
 ## 参数 Schema
 
@@ -69,9 +74,9 @@
 | `batch` | 一次处理多项，逐项返回结果 | `call.complete(result)`。部分失败时用 `call.fail(..., execution = PARTIAL, result = ...)` |
 | `job` | 耗时长，先受理再查询结果 | `call.accept(jobId, queryCapability)`，结束时调用 `finishJob(jobId)`。另外提供查询能力，重写 `onCancelJob` 处理取消 |
 | `subscription` | 持续推送事件 | `openStream` 后 `call.complete(subscription = ...)`。另外提供退订能力，在里面调用 `closeStream` |
-| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)`，关闭时调用 `finishSession(id)`，例子见 [README 的界面占用](../README.md#界面占用) |
+| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)`，关闭时调用 `finishSession(id)`，例子见[占用界面](../guides/develop-service.md#占用界面) |
 
-任务和会话没有报告结束时，Runtime 会让 Service 一直保持绑定，直到期限：任务为受理时的 `maxRunTime`，默认 1 小时；会话为 `expiresAtEpochMillis`，最长 1 小时，之后的答复再次带上同一个会话时重新计算。断开规则见[Service 什么时候运行](Service开发指南.md#service-什么时候运行)。
+任务和会话没有报告结束时，Runtime 会让 Service 一直保持绑定，直到期限：任务为受理时的 `maxRunTime`，默认 1 小时；会话为 `expiresAtEpochMillis`，最长 1 小时，之后的答复再次带上同一个会话时重新计算。断开规则见[Service 什么时候运行](../guides/develop-service.md#service-什么时候运行)。
 
 订阅的写法：
 
@@ -85,7 +90,7 @@ thread {
 
 订阅事件在 MCP 中以日志通知送达，许多 Agent 不会处理。重要状态要另外提供可以主动读取的能力。
 
-所有方式的完整例子见 [`FixtureService`](../testing/fixture-service/src/main/kotlin/com/example/fixture/FixtureService.kt)。不用 SDK 时可以直接实现 `ICapabilityService`，参考 [`RawService`](../testing/fixture-service/src/main/kotlin/com/example/fixture/RawService.kt)，在 Manifest 的 `<application>` 里声明 `com.kylinos.ai.capability.interface.min` 和 `com.kylinos.ai.capability.interface.max`（目前都是 `1`），并自行完成[自查表末尾](Service开发自查表.md#runtime-和-sdk-已经负责的部分)列出的 SDK 职责。
+所有方式的完整例子见 [`FixtureService`](../../testing/fixture-service/src/main/kotlin/com/example/fixture/FixtureService.kt)。不用 SDK 时可以直接实现 `ICapabilityService`，参考 [`RawService`](../../testing/fixture-service/src/main/kotlin/com/example/fixture/RawService.kt)，在 Manifest 的 `<application>` 里声明 `com.kylinos.ai.capability.interface.min` 和 `com.kylinos.ai.capability.interface.max`（目前都是 `1`），并自行完成[自查表末尾](service-checklist.md#runtime-和-sdk-已经负责的部分)列出的 SDK 职责。
 
 ## Agent 实际看到什么
 
@@ -125,7 +130,7 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 | `DUPLICATE_SERVICE_ID` | 别的应用先启用了同一个 `serviceId` |
 | `CONTRACT_CONFLICT` | 运行中的 Service 报告的能力与 APK 里的描述符不一致 |
 
-调用时的错误码见 [README](../README.md#返回结果与重试)。用户没有给调用方勾选这个 Service 时，返回 `CAPABILITY_UNAVAILABLE`，与没有安装时相同。
+调用时的错误码见[返回结果与错误码](results-and-errors.md#错误码)。用户没有给调用方勾选这个 Service 时，返回 `CAPABILITY_UNAVAILABLE`，与没有安装时相同。
 
 ## 调用方标识
 
@@ -138,18 +143,3 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 | 虚拟机 | `guest:虚拟机标识` | 由管理虚拟机的组件决定 |
 
 `callerName` 可能重名，也可能由对方自报，只用于显示。`sessionId` 和 `projectId` 由调用方填写，不能作为权限依据。
-
-## 应用的授权状态
-
-与 Runtime 同签名的应用和系统特权应用自动获得 `ACCESS_RUNTIME` 权限，可以使用全部已启用的服务。其他应用由用户允许，之后可能遇到：
-
-| 发生的事 | 应用收到 | 怎么恢复 |
-|---|---|---|
-| 用户拒绝，或 5 分钟内没有处理 | `onRefused` | 用户要求时调用 `requestAccess()` |
-| 用户撤销接入 | 正在执行的调用完成后断开，然后 `onRefused` | 用户先在「Runtime 管理」点「恢复接入」，应用再调用 `requestAccess()` 或重新创建客户端 |
-| 用户移出名单 | 同上 | 调用 `requestAccess()` |
-| 用户改了勾选的服务 | `onCatalogChanged`，取消的服务返回 `CAPABILITY_UNAVAILABLE` | 由用户重新勾选 |
-| 用同一证书更新，或重启 | 自动重连 | 不需要处理 |
-| 换了签名证书 | 视为另一个应用，重新申请 | 用户先移出旧记录，再允许 |
-
-每个应用 10 分钟内最多申请 6 次。授权属于整个应用，应用里运行的 Agent 与它共用一条授权和 4 个连接名额。使用共享 UID 或多个签名证书的应用无法接入，Runtime 只接受与它在同一 Android 用户下的应用。

@@ -12,7 +12,7 @@ android {
         minSdk = 34
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    // Directory with arm64-v8a/libavf_payload.so, see README. Without it the AVF test is skipped.
+    // Directory with arm64-v8a/libavf_payload.so, see CONTRIBUTING.md. Without it the AVF test is skipped.
     avfPayloadDir.orNull?.let { sourceSets["androidTest"].jniLibs.directories.add(it) }
 }
 

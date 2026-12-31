@@ -1,14 +1,13 @@
 # Service 开发自查表：难以发现的问题
 
-适用于接入 Runtime 的所有 Service。依据本仓库的代码、PR #9 和 PR #10 的评审，以及几个 Service 的接入和评审经验整理。开发步骤见 [Service 开发指南](Service开发指南.md)，接入时必须满足的约束见[设计文档 §4.5](RuntimeService设计.md#45-service-设计约束)。
+适用于接入 Runtime 的所有 Service。依据本仓库的代码、PR #9 和 PR #10 的评审，以及几个 Service 的接入和评审经验整理。开发步骤见 [Service 开发指南](../guides/develop-service.md)，接入时必须满足的约束见[设计文档 §4.5](../design/runtime-service.md#45-service-设计约束)。
 
 这些问题平时测试大多能通过，只在特定时机出现，例如排队时、断开时、写盘失败时或两次操作同时发生时。
 
 ## 命名检查
 
-- [ ] 自有服务使用 `memory`、`phone`、`personal` 等短词，签名与 Runtime 相同或列入可信配置。第三方 `serviceId` 用域名倒写。换成不受信的签名后，不带点的标识应报 `RESERVED_SERVICE_ID`，用户允许也不能占用。
-- [ ] 能力名用动词，区分对象时用「对象.动词」，不重复服务名。
-- [ ] 参数用完整单词和小驼峰，编号以 `Id` 结尾，如 `noteId`；固定选项用有含义的词，不用数字代号。核对描述符、Schema、调用代码和示例是否一致。
+- [ ] `serviceId`、能力名和参数名符合[命名规则](service-api.md#命名规则)，描述符、Schema、调用代码和示例一致。
+- [ ] 使用短标识的自有服务，签名与 Runtime 相同或列入可信配置。换成不受信的签名后应报 `RESERVED_SERVICE_ID`，用户允许也不能占用。
 
 ## 怎么用
 

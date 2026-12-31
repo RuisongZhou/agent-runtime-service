@@ -2,7 +2,7 @@
 
 Service 是提供能力的 Android 组件，写在你自己的 APK 里。装到设备上后，Runtime 会找到它，Agent 和其他应用就能调用它的能力。
 
-本文带你写一个“记事”Service，它可以搜索和新增记事。章节按开发顺序排列，第一次接入从头读即可。描述符字段、错误码和数量限制放在[接口参考](Service接口参考.md)里，用到时再查。
+本文带你写一个“记事”Service，它可以搜索和新增记事。章节按开发顺序排列，第一次接入从头读即可。描述符字段、错误码和数量限制放在[接口参考](../reference/service-api.md)里，用到时再查。
 
 ## 目录
 
@@ -22,14 +22,14 @@ Service 是提供能力的 Android 组件，写在你自己的 APK 里。装到�
   - [编写描述符](#编写描述符)
   - [实现 Service](#实现-service)
   - [耗时较长的工作](#耗时较长的工作)
+  - [Service 什么时候运行](#service-什么时候运行)
+  - [占用界面](#占用界面)
   - [需要用户确认的操作](#需要用户确认的操作)
 - [四、安装和调试](#四安装和调试)
   - [描述符测试](#描述符测试)
   - [安装和试调](#安装和试调)
   - [找个 Agent 试一试](#找个-agent-试一试)
 - [五、调用能力](#五调用能力)
-  - [应用怎么调用](#应用怎么调用)
-  - [应用怎么获得授权](#应用怎么获得授权)
   - [兼顾两类调用方](#兼顾两类调用方)
   - [在 Service 里调用其他 Service](#在-service-里调用其他-service)
 - [六、上线和升级](#六上线和升级)
@@ -52,7 +52,7 @@ flowchart LR
 
 ### 先跑示例工程
 
-动手之前，建议先按[快速上手](../README.md#快速上手)跑通 Runtime 环境。然后复制[示例记事本](../examples/notes/README.md)，按它的说明打包即可构建。它有界面，也提供 `search` 和 `add` 两项能力，和下文讲解的是同一个场景，适合用作新工程的起点。
+动手之前，建议先按[快速上手](../../README.md#快速上手)跑通 Runtime 环境。然后复制[示例记事本](../../examples/notes/README.md)，按它的说明打包即可构建。它有界面，也提供 `search` 和 `add` 两项能力，和下文讲解的是同一个场景，适合用作新工程的起点。
 
 ## 二、设计能力
 
@@ -70,11 +70,9 @@ flowchart LR
 
 ### 选择标识和参数名
 
-- 自有服务用 `memory`、`phone`、`personal` 这样的短词作 `serviceId`。不带点的标识只接受与 Runtime 同签名或已配置可信证书的应用。第三方用域名倒写，例如 `com.example.notes`。用户点击「允许」不会授予短名资格。
-- 能力名用动词，如 `search`、`add`。要区分对象时用「对象.动词」，如 `tag.list`，不要把服务名再写一遍。
-- 参数用完整单词和小驼峰，编号以 `Id` 结尾，如 `noteId`。固定选项用有含义的词，如 `summary` 和 `detail`，不用数字代号。协议字段 `serviceId`、`capabilityId`、`sessionId` 等保持原名。
+第三方的 `serviceId` 用域名倒写，例如 `com.example.notes`。发布后不要再改，否则 Runtime 会把它当成另一个 Service，用户得重新授权。
 
-`serviceId` 发布后不要再改，否则 Runtime 会把它当成另一个 Service，用户得重新授权。
+能力名用动词，如 `search`、`add`。参数用完整单词和小驼峰，如 `noteId`。自有服务的短标识、能力名怎么区分对象等完整规则见[命名规则](../reference/service-api.md#命名规则)。
 
 ### 写好说明
 
@@ -107,15 +105,11 @@ call.fail("CONFLICT", "这条记事已被修改，请重新搜索后再试", Exe
 
 ### 重试和确认
 
-调用方收不到结果时，会按 `retryPolicy` 决定怎么办。表里的幂等键是调用方给一次操作的唯一编号，重试时沿用同一个。
+调用方收不到结果时，会按你声明的 `retryPolicy` 决定能不能再试一次，完整规则见[重试规则](../reference/results-and-errors.md#重试规则)。这样选择：
 
-| 取值 | 适合 | 调用方会怎么做 |
-|---|---|---|
-| `read_only` | 查询 | 直接再调用一次 |
-| `safe` | 能按幂等键去重的写入 | 用同一个键重试 |
-| `unsafe` | 点击、发送等无法去重的操作 | 先查询当前状态，再决定 |
-
-写入尽量做成 `safe`，做不到就如实写 `unsafe`，并提供查询状态的能力。
+- 查询写 `read_only`。
+- 写入尽量做成 `safe`：调用方每次都会带上幂等键，也就是一次操作的唯一编号，你按它去重。
+- 点击、发送等无法去重的操作如实写 `unsafe`，并提供查询状态的能力。
 
 支付、发送、删除这类操作要让用户在屏幕上确认，由你的 Service 弹出界面。不要用 `confirmed: true` 这样的参数代替，Agent 自己就能填上。会弹出界面的能力还要声明 `exclusiveResource`，写法见[需要用户确认的操作](#需要用户确认的操作)。
 
@@ -123,14 +117,14 @@ call.fail("CONFLICT", "这条记事已被修改，请重新搜索后再试", Exe
 
 ### 添加依赖
 
-**使用离线包。** 从[发布页](https://github.com/RuisongZhou/agent-runtime-service/releases)下载 `agent-runtime-sdk-1.0.0-alpha.2.zip` 和 `SHA256SUMS`，放在同一个目录。发布页还没有这个版本时，在 Runtime 仓库根目录执行 `./gradlew sdkZip`，压缩包在 `build/distributions/` 下，不用校验。进入该目录，校验压缩包后把 SDK 解压到应用工程。将下面的 `my-app` 换成工程根目录的绝对路径：
+**使用离线包。** 从[发布页](https://github.com/RuisongZhou/agent-runtime-service/releases)下载 `agent-runtime-sdk-1.0.0-alpha.2.zip` 和 `SHA256SUMS`，放在同一个目录。发布页上的 0.8.0 是测试版，不能用于 1.0 的 Runtime。还没有 1.0 的版本时，在 Runtime 仓库根目录执行 `./gradlew sdkZip`，压缩包在 `build/distributions/` 下，不用校验。进入该目录，校验压缩包后把 SDK 解压到应用工程。将下面的 `my-app` 换成工程根目录的绝对路径：
 
 ```sh
 shasum -a 256 --ignore-missing -c SHA256SUMS
 unzip agent-runtime-sdk-1.0.0-alpha.2.zip 'maven/*' -d my-app
 ```
 
-解压后 `maven/` 和 `settings.gradle.kts` 同级。离线包包含三个构件的 AAR、POM、Gradle 元数据和源码包，不包含 Android 工具链和第三方依赖。无需克隆 Runtime 或安装其他 Service。要先试跑，按[示例记事本](../examples/notes/README.md)操作。
+解压后 `maven/` 和 `settings.gradle.kts` 同级。离线包包含三个构件的 AAR、POM、Gradle 元数据和源码包，不包含 Android 工具链和第三方依赖。无需克隆 Runtime 或安装其他 Service。要先试跑，按[示例记事本](../../examples/notes/README.md)操作。
 
 在现有的仓库列表里加入本地仓库。不要单独拷贝 AAR，那样会丢失传递依赖。
 
@@ -231,11 +225,11 @@ Runtime 靠这个 Action 找到你，所以除了组件名和描述符路径，�
 }
 ```
 
-**实际文件里不能有注释**，否则描述符校验失败。可以直接复制示例工程里[不带注释的版本](../examples/notes/src/main/assets/capability/service.json)。
+**实际文件里不能有注释**，否则描述符校验失败。可以直接复制示例工程里[不带注释的版本](../../examples/notes/src/main/assets/capability/service.json)。
 
 描述符里不用写 SDK 或 Runtime 的版本，SDK 会自动声明。
 
-字段名写错时，Runtime 只会忽略它。例如把 `cancellable` 写成 `cancelable`，这项能力就按默认值处理，不能取消。[描述符测试](#描述符测试)能发现这类错误，请一定加上。各字段的取值和其他可选字段的用法见[描述符字段](Service接口参考.md#描述符字段)。
+字段名写错时，Runtime 只会忽略它。例如把 `cancellable` 写成 `cancelable`，这项能力就按默认值处理，不能取消。[描述符测试](#描述符测试)能发现这类错误，请一定加上。各字段的取值和其他可选字段的用法见[描述符字段](../reference/service-api.md#描述符字段)。
 
 每项能力的参数格式单独写成 JSON Schema。`schemas/search-input.json`：
 
@@ -344,7 +338,7 @@ if (job.created) background.execute {
 
 `finishJob` 告诉 Runtime 这项工作做完了，原因见[Service 什么时候运行](#service-什么时候运行)。
 
-持续推送事件、连续操作界面等其他方式见[调用方式](Service接口参考.md#调用方式)。
+持续推送事件、连续操作界面等其他方式见[调用方式](../reference/service-api.md#调用方式)。
 
 ### Service 什么时候运行
 
@@ -361,6 +355,46 @@ if (job.created) background.execute {
 不在 Service 类里时，用 `CapabilityService.finishJob(NoteService::class.java, jobId)`。忘了报告结束不会出错，只是连接要到上限才会断开，「Runtime 管理」也会一直显示有未做完的工作。
 
 有任务也不能保证进程一直在。系统内存不足、用户强行停止或 Runtime 更新时，任务都可能中断，所以仍要把进度写进磁盘。
+
+### 占用界面
+
+会弹出界面或自动点击的能力必须声明 `"exclusiveResource": "system.ui"`。**同一时间只有一个 Service 能占用界面**，其他界面操作会立即收到 `RESOURCE_BUSY`。平台不排队，由调用方决定是否稍后再试。
+
+- **调用方**：虚拟机内的调用必须带 `sessionId`。
+- **Service**：每一步界面操作都放在 `call.lease!!.use { }` 里。占用失效后，这里会抛出 `HoldReleasedException`，旧任务就不会再碰界面。
+- **释放**：`complete` 和 `fail` 默认同时释放占用。
+
+需要连续操作多步时，可以保留占用，直到会话关闭：
+
+```kotlin
+// 会话：保留 system.ui，直到会话关闭
+private fun openPage(call: CapabilityCall) {
+    val lease = call.lease!!
+    val session = SessionRef().also {
+        it.id = lease.holdId
+        it.closeCapability = "page.close"
+    }
+    call.complete(session = session, hold = HoldState.RESERVED)
+}
+
+private fun closePage(call: CapabilityCall, id: String) {
+    holds.find(id)?.takeIf { it.callerId == call.callerId }?.let {
+        it.release()
+        finishSession(id)   // 会话不再算作未做完的工作
+    }
+    call.complete()
+}
+```
+
+用户的操作优先。自动点击的 Service 应在每一步之前确认页面符合预期，发现用户介入就停止，并返回 `USER_INTERRUPTED`。
+
+占用界面的 Service 断开后，平台这样处理：
+
+| 情况 | 占用 |
+|---|---|
+| 已卸载，进程已退出 | 立即解除 |
+| 进程已退出，30 秒内没有恢复 | 解除 |
+| 进程仍在运行但没有响应 | 保留，其他界面操作收到 `RESOURCE_UNCONFIRMED` |
 
 ### 需要用户确认的操作
 
@@ -436,7 +470,7 @@ fun descriptorIsValid() {
 
 ### 安装和试调
 
-安装 APK 后，打开[「Runtime 管理」](../README.md#runtime-管理)，在「提供服务的应用」里允许它。与 Runtime 同签名的应用会自动启用。然后用命令行调用：
+安装 APK 后，打开[「Runtime 管理」](runtime-console.md#管理提供服务的应用)，在「提供服务的应用」里允许它。与 Runtime 同签名的应用会自动启用。然后用命令行调用：
 
 ```sh
 runtime-cli call com.example.notes add 1.0 '{"text":"买牛奶"}' --key first-note
@@ -451,7 +485,7 @@ runtime-cli call com.example.notes search 1.0 '{"query":"牛奶"}'
 |---|---|
 | 短标识仅限可信签名的应用 | 第三方请改用域名倒写的 `serviceId` 后重新构建 |
 | 找不到这个应用 | 组件有没有导出，Action 有没有写对 |
-| 显示接入失败 | 按[失败代码](Service接口参考.md#接入失败的代码)修改，多半是描述符或 Schema 有错 |
+| 显示接入失败 | 按[失败代码](../reference/service-api.md#接入失败的代码)修改，多半是描述符或 Schema 有错 |
 | 更新 Runtime 后可用 | 能力用到了设备上的 Runtime 还不支持的功能 |
 | 应用需要更新 | 应用是用 0.8.0 或更早的测试版 SDK 构建的，换成 1.0 重新构建 |
 | 显示待允许 | 还没有点「允许」 |
@@ -463,41 +497,7 @@ runtime-cli call com.example.notes search 1.0 '{"query":"牛奶"}'
 
 ## 五、调用能力
 
-应用使用同一套能力，你不用再写接口。
-
-### 应用怎么调用
-
-应用引入 `client-sdk` 后（见[添加依赖](#添加依赖)），可以这样调用：
-
-```kotlin
-val client = RuntimeClient(context, "记事本", object : RuntimeClient.Listener {
-    override fun onConnected(welcome: Welcome) = show("可以使用")
-    override fun onAccessPending() = show("请打开「Runtime 管理」，允许本应用使用记事")
-    override fun onRefused(error: Exception) = show("无法使用：${error.message}")
-})
-
-fun add(text: String, key: String) = client.call(
-    serviceId = "com.example.notes",
-    capabilityId = "add",
-    version = "1.0",
-    payload = buildJsonObject { put("text", text) },
-    idempotencyKey = key,
-).result.thenAccept { response ->
-    when (response.status) {
-        CallStatus.OK -> show("已保存")
-        CallStatus.UNKNOWN -> show("不确定是否已保存，请用同一个键重试")
-        else -> show("没有保存：${response.error?.message}")
-    }
-}
-```
-
-`call` 不会阻塞当前线程，默认等 10 秒，可以用 `timeout` 参数修改。创建客户端后可以马上调用，还没连上 Runtime 时，SDK 会在这段时间内自动等待。用户还没有允许时，调用立即失败，错误码是 `ACCESS_PENDING`。这些回调不一定在主线程上，更新界面前要切换线程。整个进程共用一个客户端就够了。
-
-### 应用怎么获得授权
-
-与 Runtime 同签名的应用和系统特权应用可以直接使用，其他应用要经用户允许。第一次连接时，SDK 会自动提交申请并回调 `onAccessPending`，这时应提示用户去「Runtime 管理」处理。用户允许后 SDK 会自动连上，不用重启应用。
-
-用户拒绝或撤销后，应用会收到 `onRefused`。此时不要自动重新申请，放一个按钮，等用户点击后再调用 `requestAccess()`。如果是撤销，用户还要先在「Runtime 管理」里恢复接入。其他情况见[应用的授权状态](Service接口参考.md#应用的授权状态)。
+应用使用同一套能力，你不用再写接口。应用怎么引入 SDK、获得授权和发起调用，见[在 Android 应用里调用能力](call-from-android.md)。本节说明你的 Service 要注意什么。
 
 ### 兼顾两类调用方
 
@@ -585,7 +585,7 @@ val key = UUID.nameUUIDFromBytes("${call.callerId}\n${call.idempotencyKey}".toBy
 - [ ] 真实的 Agent 能选对工具，出错时能正确处理。
 - [ ] 换一个签名不同的应用，走一遍申请、允许、拒绝和撤销。
 
-有些问题只在排队、断开、写盘失败或进程被杀时才出现，请再对照[自查表](Service开发自查表.md)检查一遍。设计评审使用[设计约束 C1 至 C17](RuntimeService设计.md#45-service-设计约束)。
+有些问题只在排队、断开、写盘失败或进程被杀时才出现，请再对照[自查表](../reference/service-checklist.md)检查一遍。设计评审使用[设计约束 C1 至 C17](../design/runtime-service.md#45-service-设计约束)。
 
 ### 升级能力
 
@@ -597,11 +597,13 @@ val key = UUID.nameUUIDFromBytes("${call.callerId}\n${call.idempotencyKey}".toBy
 
 ### 升级 SDK
 
-只需要看 SDK 版本，不用考虑设备上的 Runtime 是哪个版本。用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用：
+只需要看 SDK 版本，不用考虑设备上的 Runtime 是哪个版本。用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用。对开发者的影响如下，完整规则见[版本规则](../design/runtime-service.md#44-版本规则)：
 
 - **Runtime 更新后**，已发布的应用不用重新构建。
 - **SDK 比 Runtime 新时**，原有功能照常使用。只有用到新功能的地方受影响：调用返回 `RUNTIME_OUTDATED` 且没有执行，Service 的那一项能力停用，「Runtime 管理」显示“更新 Runtime 后可用”。
 - **升级到 SDK 2.0 这样的主版本时**，再看它的说明，可能需要更新的 Runtime。
+
+0.7.0 和 0.8.0 是测试版，用它们构建的应用在 1.0 的 Runtime 上会显示“应用需要更新”，要换成 1.0 的 SDK 重新构建。
 
 以上从 1.0 正式版开始生效。`1.0.0-alpha.2` 这样的预发布版本接口还可能变化，换版本时请更新 Runtime 并重新构建应用。
 

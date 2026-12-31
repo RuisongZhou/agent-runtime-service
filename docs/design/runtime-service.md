@@ -46,13 +46,13 @@ Guest Bridge 内置在虚拟机镜像中，是 Guest 访问宿主的唯一出口
 | 组件 | 职责 | 持有的状态 |
 |---|---|---|
 | Harness | 管理 Agent 会话，规划和决策，选择能力与参数，编排跨 Service 流程，根据结果决定继续、修复或停止 | 会话、任务计划和检查点 |
-| Guest Bridge | 为虚拟机内的 CLI、SDK 和 MCP 统一连接宿主，复用连接，转发请求和通知 | 可重建的连接，以及在途请求和订阅的归属 |
-| RuntimeService | 准入、发现、路由、转发、限流、超时、取消、共享资源协调和运行观测 | 可重建的目录、连接和在途调用，以及 Service 准入、标识归属、智能体授权和资源占用记录 |
+| Guest Bridge | 见[模块边界](modules.md) | 可重建的连接，以及在途请求和订阅的归属 |
+| RuntimeService | 见[模块边界](modules.md) | 可重建的目录、连接和在途调用，以及 Service 准入、标识归属、智能体授权和资源占用记录 |
 | MemoryService | 对话记忆的记录、检索和恢复 | 记忆记录与索引 |
 | FusionSearch | 设备多源搜索和内容同步 | 同步进度与业务索引 |
 | PhoneUseService | 提供界面操作能力，声明资源需求并报告占用状态 | 业务会话与实际执行状态 |
 
-代码中各模块的输入、输出和不负责的事项见[模块边界](模块边界.md)。
+本仓库各模块的职责、输入、输出和不负责的事项都写在[模块边界](modules.md)里，上表只补充仓库之外的组件和状态归属。
 
 ### 2.3 边界原则
 
@@ -180,7 +180,7 @@ Runtime、Service 和调用方各自更新，不比较发布版本号，只看�
 
 ### 4.5 Service 设计约束
 
-开发步骤和接口写法见 [Service 开发指南](Service开发指南.md)。新 Service 在设计时逐条确认下列约束，评审时按编号核对。“必须”是接入条件，“应当”允许例外，但要写明理由。标有 SDK 的部分已由 Service SDK 实现，直接实现 `ICapabilityService` 时须自行完成。每条约束对应的故障现象和测试方法见 [Service 开发自查表](Service开发自查表.md)，末列为其条目编号。
+开发步骤和接口写法见 [Service 开发指南](../guides/develop-service.md)。新 Service 在设计时逐条确认下列约束，评审时按编号核对。“必须”是接入条件，“应当”允许例外，但要写明理由。标有 SDK 的部分已由 Service SDK 实现，直接实现 `ICapabilityService` 时须自行完成。每条约束对应的故障现象和测试方法见 [Service 开发自查表](../reference/service-checklist.md)，末列为其条目编号。
 
 **声明与受理**
 
@@ -261,24 +261,13 @@ Runtime 从宿主确认调用主体并向 Service 注入 `callerId`。Harness �
 
 ### 5.4 调用结果
 
-| 状态 | 含义 | 调用方的处理 |
-|---|---|---|
-| ok | 本次调用已完成 | 使用结果或返回的引用 |
-| accepted | Service 已受理长任务 | 凭 JobRef 查询或取消，受理回执不代表任务完成 |
-| error | 未派发或 Service 明确报告失败 | 结合错误码与可选的 error.execution 判断已产生的影响 |
-| unknown | 请求已派发，但没有收到确定结果 | 按能力声明的重试规则处理 |
+每次调用得到 `ok`、`accepted`、`error` 或 `unknown` 四种状态之一。各状态的含义、执行影响和重试规则见[返回结果与错误码](../reference/results-and-errors.md)，设计上有三点：
 
-仅 `error` 状态可带 `error.execution`。`not_started` 表示确认未执行，`partial` 表示部分执行，`executed` 表示已执行并产生影响。省略时执行影响未知。`unknown` 表示缺少权威回执。即使失败已确认，也不能推断操作没有发生。
+- **失败和未知分开。** `error` 表示未派发或 Service 明确报告失败，可用 `error.execution` 说明执行影响。`unknown` 表示请求已派发但缺少权威回执。即使失败已确认，也不能推断操作没有发生。
+- **受理和完成分开。** `accepted` 只表示 Service 已受理长任务，凭 JobRef 查询或取消。
+- **能否重试由能力声明。** 分为只读、可安全重试和不可重试，未声明时按不可重试处理。Harness 据此处理结果或执行影响未知的情况，重试时新建 requestId。
 
-每项能力声明重试规则，Harness 按下表处理结果或执行影响未知的情况。
-
-| 重试规则 | 适用能力 | 结果未知时的处理 |
-|---|---|---|
-| 只读 | 查询、搜索、读取快照 | 直接重试 |
-| 可安全重试 | Service 按公共字段 idempotencyKey 判重的操作 | 新建 requestId，复用原键及原业务参数 |
-| 不可重试 | 点击、输入、发送等重复执行会产生新影响的操作 | 先查询任务或现场，确认未执行后再发起，无法确认时交给用户 |
-
-未声明重试规则的能力按不可重试处理。平台不自动重放请求。能力要求用户确认时，Harness 按该能力的契约处理。取消受理与任务最终状态分别报告，取消前已完成的动作可能保留。对支持幂等受理的任务，即使首次回执丢失，也能按 §12.1 取回原任务。
+平台不自动重放请求。能力要求用户确认时，Harness 按该能力的契约处理。取消受理与任务最终状态分别报告，取消前已完成的动作可能保留。对支持幂等受理的任务，即使首次回执丢失，也能按 §12.1 取回原任务。
 
 ## 6. 交互模式与消息传递
 
@@ -503,24 +492,7 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 
 ### 8.2 应用功能（规划，尚未实现）
 
-调用路径为“智能体 → Runtime → 应用功能 Service → 系统 AppFunctions → 第三方应用”。应用功能 Service 持有系统调用权限。自研 Service 仍通过 §5.2 的 SPI（AIDL）接入。Harness 优先用 AppFunctions，只有确认应用未接入时才由已获授权的 PhoneUseService 操作界面，不能借此绕过拒绝或重做结果未知的操作。查询为空、包不可见、功能停用或登记延迟都不能证明应用未接入。
-
-**固定能力。** 应用功能 Service 只声明三项能力，分别查询有哪些功能、查看指定功能的参数和用法、执行指定功能。应用装卸只改变查询结果，Runtime 目录不变，两端都无需更新。逐项展开成工具需要 Runtime 支持动态能力，工具列表也会过长。
-
-**授权与确认**
-
-- 首次收到某个 `callerId` 的调用时，Service 将该智能体记为待授权。用户在 Service 自带的设置页按 `callerId` 勾选应用，默认全关，新装应用也不勾选。“Runtime 管理”只提供跳转入口。同一受信应用内共用 `callerId` 的智能体共用勾选项，分开授权须有各自的 `callerId`。重新配对或恢复接入按 §19 处理。
-- 授权记录包括 `callerId`、目标应用的包名和签名证书、获准的功能及其定义。卸载后清除该应用的授权。升级新增的功能，以及标识相同但参数或操作含义变化的功能，都要先标为待确认，不随原授权放开。
-- 查询和查看用法只返回已授权应用中已获准的功能，直接指定功能也要检查授权。发送、删除、支付等敏感操作由 Service 向用户逐次确认目标和参数，执行能力按 §7.3 声明 `system.ui`。交给系统执行前按 C4、C5 复核 Service 内的授权、应用身份、版本、功能定义和本次确认的内容。Runtime 撤权对已派发调用的影响见 §19。
-- 执行能力声明 `unsafe`。派发后超时不能推断未执行，按 §5.4 处理结果未知的情况，写操作不自动重试。
-
-**发现与登记。** 每次查询都以系统当前登记为准。查询和执行前核对安装状态、签名和版本，漏收广播时也按下表处理。安装广播和功能变化通知只触发复查，不能从安装包自行解析功能列表来绕过系统登记。接口版本见 §15.1。以下时间均为暂定值，实测后再定。
-
-| 情况 | Service 的处理 |
-|---|---|
-| 收到安装广播 | 按 §15.1 检查服务声明，匹配的应用先标为“登记中”。复查间隔从 0.5 秒、1 秒、2 秒逐步延长。约 1 分钟仍未查到，标为“登记未完成”，下次打开设置页或智能体查询时再查 |
-| 应用版本变化 | 标为“更新中”，暂停该应用的新调用。清单刷新后按授权恢复。功能未变时可能看不出刷新，最长等约 1 分钟，届时按系统当前登记恢复。仍无登记则标为“登记未完成”。登记可能仍是旧版时，不能只凭功能标识执行。定义或风险无法核实的功能保持待确认，核实并获准后才能执行 |
-| 查询已授权且正在重新登记的应用 | 在调用截止时间内最多等 1～2 秒，仍未就绪就返回“正在登记，稍后再试”，不能报成“没有这个功能” |
+由一个应用功能 Service 把系统 AppFunctions 转接给智能体，只声明查询、查看用法和执行三项固定能力，Runtime 不需要改动。授权、登记、权限要求和验证方法见[应用功能方案](proposals/app-functions.md)。
 
 ## 9. 已确认的设计决策
 
@@ -554,18 +526,14 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 | 谁决定智能体能做什么 | Runtime 控制可用的 Service，各 Service 控制可访问的对象和允许的操作 | §4.5、§19 |
 | Agent 和应用是否共用接口 | 共用能力定义，都经 Runtime 调用 | §5.1 |
 | 不同签名的应用如何调用能力 | 经 Binder 提交申请，由用户按包名、签名证书和 Service 授权，与受信应用共用记录 | §19.4 |
-| 第三方应用的功能如何提供给智能体（规划） | 应用功能 Service 统一转接 AppFunctions，Runtime 目录只列该 Service 的三项固定能力 | §8.2、§15.1 |
+| 第三方应用的功能如何提供给智能体（规划） | 应用功能 Service 统一转接 AppFunctions，Runtime 目录只列该 Service 的三项固定能力 | §8.2 |
 | Harness 未运行时的事件 | 平台不保存，也不启动虚拟机，恢复后重新订阅并读取当前状态 | §6.2 |
 
 # 第二部分 · 实现方案
 
 ## 10. 模块与依赖
 
-- **Contract** 发布对上调用接口、统一 Service 接口 ICapabilityService（AIDL，下文简称 SPI）、回调、封套、版本规则和描述符约定。Contract 独立发布，无 Runtime 或业务依赖。
-- **Service SDK → Contract**。SDK 提供描述符生成与校验、SPI 桩及回调封装，供 Service 开发者选用。
-- **各 Service → Contract**。Service 在自己的 APK 中实现 ICapabilityService，业务源码留在 APK 内部。
-- **Runtime Client SDK → Contract 的对上接口与通用数据约定**。通用 CLI、MCP 和 Bridge 通过该 SDK 接入。客户端通过发现结果理解能力与 Schema，可独立更新业务包装。
-- **RuntimeService → Contract**。RuntimeService 的编译依赖中没有任何 Service 的业务模块、AIDL、SDK 或数据结构，目录无需硬编码包名。
+各模块的依赖关系见[模块边界](modules.md#依赖关系)。核心约束是 RuntimeService 只依赖 Contract：编译依赖中没有任何 Service 的业务模块、AIDL、SDK 或数据结构，目录无需硬编码包名。Contract 独立发布，包含对上调用接口、统一 Service 接口 ICapabilityService（AIDL，下文简称 SPI）、回调、封套、版本规则和描述符约定，不依赖 Runtime 或业务代码。
 
 新 Service 直接实现 ICapabilityService。MemoryService、FusionSearch 等已有业务接口的 Service，可以在自己的 APK 内增加一层适配代码，把 ICapabilityService 请求转换为原有调用，原接口保持不变。适配代码属于该 Service，不单独部署。
 
@@ -588,7 +556,7 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 | protocolVersion | 对上调用封套版本，按 §4.4 协商，与服务接口版本相互独立 |
 | descriptorVersion | 描述符格式版本，可省略，省略时为 `1.0`。主版本不是 1 时拒绝 |
 
-- `serviceId` 归第一个符合命名要求并启用它的 Service。Runtime 以系统提供的包名和当前签名证书确定归属。后来声明同一标识的其他应用即使已获允许，也不能启用这项 Service，管理页显示“标识已被占用”。原服务继续工作。第三方使用域名倒写，如 `com.example.ocr`。不含点的短名仅供与 Runtime 同签名或证书已配置为可信的应用使用，检查在分配标识前完成。用户允许不能跳过检查；撤销签名信任时释放相应短名。
+- `serviceId` 归第一个符合命名要求并启用它的 Service。Runtime 以系统提供的包名和当前签名证书确定归属。后来声明同一标识的其他应用即使已获允许，也不能启用这项 Service，管理页显示“标识已被占用”。原服务继续工作。命名要求见[命名规则](../reference/service-api.md#命名规则)，检查在分配标识前完成。用户允许不能跳过检查；撤销签名信任时释放相应短名。
 - 停用或卸载不释放标识。不同包名的应用须等原记录移除后才能取得标识。同包换证书按 §4.3 处理。两种情况下均须重新勾选，不能按相同的 `serviceId` 继承智能体授权。
 - 单个描述符内的能力重复 ID 与版本、非法字段或 Schema 引用按描述符校验失败处理。
 - 描述符缺失、超限、解析异常、权限失配及没有共同的接口版本时隔离相应 Service。先核对接口版本，再读取描述符。
@@ -703,7 +671,7 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 
 ### 12.4 AIDL 调用及管理回调
 
-以下草案按接口分别发布，省略包名、导入和 Parcelable 定义。`describe` 和 `getHealth` 只读取轻量状态。绑定时 Runtime 告知协商出的接口版本，并注册控制回调和事件回调，普通业务通过 `invoke` 和 `cancel` 进入 Service。
+以下接口省略了包名、导入和大部分 Parcelable，完整定义见 [AIDL 源文件](../../contract/src/main/aidl/com/kylinos/ai/capability/spi)。`describe` 和 `getHealth` 只读取轻量状态。绑定时 Runtime 告知协商出的接口版本，并注册控制回调和事件回调，普通业务通过 `invoke` 和 `cancel` 进入 Service。
 
 ~~~java
 interface ICapabilityService {
@@ -746,6 +714,9 @@ parcelable ServiceHealth {
 - **控制与事件分开**。两个回调使用不同的 Binder 对象，避免业务事件让释放通知排队。两者仍共用进程的 Binder 缓冲区，因此事件须按 §13.3 限量。接收端回调只做快速分发。
 - **同步方法**。`describe`、`getHealth`、`setRuntimeCallbacks` 和 `getResourceHolds` 从有界后台线程调用，并设等待上限。Binder 同步调用本身不能中途取消，因此每个 Service 同时最多占用一个线程。超时后将该 Service 标记为不可用，原调用返回前不再发起新的同步调用，其他 Service 不受影响。
 - **占用查询**。只读取内存状态，恢复未完成时明确返回未就绪。无资源需求的 Service 返回空快照。
+- **未知目标的取消**。`getResourceHolds` 是同步调用，可能先于仍在排队的 `invoke` 执行，漏掉刚派发的占用。因此 Runtime 取快照前先发一个目标不存在的 `cancel`，收到答复就说明此前的请求都已送达。Service 对未知目标的 `cancel` 也必须答复。（SDK）
+- **事件流控**。`oneway` 调用没有完成信号，所以 `ServiceEvent` 带有可选的确认回调 `credit`。Runtime 每处理完一条事件就调用一次，Service 据此限制尚未处理的事件数。（SDK）
+- **订阅结束**。订阅者断开、被撤权或处理过慢时，Runtime 用 `CancelRequest.subscriptionId` 通知 Service 停止数据源。Service 主动结束订阅时，在最后一条事件的 `endReason` 里写明原因。
 
 ## 13. 目录刷新、代次与调度
 
@@ -834,7 +805,7 @@ Runtime 监听可获得的包安装、替换、卸载和组件启用状态变化
 
 ### 14.2 占用登记与释放
 
-1. **识别持有者**。受控 Harness 保证不同 Agent 不共用 sessionId。对没有 Agent 会话的本机独占调用，Runtime 按调用方连接分配内部会话标识，断连后新连接不能自动继承旧占用。Service 仍校验业务对象和权限。
+1. **识别持有者**。受控 Harness 保证不同 Agent 不共用 sessionId。对没有 Agent 会话的本机独占调用，Runtime 按调用方连接分配内部会话标识，断连后新连接不能自动继承旧占用。虚拟机和配对接入的 Agent 必须提供 sessionId，否则独占调用返回 `INVALID_REQUEST`。Service 仍校验业务对象和权限。
 2. **原子登记**。在同一临界区检查 `system.ui` 的持有者和活动动作。允许派发时登记资源、持有者、目标 Service、绑定代次和唯一 `holdId`，写入本地占用记录后再派发。每项独立占用使用新编号。确定未派发时撤回登记。取消不申请占用。停止和关闭类能力不声明 `exclusiveResource`，也不得借此执行新动作。
 3. **随终态更新**。Runtime 先更新占用，再转发结果。`released` 表示本次占用已释放，`reserved` 表示保留占用但当前没有活动动作，`active` 表示仍在使用。缺少状态时按 `active` 处理并主动核对。调用成功或失败本身不决定是否释放。
 4. **后续释放**。终态回执后仍保留的占用，由 Service 在实际释放时逐项调用 `onResourceReleased(holdId)`。Runtime 校验回调来源、当前绑定和记录归属，只删除匹配的占用。重复、过期和未知通知不改变其他记录。迟到的终态回调不能重建已释放的占用。
@@ -851,12 +822,12 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 | Service 退出、升级或绑定断开 | 只核对该 Service 名下的占用，旧绑定的迟到回调无效 |
 | Service 停用、移除、卸载或更换所有者 | 停止新派发，原占用继续按“恢复分配”核对。停用或释放标识不代表释放资源，不能用接替者的状态解除原占用 |
 | 设备重启 | 启动标识不同，清空全部占用 |
-| 占用记录缺失或损坏 | 核对所有已启用且声明该资源的 Service，同样受核对上限约束 |
+| 占用记录缺失或损坏 | 核对所有已启用且声明该资源的 Service，同样受核对上限约束。全部答复之前，独占请求返回 `RESOURCE_UNCONFIRMED`。首次安装与记录丢失无法区分，也按此处理 |
 
 - **核对范围**。占用长期无更新、释放通知缺失或连接状态不确定时，只核对相关记录。核对期间，冲突请求返回 `RESOURCE_UNCONFIRMED` 和 `not_started`。取消、停止及无关资源的调用照常处理。
 - **核对依据**。Service 的就绪快照包含当前占用的 resourceId、holdId、callerId、sessionId 和 holdState（`active` 或 `reserved`）。尚不能确认旧任务或外部活动状态时返回未就绪。Runtime 导入就绪快照，合并核对期间收到的有效释放通知，再原子更新占用表。
 - **核对超时**。达到时限或重试上限后，隔离故障 Service 的独占能力并记录诊断，保留未确认的占用。再次绑定或收到有效状态更新时重新核对。隔离只阻止新派发，不能撤销已派发的操作。
-- **恢复分配**。有效释放回执、释放通知或确认原占用已解除的就绪快照可作为回收依据。Service 无法响应时，以其进程是否退出为准。已卸载且进程已退出时立即解除占用。进程已退出但仍安装时，仅在仍获准启用且归属相符时尝试重新连接并核对，超时未恢复则解除，反复崩溃不重新计时。进程仍在运行时保留占用。解除后原 holdId 失效，Service 重启后不得凭它继续操作。Service 打开的外部页面不作为保留占用的依据。最后一项占用解除后，其他持有者才能取得该资源。
+- **恢复分配**。有效释放回执、释放通知或确认原占用已解除的就绪快照可作为回收依据。Service 无法响应时，以其进程是否退出为准。已卸载且进程已退出时立即解除占用。进程已退出但仍安装时，仅在仍获准启用且归属相符时尝试重新连接并核对，超时未恢复则解除，反复崩溃不重新计时。进程仍在运行时保留占用。Runtime 重启后还没有连接过该 Service 时，无法得知它的进程是否已退出，按仍在运行处理，占用保留到它答复、被卸载或设备重启。解除后原 holdId 失效，Service 重启后不得凭它继续操作。Service 打开的外部页面不作为保留占用的依据。最后一项占用解除后，其他持有者才能取得该资源。
 
 ## 15. 系统能力的 Android 实现
 
@@ -870,14 +841,6 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 | 设置 | 用公开 Settings Intent 打开页面，写入限公开 API、权限及用户确认 |
 | 备忘录 | 通过应用开放接口读写，UI 仅适用于已授权的可见操作。写入带 expectedVersion |
 | 日历 | 通过 Calendar Provider 的授权接口或系统编辑 Intent，变更详情按授权重新读取 |
-| 应用功能（规划） | [AppFunctions](https://developer.android.com/ai/appfunctions) 适用于 Android 16（API 36）及以上，官方概览仍标为实验性预览 |
-
-**应用功能的版本与权限（规划）**
-
-- API 36 起，按 [AppFunctionService](https://developer.android.com/reference/android/app/appfunctions/AppFunctionService#SERVICE_INTERFACE) 的 Action `android.app.appfunctions.AppFunctionService` 和绑定权限 `BIND_APP_FUNCTION_SERVICE` 识别候选服务。声明不能证明功能已登记。
-- 系统 [AppFunctionManager](https://developer.android.com/reference/android/app/appfunctions/AppFunctionManager) 从 API 36 提供 `executeAppFunction`，从 API 37 才提供 `searchAppFunctions` 和 `observeAppFunctions`（`AppFunctionObserver`、`AppFunctionObservation`）。API 36 计划通过 [AndroidX 的 AppSearch 查询实现](https://android.googlesource.com/platform/frameworks/support/+/5ea3a810bcc930220d48736513fae71a73fc8cbe/appfunctions/appfunctions/src/main/java/androidx/appfunctions/AppFunctionManager.kt#729) 读取登记，安装广播后定时复查。API 37 起可另行订阅系统变化通知，收到后立即复查。
-- AOSP [Android 16 初版](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-16.0.0_r1/core/res/AndroidManifest.xml#8509) 的 `EXECUTE_APP_FUNCTIONS` 为 `internal|privileged`，普通安装无法取得。按特权应用预装时还要配置[特权权限白名单](https://source.android.com/docs/core/permissions/perms-allowlist)。该版[跨应用调用校验](https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-16.0.0_r1/services/appfunctions/java/com/android/server/appfunctions/CallerValidatorImpl.java#76)未另查调用方白名单。
-- [Android 16 QPR2](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-qpr2-release/core/res/AndroidManifest.xml#8761) 启用 `app_function_access_api_enabled` 时，权限级别改为 `normal`。同时启用 `app_function_access_service_enabled` 时，[跨应用执行](https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-qpr2-release/services/appfunctions/java/com/android/server/appfunctions/CallerValidatorImpl.java#163)还要检查访问授权，受设备白名单和用户决定约束。目标系统按 §21 核实。
 
 ### 15.2 相机
 
@@ -892,7 +855,7 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 - **Guest Bridge**。随虚拟机镜像部署和启动，统一管理跨虚拟机连接、复用和重连，转发调用、回执、业务事件与目录通知。
 - **虚拟机生命周期**。由系统管理。Runtime 只根据跨虚拟机连接的建立和断开调整自身状态，不启动、停止或保活虚拟机。
 - **目录同步**。Runtime 可向支持通知的连接推送目录变更及 catalogRevision，Bridge 只转发通知，Client 据此失效能力与 Schema 缓存。MCP 支持工具列表变更通知时，适配器转发变更提示，由客户端重新执行 tools/list。链路或客户端不支持推送时，Client 在重连、显式刷新、缓存到期或能力不可用时重新 discover。新增 Service 无需重新编译 Bridge、CLI、Runtime Client、MCP 或 Harness。
-- **控制通道**。Binder RPC over vsock 是待验证的跨 VM 传输候选，指用户空间 Binder RPC 会话，底层可使用 virtio-vsock。Android 本机 Binder/AIDL 使用内核 Binder。独立 Host Gateway 和自研 RPC 为备选。
+- **控制通道**。Guest 与 Runtime 之间使用自定义的分帧 JSON 协议，格式见[协议文档](../../contract/wire/README.md)。它只要求可靠的字节流，正式环境使用 vsock，由管理虚拟机的系统组件建立连接，再通过 `IGuestChannels.attach` 交给 Runtime。没有采用 Binder RPC over vsock，因为它只能通过 AVF 或未公开的库使用。Android 本机调用使用内核 Binder 和 AIDL。
 - **数据通道**。大文件按需使用专用通道，调用封装只携带受控引用、大小、访问方式和有效期。virtiofs 的可用性、访问隔离和实际数据路径需目标设备验证。
 - **其他应用里的 Agent**。复用 Guest 的帧协议和本地套接字，不经过虚拟机。Agent 提交自己生成的口令，受信应用按当前证书和包名接入，普通应用首次申请时产生待处理申请和随机配对码。用户在管理界面核对配对码并选择 Service 后，授权绑定到口令和内核给出的 UID，自报名称不参与判断。管理接口是单独的 Binder 组件，使用单独的签名级权限。协议见 `contract/wire/README.md` 的「配对」一节。
 - **本机接入**。Android 本机的 Agent 能力调用和事件统一经 RuntimeService 代理。平台不向调用方分发下层 Service 的 Binder 接口。
@@ -937,35 +900,10 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 
 ### 19.2 管理接口
 
-管理页显式绑定 `AgentAccessService`，由 `IAgentAccess` 读取快照和提交决定。组件和每次调用都检查签名级权限 `com.kylinos.ai.capability.permission.MANAGE_AGENTS`。套接字和诊断接口不能提交决定。
+管理页显式绑定 `AgentAccessService`，由 `IAgentAccess` 读取快照和提交决定。组件和每次调用都检查签名级权限 `com.kylinos.ai.capability.permission.MANAGE_AGENTS`。套接字和诊断接口不能提交决定。快照字段、方法参数、返回值和分段读取的规则见[管理接口](../reference/management-api.md)。
 
-`getSnapshot()` 读取管理快照。长度不超过 65,536 个 UTF-16 代码单元时，直接返回完整 JSON。超过时返回含随机令牌 `snapshotToken` 和总长度 `length` 的 JSON 对象，管理页通过 `String snapshotPart(String token, int offset)` 分段读取。每次读取都检查 `MANAGE_AGENTS` 权限，令牌仅用于区分快照。
-
-- 从 `offset = 0` 开始，后续偏移量等于已收到的 UTF-16 代码单元数。每段长 65,536，末段取剩余部分。管理页只拼接同一令牌的内容，收齐并核对总长度后才解析。
-- Runtime 在内存中最多同时保留 4 份大快照，单份上限为 8,388,608 个 UTF-16 代码单元，合计上限为 16,777,216。各份独立保存，读取末段后立即释放，未读完的从创建起 15 秒后失效。达到上限时拒绝新的大快照，已有读取不受影响。
-- 超限、读取失败、令牌失效或偏移量越界时返回空串。管理页遇到空串、长度异常或连接中断时丢弃本次结果，下次刷新从 `getSnapshot()` 重新开始。权限不足仍抛出 `SecurityException`。
-
-完整快照的 `schemaVersion` 为 3。与 Service 准入有关的字段如下。
-
-| 字段 | 含义 |
-|---|---|
-| `serviceRevision` | 字符串。打开确认页时记下，提交 `decideService` 或 `editAgent` 时原样传回，不能用后台刷新后的值替换 |
-| `serviceError` | 无错误时为空。`full` 表示记录已满，`failed` 表示保存失败，`corrupt` 表示记录损坏或版本不明 |
-| `serviceApps[]` | 每个应用含 `packageName`、整数 `uid`（已卸载为 `-1`）、`certificate`、`name`、`state`、布尔值 `automatic` 和 `services`。状态分别为 `pending`、`enabled`、`disabled`、`missing` |
-| `serviceApps[].services[]` | 静态声明，含 `id`、`name`、可选的 `description`、字符串数组 `capabilities` 和布尔值 `occupied`。占用提示只针对相应 Service |
-| `appRequests[]` | 等待处理的应用申请，含 `id`、`name`、`uid`、`packageName` 和 `certificate`，没有配对码。允许时用 `editAgent` 的 `trust`，拒绝时用 `deny`，配对码传空串。 |
-| `supportsPicker` | 能否在应用申请之前手动添加受信应用。正式版 Runtime 看不到尚未连接的应用，因此为 `false` |
-| 顶层 `services[]` | 只列已启用、可路由的 Service，每项另带 `packageName` 和 `certificate`，供智能体授权时核对 |
-
-~~~aidl
-String decideService(String revision, String action, String packageName, int uid, String certificate, in String[] agentIds);
-String editAgent(String revision, String action, String id, String code, int uid, String certificate, in String[] serviceIds);
-~~~
-
-- `decideService` 的 `action` 为 `allow`、`disable`、`enable` 或 `remove`。仅 `allow` 可以传入要追加勾选的 `agentIds`，其余传空数组。
-- `editAgent` 的 `action` 为 `allow`、`change` 或 `trust`，`id` 依次为申请编号、智能体编号或应用包名。仅 `allow` 传配对码 `code`，仅 `trust` 传应用的 `uid` 和 `certificate`。不用的字符串传空串，UID 传 `-1`。`serviceIds` 为勾选的服务。
 - 提交时 Runtime 校验 `revision`。允许应用提供服务或将应用设为受信时，还须以 Runtime 自身身份重查包名、UID 和当前签名证书，逐项比对。应用已卸载、被替换或快照已失效时拒绝决定，管理页刷新后由用户重新核对。
-- 返回值沿用 `done`（成功）、`gone`（决定已失效）、`failed`（保存失败）、`full`（已达上限）、`invalid`（选择无效），另有 `occupied`（标识已被占用）和 `partial`（应用已允许，智能体勾选未保存）。
+- 快照可能超过一次 Binder 调用能传递的大小，因此超长时分段读取。Runtime 只短暂保留有限份数的大快照，避免占用过多内存。
 
 ### 19.3 允许记录与服务归属
 
@@ -987,8 +925,7 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 
 - Service 组件使用由受信宿主持有的签名级绑定权限，并在 SPI 边界核验约定的 Runtime 调用身份。Service 只接受 Runtime 转发的调用，仍须校验业务对象与操作权限。
 - Runtime 对发现、详情、调用和取消分别应用调用方授权，目录和诊断输出按调用方权限过滤。
-- Runtime 不维护 Service 内的应用名单和操作权限。以 §8.2 的规划为例，允许使用应用功能 Service 后，仍须单独勾选目标应用。
-- **Service 内授权的沿用（规划）。** 重新配对或恢复接入后，新的 `callerId` 默认须重新勾选。只有新旧来源在同一用户下均有经核实且相同的 `callerPackageName`（§12.1）时，才可提示用户核对并确认沿用。包名仅供提示，不能自动授权，也不能凭可能自报的名称沿用。沿用仅涉及用户确认的勾选项，不转移 C13 所列对象。
+- Runtime 不维护 Service 内的应用名单和操作权限。允许智能体使用某个 Service 后，它能操作哪些对象仍由该 Service 单独授权。
 - Runtime 根据 Android 本机调用身份或宿主管理的 Guest 连接确认 callerId。目前信任受控 Harness 分配的 sessionId。sessionId 与 projectId 只表明上下文，不能单独授予权限。
 - 其他应用里的 Agent 由用户按配对或整个应用授权，范围以 Service 为单位，对发现、健康查询、调用和取消同时生效。Runtime 为每次授权生成新的 callerId，不授予诊断权限。撤销或缩小范围后，新请求和尚未发出的事件立即停止，已派发的调用可以完成。之后重新允许，不恢复原来的订阅。请求进入 Runtime 时记下当时的授权代次，处理和派发时核对，停用期间收到的请求不会因为重新允许而执行。决定按顺序执行，前一项在所有连接上生效后才处理下一项。Runtime 只保存口令摘要，记录损坏或版本不明时按未授权处理。
 - 只有持有 `MANAGE_AGENTS` 的管理应用能通过 `IAgentAccess.restore` 恢复已撤销的授权。Runtime 按原编号查找撤销记录，沿用已核对的口令摘要、UID、名称和最后勾选的 Service，分配新的 callerId 和每项 Service 的授权代次。旧编号和同一口令的待处理申请同时失效。重新配对获批也会取代撤销记录。首次拒绝不产生可恢复记录。
@@ -1018,7 +955,6 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 | 长任务与恢复 | Service 持久化任务后丢弃首次 accepted 回执。重启 Runtime，使用新请求编号和原幂等键重提，只产生一个任务并返回原 JobRef。同键不同参数返回冲突。 |
 | 组合与数据通道 | 组合能力部分完成时，调用方收到执行影响和业务结果。跨 VM 大文件引用与流量路径在目标设备验证 |
 | 记忆索引 | 使用现有数据验证索引可重建，结果按记录版本和访问范围校验 |
-| 应用功能授权（规划） | 用不同 `callerId` 验证列表、用法和直接执行均隔离，共用编号时勾选一致。重配或恢复后不自动沿用。目标包名相同但签名不同、确认期间撤销 Service 内授权均拒绝执行。敏感操作逐次确认，写入超时不重发 |
 
 - **请求顺序与取消。** 暂停目录刷新，在同一连接上依次发出调用和取消，恢复后确认调用被撤销且 Service 未收到。在等待期间撤销授权再重新允许，确认原请求被拒绝。
 - **满负荷。** 占满调用线程池后发送请求，确认每个请求都收到一次 `RESOURCE_EXHAUSTED`，已排队的请求全部完成，名额恢复后连接可正常使用。建立并关闭多个有等待请求的连接，确认没有残留的定时任务。
@@ -1040,14 +976,13 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 
 1. **零编译依赖**。检查 Runtime 构建依赖图与 APK 中的接口，确认仅有通用 Contract，未链接任何业务模块。检查 Manifest 按统一 Action 查询。记录 Runtime 和通用客户端构建标识，供后续步骤比对。
 2. **冷发现与允许**。空目录时 `discover` 返回空集合。用另一把测试密钥签名并安装 OCR。核对管理页声明、证书和默认空选，确认待允许时不启动、不绑定，智能体无法发现、查询健康或直接调用。分别验证只允许应用和同时勾选智能体。包内有多个 Service 时，勾选只覆盖其中可用的服务。首次调用才建立业务绑定。
-3. **独立升级**。同包同证书更新 OCR，改变显示名并新增能力。原勾选继续生效，新增能力无需再次确认。移除能力后，用旧缓存调用返回确定性不可用。分别验证目录通知和主动刷新。SPI 主版本不同须说明原因，次版本不同仍可兼容。
+3. **独立升级**。同包同证书更新 OCR，改变显示名并新增能力。原勾选继续生效，新增能力无需再次确认。移除能力后，用旧缓存调用返回确定性不可用。分别验证目录通知和主动刷新。接口版本没有交集时须说明原因，有交集时仍可兼容。
 4. **停用与重启**。分别在有待派发请求、在途调用、订阅和独占资源时停用。核对 §13.1 的请求和事件处理，资源仍按 §14.3 核对。重启后停用仍有效。重新启用保留勾选，不恢复旧请求和订阅。另测系统禁用组件、漏收包变更事件后全量重扫、重启后重建目录与按需绑定。
 5. **归属与重装**。先启用甲，再让乙声明同一标识。确认甲继续可用，乙提示占用。停用或卸载甲不能让乙接替，同证书装回甲恢复原状态。移除甲记录后让乙取得标识，原智能体须重新勾选。另测同包换证书和密钥轮换，须重新允许，可直接接替但不能继承勾选。覆盖普通配对、受信应用、撤销后恢复及自动启用来源。
 6. **确认期间发生变化**。打开确认页后更新、替换或卸载应用，检查过期决定被拒绝并刷新。分别改变包名、UID、证书和 `serviceRevision`，再在绑定前替换组件，确认不会向新应用派发原请求。
 7. **持久化失败**。在模拟器上分别注入记录截断、校验失败、未知版本、写入失败及两次保存之间的进程退出。核对 §19.3 中的处理，尤其是 `partial`、停用失败提示、移除中断后的归属。验证 128 个包和 512 个标识各自的上限提示。
 8. **记录损坏或版本不符**。分别用损坏的文件和校验正确但版本未知的文件启动 Runtime。核对智能体不能使用服务，扫描不会自动启用服务或覆盖原文件。
 9. **故障隔离**。并行调用 OCR 与另一个 Service，分别使 OCR 在派发前及派发后不可用。核对确定性错误与结果未知、旧回调隔离、其他 Service 正常响应。验证损坏或超限的描述符、缺少绑定权限和不兼容 SPI 均不进入路由，诊断可定位原因。
-10. **应用功能登记（规划）**。保持 Runtime 和应用功能 Service 不变，安装、升级和卸载第三方应用，核对 Runtime 目录不变。模拟漏收广播、延迟登记和升级前后清单相同，验证 §8.2 的等待上限、提示和恢复。新增功能延迟出现、同一标识的功能定义改变均须先确认，空结果不触发界面操作。
 
 ### 20.3 性能测量
 
@@ -1065,17 +1000,24 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 
 业务等待和传输耗时分别记账。
 
-空闲断开在麒麟100 上的首次测量（2026-12-31，测试用 Service，各 15 次，取中位数）：已绑定时调用一次约 2 ms，断开后进程仍在约 37 ms，进程已结束约 200 ms。测试用 Service 几乎没有初始化工作，真实 Service 冷启动会更慢。该设备关闭了进程冻结（`use_freezer=false`），断开后的进程只作为缓存进程等待回收，在被回收之前仍可运行。空闲时间暂定 5 分钟，待真实 Service 接入后按其冷启动耗时和内存占用调整。
+空闲时间暂定 5 分钟，依据是[麒麟100 上的首次测量](../reports/2026-12-31-kylin100.md#空闲断开)。待真实 Service 接入后，按其冷启动耗时和内存占用调整。
 
-## 21. 待实机确认的实现事项
+## 21. 待确认的事项
 
-- 验证 Binder RPC over vsock 的可部署性，以及跨 VM 接口复用、身份映射、错误、取消和断连语义，再确定宿主是否独立部署接入组件。
-- 在目标 Android 版本和用户范围验证 Action 可见性、签名权限及包事件覆盖。核对 JSON 描述符和 JSON Schema 的 APK 内解析、AIDL 兼容性与现有 Service 改造成本。联调前确定 Schema 方言、Parcelable 定义和完整错误码表。
+**待决定的设计问题**
+
+- Runtime 重启后，持有占用的 Service 仍安装但一直无法连接时，独占请求会一直被拒绝，直到它恢复、被卸载或设备重启，见 §14.3。是否改为超时后解除，待定。解除可能让仍在运行的旧操作与新操作同时使用界面。
+- Runtime 首次安装后启动时，任何一个已启用且声明 `system.ui` 的 Service 一直无法答复，都会使全部独占请求被拒绝，见 §14.3。是否单独识别首次安装，待定。
+- §14.1 的 InteractionRequired 尚未实现，也没有确定它属于 §5.4 的哪种状态。相机等需要用户操作的 Service 接入前须先确定。
+
+**待实机确认**
+
+- 在支持 AVF 的设备上验证分帧 JSON 协议经 vsock 的连接、身份映射、错误、取消和断连语义。目前只在 QEMU 软件模拟的虚拟机上验证过。
+- 在目标 Android 版本和用户范围验证 Action 可见性、签名权限及包事件覆盖。核对 JSON 描述符和 JSON Schema 的 APK 内解析、AIDL 兼容性与现有 Service 改造成本。
 - 验证幂等任务的原子受理、判重有效期、JobRef 查询与重启恢复。确定各能力的业务保留期和 MCP 工具列表变更支持范围。
 - 测量并发、转发、绑定等待、取消与超时开销，确定在途上限、报文和事件缓冲预算。
 - 确定占用核对时限和重试上限。验证释放通知与快照并发到达时的一致性，以及进程退出后等待 Service 恢复的时限。
 - 相机接入时验证前台启动、原生确认、输出 URI 授权与清理、ResourceRef 最小授权交接，以及相机 Activity 在 Service 退出后的状态核对。
-- 应用功能 Service 预装后，核对 §15.1 的权限实际授予情况、所需白名单和用户授权，验证能否发现并执行第三方应用的功能。检查包可见性、安装后能否自动查到登记、API 36 的 AndroidX 查询和 API 37 起的系统变化通知是否可用。实测安装、升级到登记可见的时延，确定 §8.2 的复查间隔和等待上限。
 - 验证 virtiofs、统一连接上的事件转发、订阅缺口与续接规则。确定引用有效期、回收规则及 MemoryService 索引滞后期间的读行为。
 
 ## 附录 A · 现有架构依据
@@ -1084,12 +1026,10 @@ agent-memory-service 的 android/README.md 将实现表达为“签名 Android S
 
 核对版本为 agent-memory-service Android main@42912f2458c461a7681765cb0affd31f55e7be77；legacy/linux 为历史分支。项目未提供 PNG、drawio 或 Mermaid 架构图源文件，因此本文采用 README 和代码体现的“Service 壳—核心—存储/索引”上下层表达，在平台图中将其抽象为可插拔 Service 实现。
 
-早期架构图参考文件为 docs/RuntimeService架构图.mmd 和 docs/RuntimeService架构图.svg，以 §2.1 内嵌图为准。Guest 传输与大文件数据通道仍需实机验证，本文未执行设备测试。
-
 ## 附录 B · 编写依据
 
-- [[麒麟100-系统级Agent和记忆库设计]] §2–3：采用宿主常驻、AVF Guest Bridge、控制面与数据面分离、特权留在宿主的边界；未把其 MemoryService 业务协议提升为平台契约。会话管理和虚拟机托管的归属以本文 §1 为准。
-- [[麒麟100-系统级Agent和记忆库设计]] §4.1–4.4：采用单路唤醒、作用域与显式/闲时处理的背景约束；在本文只保留为可选 Service 的例子，不把 AgentMemorySearch/FusionSearch 设为固定依赖。
-- 知识库 AIOS架构设计研究.md §2“最小系统对象与职责边界”、§5“用一个故障场景检验设计”：采用区分委托、任务、执行进程的生命周期思路，并将其转化为平台无业务场景的验收矩阵。
+- 知识库《麒麟100-系统级Agent和记忆库设计》§2–3：采用宿主常驻、AVF Guest Bridge、控制面与数据面分离、特权留在宿主的边界；未把其 MemoryService 业务协议提升为平台契约。会话管理和虚拟机托管的归属以本文 §1 为准。
+- 知识库《麒麟100-系统级Agent和记忆库设计》§4.1–4.4：采用单路唤醒、作用域与显式/闲时处理的背景约束；在本文只保留为可选 Service 的例子，不把 AgentMemorySearch/FusionSearch 设为固定依赖。
+- 知识库《AIOS架构设计研究》§2“最小系统对象与职责边界”、§5“用一个故障场景检验设计”：采用区分委托、任务、执行进程的生命周期思路，并将其转化为平台无业务场景的验收矩阵。
 - agent-memory-service/android/README.md、android/src/lib.rs、Android AIDL/Manifest、android/test/BinderTest.java：采用其上下层服务壳、Binder、Rust 核心、存储/索引和测试的实际表达，不以其接口反推平台接口。
 - arc42 Template Overview：https://arc42.org/overview。采用 Context & Scope、Building Block View、Runtime View、Quality Requirements 的组织启发，本文不声称任何标准认证。
