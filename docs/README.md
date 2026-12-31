@@ -11,7 +11,6 @@
 | [Service 开发指南](guides/develop-service.md) | 要提供能力的开发者 |
 | [在 Android 应用里调用能力](guides/call-from-android.md) | 要使用能力的应用开发者 |
 | [让 Agent 使用能力](guides/connect-agent.md) | 要把 Agent 接到 Runtime 的人，Agent 可以在虚拟机、其他应用或电脑上 |
-| [用 Freehands 操作界面](guides/freehands.md) | 要让 Agent 操作手机界面的人 |
 | [部署](guides/deploy.md) | 要把 Runtime 装到设备或系统镜像的人 |
 | [Runtime 管理](guides/runtime-console.md) | 要查看状态、允许应用和 Agent 的用户 |
 | [排查问题](guides/troubleshooting.md) | 遇到问题的任何人 |

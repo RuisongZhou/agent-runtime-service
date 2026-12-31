@@ -19,7 +19,7 @@ Runtime 是 Android 上的能力调用平台，为麒麟100 开发。它让 AI A
 | 提供能力 | [Service 开发指南](docs/guides/develop-service.md)，可以从[示例记事本](examples/notes/README.md)改起 |
 | 在 Android 应用里调用能力 | [在 Android 应用里调用能力](docs/guides/call-from-android.md) |
 | 让 Agent 使用能力 | [让 Agent 使用能力](docs/guides/connect-agent.md) |
-| 让 Agent 操作手机界面 | [Freehands](docs/guides/freehands.md) |
+| 让 Agent 操作手机界面 | [操作手机界面](docs/guides/connect-agent.md#操作手机界面)，由独立应用 Freehands 提供 |
 | 装到设备上，配置签名和权限 | [部署](docs/guides/deploy.md) |
 | 查看状态，管理授权 | [Runtime 管理](docs/guides/runtime-console.md) |
 | 解决问题 | [排查问题](docs/guides/troubleshooting.md)、[返回结果与错误码](docs/reference/results-and-errors.md) |
