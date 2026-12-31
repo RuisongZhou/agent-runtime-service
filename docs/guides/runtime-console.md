@@ -13,7 +13,7 @@ adb install -r runtime-console/build/outputs/apk/debug/runtime-console-debug.apk
 adb shell am start -n com.kylinos.ai.capability.console/.ConsoleActivity
 ```
 
-只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=9` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=19` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建，并按[权限与签名](deploy.md#权限与签名)的要求签名授权。
+只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=9` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=20` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建，并按[权限与签名](deploy.md#权限与签名)的要求签名授权。
 
 ## 五个页面
 

@@ -53,7 +53,7 @@ flowchart LR
 
 Service 平时不运行。第一次被调用时，Runtime 才启动并绑定它。图中其他程序的职责见[模块边界](docs/design/modules.md)。
 
-**版本兼容只看 SDK。** 用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用。目前的 `1.0.0-alpha.2` 是预发布版本，接口还可能变化，见[升级 SDK](docs/guides/develop-service.md#升级-sdk)。
+**版本兼容只看 SDK。** 用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用，见[升级 SDK](docs/guides/develop-service.md#升级-sdk)。
 
 ## 快速上手
 

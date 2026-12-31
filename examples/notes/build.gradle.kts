@@ -19,7 +19,7 @@ android {
 
 kotlin { jvmToolchain(17) }
 
-val sdkVersion = "1.0.0-alpha.2"
+val sdkVersion = "1.0.0"
 
 dependencies {
     implementation("com.kylinos.ai.capability:service-sdk:$sdkVersion")

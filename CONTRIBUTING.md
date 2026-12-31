@@ -37,7 +37,7 @@
 | Binder 接口，只允许在末尾追加 | `contract/api/aidl/` | 发布新版本时执行 `./gradlew :contract:updateAidl` |
 | 权限名、错误码等固定取值，由 `:contract` 的单元测试检查 | `contract/api/names.txt` | `UPDATE_NAMES=1 ./gradlew :contract:testDebugUnitTest` |
 
-1.0 正式版发布后，更新快照时只应出现新增的行。`runtime-service/src/test/resources/stored/` 保存各版本写下的授权、准入和占用记录，用来检查新 Runtime 还能读取它们。记录格式变化时增加目录，不要改已有的文件。
+更新快照时只应出现新增的行。`runtime-service/src/test/resources/stored/` 保存各版本写下的授权、准入和占用记录，用来检查新 Runtime 还能读取它们。记录格式变化时增加目录，不要改已有的文件。
 
 ## 验证 SDK 离线包
 
@@ -45,7 +45,7 @@
 
 ```sh
 ./gradlew sdkZip notesZip
-scripts/test-sdk.sh build/distributions/agent-runtime-sdk-1.0.0-alpha.2.zip
+scripts/test-sdk.sh build/distributions/agent-runtime-sdk-1.0.0.zip
 ```
 
 脚本把同目录的两个 ZIP 解压到临时目录，检查许可证和 POM，只从解压的仓库解析三个构件，编译示例 APK 并运行单测。Gradle、插件和第三方依赖已缓存时，可在脚本命令末尾加 `--offline`。

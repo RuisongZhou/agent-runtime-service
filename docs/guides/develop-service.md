@@ -117,11 +117,11 @@ call.fail("CONFLICT", "这条记事已被修改，请重新搜索后再试", Exe
 
 ### 添加依赖
 
-**使用离线包。** 从[发布页](https://github.com/RuisongZhou/agent-runtime-service/releases)下载 `agent-runtime-sdk-1.0.0-alpha.2.zip` 和 `SHA256SUMS`，放在同一个目录。发布页上的 0.8.0 是测试版，不能用于 1.0 的 Runtime。还没有 1.0 的版本时，在 Runtime 仓库根目录执行 `./gradlew sdkZip`，压缩包在 `build/distributions/` 下，不用校验。进入该目录，校验压缩包后把 SDK 解压到应用工程。将下面的 `my-app` 换成工程根目录的绝对路径：
+**使用离线包。** 从[发布页](https://github.com/RuisongZhou/agent-runtime-service/releases)下载 `agent-runtime-sdk-1.0.0.zip` 和 `SHA256SUMS`，放在同一个目录。进入该目录，校验压缩包后把 SDK 解压到应用工程。将下面的 `my-app` 换成工程根目录的绝对路径：
 
 ```sh
 shasum -a 256 --ignore-missing -c SHA256SUMS
-unzip agent-runtime-sdk-1.0.0-alpha.2.zip 'maven/*' -d my-app
+unzip agent-runtime-sdk-1.0.0.zip 'maven/*' -d my-app
 ```
 
 解压后 `maven/` 和 `settings.gradle.kts` 同级。离线包包含三个构件的 AAR、POM、Gradle 元数据和源码包，不包含 Android 工具链和第三方依赖。无需克隆 Runtime 或安装其他 Service。要先试跑，按[示例记事本](../../examples/notes/README.md)操作。
@@ -143,13 +143,13 @@ dependencyResolutionManagement {
 
 // 应用模块的 build.gradle.kts
 dependencies {
-    implementation("com.kylinos.ai.capability:service-sdk:1.0.0-alpha.2")
+    implementation("com.kylinos.ai.capability:service-sdk:1.0.0")
     // 仅在应用也要调用能力时添加
-    implementation("com.kylinos.ai.capability:client-sdk:1.0.0-alpha.2")
+    implementation("com.kylinos.ai.capability:client-sdk:1.0.0")
 }
 ```
 
-两个 SDK 都会引入 `com.kylinos.ai.capability:contract:1.0.0-alpha.2`。三个构件使用同一版本，请一起升级。应用只调用能力时只加 `client-sdk`。不用考虑设备上的 Runtime 是哪个版本，见[升级 SDK](#升级-sdk)。
+两个 SDK 都会引入 `com.kylinos.ai.capability:contract:1.0.0`。三个构件使用同一版本，请一起升级。应用只调用能力时只加 `client-sdk`。不用考虑设备上的 Runtime 是哪个版本，见[升级 SDK](#升级-sdk)。
 
 消费端需要 `compileSdk` 至少 35、`minSdk` 至少 34。已验证的组合是 JDK 17、Gradle 8.11.1、Android Gradle Plugin 8.7.3、Kotlin 2.0.21 和 kotlinx-serialization-json 1.7.3。如果应用还支持 Android 14 以下版本，可以单独建一个 `minSdk = 34` 的产品变体，只在这个变体中加入 SDK、组件声明和接入代码。
 
@@ -605,6 +605,6 @@ val key = UUID.nameUUIDFromBytes("${call.callerId}\n${call.idempotencyKey}".toBy
 
 0.7.0 和 0.8.0 是测试版，用它们构建的应用在 1.0 的 Runtime 上会显示“应用需要更新”，要换成 1.0 的 SDK 重新构建。
 
-以上从 1.0 正式版开始生效。`1.0.0-alpha.2` 这样的预发布版本接口还可能变化，换版本时请更新 Runtime 并重新构建应用。
+以上从 1.0.0 开始生效。用 `1.0.0-alpha.2` 这样的预发布版本构建的应用不在此列，请换成正式版重新构建。
 
 `contract` 中标有 `@InternalCapabilityApi` 的内容只供 Runtime 和 SDK 内部使用，随时可能改变。应用直接使用会编译失败，请改用 SDK 提供的接口。

@@ -4,7 +4,7 @@
 
 ## 引入 SDK
 
-按[添加依赖](develop-service.md#添加依赖)引入 `com.kylinos.ai.capability:client-sdk:1.0.0-alpha.2`。同一个应用可以同时使用 `client-sdk` 和 `service-sdk`。
+按[添加依赖](develop-service.md#添加依赖)引入 `com.kylinos.ai.capability:client-sdk:1.0.0`。同一个应用可以同时使用 `client-sdk` 和 `service-sdk`。
 
 ## 获得授权
 

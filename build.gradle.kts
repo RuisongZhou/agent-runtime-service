@@ -10,7 +10,7 @@ plugins {
     alias(libs.plugins.api.validator) apply false
 }
 
-val sdkVersion = "1.0.0-alpha.2"
+val sdkVersion = "1.0.0"
 val projectUrl = "https://github.com/RuisongZhou/agent-runtime-service"
 val sdkRepository = layout.buildDirectory.dir("sdk-maven/$sdkVersion")
 val sdkZip = tasks.register<Zip>("sdkZip") {

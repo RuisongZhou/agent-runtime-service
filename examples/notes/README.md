@@ -11,11 +11,11 @@
 
 ## 构建和安装
 
-准备 JDK 17、Android SDK 35 和 build-tools 34。在 Runtime 仓库根目录执行 `./gradlew sdkZip notesZip`，把 `build/distributions/` 下的 `agent-runtime-sdk-1.0.0-alpha.2.zip` 和 `notes-example.zip` 放到同一个空目录。在该目录执行：
+准备 JDK 17、Android SDK 35 和 build-tools 34。从[发布页](https://github.com/RuisongZhou/agent-runtime-service/releases)下载 `agent-runtime-sdk-1.0.0.zip` 和 `notes-example.zip`，放到同一个空目录。在该目录执行：
 
 ```sh
 unzip notes-example.zip
-unzip agent-runtime-sdk-1.0.0-alpha.2.zip 'maven/*' -d notes
+unzip agent-runtime-sdk-1.0.0.zip 'maven/*' -d notes
 cd notes
 ./gradlew assembleDebug testDebugUnitTest
 adb install -R build/outputs/apk/debug/notes-debug.apk
