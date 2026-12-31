@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use crate::frame::Encoded;
 
@@ -61,7 +62,8 @@ impl<T> Outbox<T> {
             return Err(Rejected::Full);
         }
         queue.push_back(item);
-        self.changed.notify_one();
+        // Not only the writer waits, and the others would swallow a single wake-up.
+        self.changed.notify_all();
         Ok(())
     }
 
@@ -80,6 +82,14 @@ impl<T> Outbox<T> {
             }
             state = self.changed.wait(state).unwrap();
         }
+    }
+
+    /// Waits this long at most. Returns whether the queue is closed.
+    pub fn wait_closed(&self, timeout: Duration) -> bool {
+        let waiting = self
+            .changed
+            .wait_timeout_while(self.state.lock().unwrap(), timeout, |state| !state.closed);
+        waiting.unwrap().0.closed
     }
 
     /// Accepts nothing more. Items already queued can still be taken.

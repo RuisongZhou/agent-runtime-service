@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use runtime_client::{Context, Endpoint, Frame, frame};
+use runtime_client::frame::{self, Encoding, Frame};
+use runtime_client::{Context, Endpoint};
 use serde_json::{Value, json};
 
 const SOON: Duration = Duration::from_secs(8);
@@ -102,11 +103,11 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
     }]});
     while let Ok(Some(request)) = Frame::read(&mut stream) {
         let id = request.text("requestId").unwrap_or_default().to_owned();
-        let mut content = None;
+        let mut part = None;
         let mut script = script.lock().unwrap();
         let body = match request.kind.as_str() {
             frame::HELLO => {
-                let welcome = json!({"time": "2026-01-01T00:00:00Z"});
+                let welcome = json!({"time": "2026-01-01T00:00:00Z", "encoding": "protobuf"});
                 Frame::new(frame::WELCOME, welcome).write(&mut stream).unwrap();
                 continue;
             }
@@ -121,7 +122,7 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
             frame::WRITE_FILE => {
                 let known = request.text("fileId").map(str::to_owned);
                 let file = known.unwrap_or_else(|| format!("up-{}", script.contents.len()));
-                let part = request.content.unwrap();
+                let part = request.part.unwrap();
                 let offset = request.body["offset"].as_u64().unwrap() as usize;
                 let stored = script.contents.entry(file.clone()).or_default();
                 stored.resize(stored.len().max(offset + part.len()), 0);
@@ -131,8 +132,8 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
             frame::READ_FILE => match script.contents.get(request.text("fileId").unwrap()) {
                 Some(stored) => {
                     let offset = request.body["offset"].as_u64().unwrap() as usize;
-                    let end = stored.len().min(offset + frame::MAX_CONTENT_BYTES);
-                    content = Some(stored[offset..end].to_vec().into());
+                    let end = stored.len().min(offset + frame::MAX_PART_BYTES);
+                    part = Some(stored[offset..end].to_vec().into());
                     json!({"status": "ok", "result": {"eof": end == stored.len()}})
                 }
                 None => {
@@ -143,8 +144,8 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
         };
         let mut answer = Frame::new(frame::RESPONSE, body);
         answer.body.insert("requestId".to_owned(), json!(id));
-        answer.content = content;
-        if answer.write(&mut stream).is_err() {
+        answer.part = part;
+        if answer.encode_as(Encoding::Protobuf).write(&mut stream).is_err() {
             break;
         }
     }

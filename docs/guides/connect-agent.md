@@ -12,12 +12,35 @@
 
 ## 虚拟机里的 Agent
 
-先启动 Bridge，虚拟机内的程序都通过它访问宿主：
+虚拟机里的程序都通过 `guest-bridge` 访问宿主。它随虚拟机启动，主动连接 Runtime，断线后自动重连。
 
-```sh
-guest-bridge --connect vsock:2:7100     # 虚拟机主动连接宿主
-guest-bridge --accept vsock:any:7100    # 等待宿主连接，AVF 使用这种方式
-```
+1. 构建 `guest-bridge`，放进虚拟机镜像。虚拟机须启用网络，宿主一侧的要求见[部署](deploy.md#接入虚拟机)。
+
+   ```sh
+   (cd guest && cargo build --release --target aarch64-unknown-linux-musl)
+   # 产物：guest/target/aarch64-unknown-linux-musl/release/guest-bridge
+   ```
+
+2. 让它随虚拟机启动。`gateway` 表示虚拟机的默认网关，也就是宿主：
+
+   ```sh
+   guest-bridge --connect tcp:gateway:7100
+   ```
+
+3. 第一次连接需要用户允许。Bridge 的日志和 `runtime-cli info` 会显示 6 位配对码。打开「Runtime 管理」，点「处理申请」，核对两边的配对码一致，勾选可以使用的服务，再点「允许」。
+4. [配置 runtime-mcp](#配置-runtime-mcp)。
+
+| 选项 | 作用 |
+|---|---|
+| `--name NAME` | 显示给用户的名称，省略时用虚拟机的主机名 |
+| `--credential PATH` | 口令文件，默认 `/var/lib/agent-runtime/credential`。须放在重启后仍然保留的目录里，丢失后要重新申请 |
+| `--listen ADDR` | 供虚拟机内程序连接的地址，默认 `unix:/run/agent-runtime/bridge.sock` |
+
+允许的对象是整台虚拟机，里面的所有程序都能使用勾选的服务。用户可以随时修改服务、撤销或恢复，Bridge 每 5 秒检查一次。申请被拒绝，或 Runtime 的数据被清除后，Bridge 不会自己重新申请，需要删除口令文件并重启 Bridge。
+
+**虚拟机休眠时视为离线。** 休眠约 15 秒后，Runtime 断开它的连接，进行中的调用按[结果未知](../reference/results-and-errors.md)处理，订阅结束。Runtime 不会唤醒虚拟机。用户唤醒后，Bridge 立即重连，Agent 不需要重启，但要重新订阅。
+
+镜像里有管理虚拟机的系统组件时，也可以改用 [vsock](deploy.md#经-vsock-连接)，不需要用户允许。
 
 ## 其他应用里的 Agent
 

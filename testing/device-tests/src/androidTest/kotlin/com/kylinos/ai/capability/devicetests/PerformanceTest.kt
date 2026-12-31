@@ -246,7 +246,7 @@ class PerformanceTest {
         record("openedByAnApp") { app.sdk.openFile(file).use { while (it.read(buffer) >= 0) Unit } }
         TestGuest().use { guest ->
             val remote = guest.call("alpha", "file.get", """{"name":"large.bin"}""", timeout = 60_000).files.single()
-            val content = ByteArray(chunk)
+            val part = ByteArray(chunk)
             for (window in listOf(1, 4)) {
                 fun transfer(offsets: Iterable<Long>, ask: (Long) -> CompletableFuture<*>) {
                     val parts = ArrayDeque<CompletableFuture<*>>()
@@ -260,8 +260,8 @@ class PerformanceTest {
                     transfer(offsets) { guest.startRead(remote.fileId, it) }
                 }
                 record("writtenByAGuest.$window", { put("partsAtOnce", window) }) {
-                    val id = guest.write(content).result!!.text("fileId")
-                    transfer(offsets.drop(1)) { guest.request("writeFile", """"fileId":"$id","offset":$it""", content = content).second.thenAccept(::assertOk) }
+                    val id = guest.write(part).result!!.text("fileId")
+                    transfer(offsets.drop(1)) { guest.request("writeFile", """"fileId":"$id","offset":$it""", part = part).second.thenAccept(::assertOk) }
                     // The file only goes away with a call that takes it, and the space is limited.
                     guest.call("alpha", "nothing", extra = ""","files":[{"fileId":"$id","name":"a","size":$size}]""")
                 }

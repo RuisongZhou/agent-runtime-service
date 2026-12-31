@@ -6,11 +6,15 @@ import com.kylinos.ai.capability.contract.ContractLimits
 import com.kylinos.ai.capability.contract.Frame
 import com.kylinos.ai.capability.contract.FrameReader
 import com.kylinos.ai.capability.contract.Frames
+import com.kylinos.ai.capability.contract.ProtoFrames
 import com.kylinos.ai.capability.contract.string
+import java.io.ByteArrayInputStream
 import java.io.Closeable
+import java.io.DataInputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.time.Instant
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -18,6 +22,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -43,13 +48,22 @@ class GuestSessionTest {
             frames = FrameReader(client.getInputStream())
         }
 
-        fun send(type: String, body: String, content: ByteArray? = null) =
-            Frames.write(client.getOutputStream(), type, BoundedJson.parseObject(body.toByteArray()), content)
+        fun send(type: String, body: String, compact: Boolean = false, part: ByteArray? = null) =
+            raw(Frames.encode(type, BoundedJson.parseObject(body.toByteArray()), compact, part))
         fun raw(bytes: ByteArray) = client.getOutputStream().write(bytes)
 
-        fun hello(): JsonObject {
-            send("hello", """{"protocolVersions":["1"],"client":"test"}""")
+        fun hello(vararg encodings: String): JsonObject {
+            send("hello", """{"protocolVersions":["1"],"encodings":[${encodings.joinToString { "\"$it\"" }}],"client":"test"}""")
             return expect("welcome").body
+        }
+
+        /** Like [expect], and whether the frame came in the compact form. */
+        fun next(type: String): Pair<Boolean, Frame> {
+            val input = DataInputStream(client.getInputStream())
+            val content = ByteArray(input.readInt()).also(input::readFully)
+            val framed = ByteBuffer.allocate(4 + content.size).putInt(content.size).put(content).array()
+            val frame = FrameReader(ByteArrayInputStream(framed)).next()!!
+            return if (frame.type == type) ProtoFrames.isProto(content) to frame else next(type)
         }
 
         fun expect(type: String): Frame {
@@ -59,10 +73,10 @@ class GuestSessionTest {
             }
         }
 
-        fun request(type: String, id: String, fields: String, session: String? = null, content: ByteArray? = null) = send(
+        fun request(type: String, id: String, fields: String, session: String? = null, compact: Boolean = false, part: ByteArray? = null) = send(
             type,
             """{"requestId":"$id","protocolVersion":"1","deadline":"${Instant.now().plusSeconds(5)}",${session?.let { """"sessionId":"$it",""" }.orEmpty()}$fields}""",
-            content,
+            compact || part != null, part,
         )
 
         override fun close() = client.close()
@@ -118,14 +132,14 @@ class GuestSessionTest {
     }
 
     @Test
-    fun filesTravelNextToTheMessagesAndLetOthersPass(): Unit = Harness(service).use { harness ->
+    fun partsOfFilesLetOthersPass(): Unit = Harness(service).use { harness ->
         Guest(harness).use { guest ->
-            guest.hello()
+            guest.hello("protobuf")
             val chunk = ContractLimits.MAX_FILE_CHUNK_BYTES
             val sent = ByteArray(chunk + 1) { (it * 7).toByte() }
-            guest.request("writeFile", "w1", """"offset":0""", content = sent.copyOf(chunk))
-            val id = guest.expect("response").body["result"]!!.jsonObject.string("fileId")
-            guest.request("writeFile", "w2", """"fileId":"$id","offset":$chunk""", content = sent.copyOfRange(chunk, chunk + 1))
+            guest.request("writeFile", "w1", """"offset":0""", part = sent.copyOf(chunk))
+            val id = BoundedJson.parseObject(guest.expect("response").body["result"].toString().toByteArray()).string("fileId")
+            guest.request("writeFile", "w2", """"fileId":"$id","offset":$chunk""", part = sent.copyOfRange(chunk, chunk + 1))
             assertEquals("ok", guest.expect("response").body.status())
 
             val call = """"serviceId":"svc","capabilityId":"read","capabilityVersion":"1.0",$payload"""
@@ -143,7 +157,22 @@ class GuestSessionTest {
             assertTrue("the short answer does not wait for all parts", answers.last().body.string("requestId") != "d1")
             for (answer in answers) {
                 val number = answer.body.string("requestId")!!.removePrefix("r").toIntOrNull() ?: continue
-                assertArrayEquals(ByteArray(chunk) { number.toByte() }, answer.content)
+                assertArrayEquals(ByteArray(chunk) { number.toByte() }, answer.part)
+            }
+        }
+    }
+
+    @Test
+    fun partsOfFilesNeedTheCompactForm(): Unit = Harness(service).use { harness ->
+        Guest(harness).use { guest ->
+            guest.hello()
+            guest.request("call", "c1", """"serviceId":"svc","capabilityId":"read","capabilityVersion":"1.0",$payload""")
+            service.next().complete { it.files = arrayOf(harness.files.Content(ByteArray(1)).named("a")) }
+            val file = guest.expect("response").body["files"]!!.jsonArray.single().jsonObject.string("fileId")
+            for (type in listOf("readFile", "writeFile")) {
+                guest.request(type, type, """"fileId":"$file","offset":0""")
+                val answer = guest.expect("response").body
+                assertEquals(type to "INVALID_REQUEST", answer.string("requestId") to answer.code())
             }
         }
     }
@@ -165,6 +194,51 @@ class GuestSessionTest {
             service.next().complete(hold = "released")
             val answer = guest.expect("response").body
             assertEquals("the old answer does not reach the new connection", "c2", answer.string("requestId"))
+        }
+    }
+
+    @Test
+    fun aGuestThatReadsTheCompactFormGetsItForEverythingWithContent(): Unit = Harness(service).use { harness ->
+        Guest(harness).use { guest ->
+            guest.send("hello", """{"protocolVersions":["1"],"encodings":["later","protobuf"],"client":"test"}""")
+            val first = guest.expect("welcome").body
+            assertEquals("protobuf" to harness.core.instanceId, first.string("encoding") to first.string("instanceId"))
+
+            val fields = """"serviceId":"svc","capabilityId":"watch","capabilityVersion":"1.0","payload":{"encoding":"application/json","data":{"b":[1e999],"a":"示例"}}"""
+            guest.request("call", "c1", fields, compact = true)
+            val received = service.next()
+            assertEquals("the content is passed on as it is", """{"b":[1e999],"a":"示例"}""", received.request.payload.decodeToString())
+            received.subscribe("s1")
+            val (isCompact, answer) = guest.next("response")
+            assertEquals(true to "ok", isCompact to answer.body.status())
+            assertEquals("s1", answer.body.getValue("subscriptionRef").jsonObject.string("subscriptionId"))
+            service.event("s1", 7)
+            assertEquals(true to "7", guest.next("event").let { (compact, event) -> compact to event.body["sequence"].toString() })
+            harness.install(FakeService("later", capability("read")))
+            assertFalse("the connection itself keeps to JSON", guest.next("catalogChanged").first)
+
+            guest.request("discover", "d1", """"detail":"full"""", compact = true)
+            assertEquals(harness.local().discover("""{"detail":"full"}""")["result"].toString(), guest.next("response").second.body["result"].toString())
+            // Whatever has no compact form comes as JSON, which is always understood.
+            guest.request("getHealth", "h1", """"serviceId":"none","later":1""", compact = true)
+            assertEquals("h1", guest.next("response").second.body.string("requestId"))
+        }
+    }
+
+    @Test
+    fun contentThatIsNotValidJsonIsRefusedWithAnAnswer(): Unit = Harness(service).use { harness ->
+        Guest(harness).use { guest ->
+            guest.send("hello", """{"protocolVersions":["1"],"encodings":["protobuf"],"client":"test"}""")
+            guest.expect("welcome")
+            for (content in listOf("[NaN]", "{\"a\":}")) {
+                val placeholder = "\"${"?".repeat(content.length - 2)}\""
+                val body = """{"requestId":"r","protocolVersion":"1","deadline":"${Instant.now().plusSeconds(5)}","serviceId":"svc","capabilityId":"read",
+                    "capabilityVersion":"1.0","payload":{"encoding":"application/json","data":$placeholder}}"""
+                val frame = Frames.encode("call", BoundedJson.parseObject(body.toByteArray()), compact = true).toString(Charsets.ISO_8859_1)
+                guest.raw(frame.replace(placeholder, content).toByteArray(Charsets.ISO_8859_1))
+                val answer = guest.next("response").second.body
+                assertEquals(Triple("r", "INVALID_REQUEST", "not_started"), Triple(answer.string("requestId"), answer.code(), answer.execution()))
+            }
         }
     }
 

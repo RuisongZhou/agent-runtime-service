@@ -2,6 +2,9 @@
 //!
 //! The agent makes up a secret, keeps it in a file and presents it at the start of every stream. The
 //! Runtime answers with a code until the user has compared it and decided.
+//!
+//! Over a network another program can wait at the address of the Runtime. There the secret is presented only
+//! once, and [`identify`] is used from then on.
 
 use std::fmt;
 use std::fs::{DirBuilder, OpenOptions, Permissions};
@@ -10,9 +13,12 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hmac::{Hmac, Mac};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::frame::{self, Frame};
+use crate::hex;
 use crate::transport::Stream;
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,6 +97,25 @@ impl Credential {
         }
         Ok((Self(secret.to_owned()), false))
     }
+
+    fn mac(&self, text: &str) -> Hmac<Sha256> {
+        // The Runtime only keeps the digest, so that is the key both sides have.
+        let mut mac = Hmac::<Sha256>::new_from_slice(&Sha256::digest(&self.0)).expect("any length is a key");
+        mac.update(text.as_bytes());
+        mac
+    }
+
+    fn proof(&self, text: &str) -> String {
+        hex(&self.mac(text).finalize().into_bytes())
+    }
+
+    fn confirms(&self, text: &str, proof: &str) -> bool {
+        let bytes: Option<Vec<u8>> = (0..proof.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(proof.get(at..at + 2)?, 16).ok())
+            .collect();
+        bytes.is_some_and(|bytes| self.mac(text).verify_slice(&bytes).is_ok())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +130,8 @@ pub enum Access {
     Revoked,
     /// The Runtime does not accept this secret from here.
     Invalid,
+    /// The Runtime has never seen this secret or has forgotten it. Anybody can claim that, see [`identify`].
+    Unknown,
     /// Too many requests or streams. Try later.
     Busy,
 }
@@ -124,12 +151,42 @@ pub fn check_access(stream: &mut Stream, credential: &Credential, name: &str) ->
     )
 }
 
+/// Names a secret that was presented before, without telling it. Both sides then prove that they know it, the
+/// Runtime first. Every answer comes from a Runtime that did, except for [`Access::Unknown`].
+pub fn identify(stream: &mut Stream, credential: &Credential, name: &str, renew: bool) -> io::Result<Access> {
+    stream.set_read_timeout(ANSWER_TIMEOUT)?;
+    let nonce = crate::random_hex::<32>();
+    let body = json!({"key": credential.proof("id"), "nonce": nonce, "name": name, "renew": renew});
+    Frame::new(frame::IDENTIFY, body).write(stream)?;
+    let answer = read_answer(stream)?;
+    if answer.kind == frame::PAIR_RESULT && answer.text("status") == Some("unknown") {
+        return Ok(Access::Unknown);
+    }
+    let theirs = answer.text("nonce").unwrap_or_default();
+    let proved = answer.kind == frame::PROOF
+        && theirs.len() == nonce.len()
+        && credential.confirms(&format!("runtime:{nonce}:{theirs}"), answer.text("proof").unwrap_or_default());
+    if !proved {
+        let message = "the program at this address could not prove that it is the Runtime";
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    }
+    let proof = credential.proof(&format!("client:{nonce}:{theirs}"));
+    Frame::new(frame::PROOF, json!({"proof": proof})).write(stream)?;
+    access_in(&read_answer(stream)?)
+}
+
 fn exchange(stream: &mut Stream, body: serde_json::Value) -> io::Result<Access> {
     stream.set_read_timeout(ANSWER_TIMEOUT)?;
     Frame::new(frame::PAIR, body).write(stream)?;
+    access_in(&read_answer(stream)?)
+}
+
+fn read_answer(stream: &mut Stream) -> io::Result<Frame> {
+    Frame::read(stream)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the Runtime does not accept agents"))
+}
+
+fn access_in(answer: &Frame) -> io::Result<Access> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "the Runtime gave no valid answer");
-    let answer =
-        Frame::read(stream)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the Runtime does not accept agents"))?;
     if answer.kind != frame::PAIR_RESULT {
         return Err(invalid());
     }
@@ -144,6 +201,7 @@ fn exchange(stream: &mut Stream, body: serde_json::Value) -> io::Result<Access> 
         "revoked" => Access::Revoked,
         "invalid" => Access::Invalid,
         "busy" => Access::Busy,
+        "unknown" => Access::Unknown,
         _ => return Err(invalid()),
     })
 }
@@ -215,6 +273,59 @@ mod tests {
             workers.into_iter().map(|worker| worker.join().unwrap()).collect()
         });
         assert!(secrets.iter().all(|secret| *secret == secrets[0]));
+    }
+
+    #[test]
+    fn both_languages_prove_the_same() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../contract/wire/fixtures/proof.json")).unwrap();
+        let text = |key: &str| fixture[key].as_str().unwrap();
+        let credential = Credential(text("secret").to_owned());
+        let nonces = format!("{}:{}", text("clientNonce"), text("runtimeNonce"));
+        assert_eq!(credential.proof("id"), text("key"));
+        assert_eq!(credential.proof(&format!("client:{nonces}")), text("clientProof"));
+        assert!(credential.confirms(&format!("runtime:{nonces}"), text("runtimeProof")));
+        for wrong in ["", "00", "é", text("clientProof"), &text("runtimeProof")[..62]] {
+            assert!(!credential.confirms(&format!("runtime:{nonces}"), wrong), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn only_a_runtime_that_knows_the_secret_is_told_who_is_asking() {
+        let ask = |knows: &str, first: Option<Frame>| {
+            let (client, runtime) = UnixStream::pair().unwrap();
+            let host = Credential(knows.to_owned());
+            let worker = std::thread::spawn(move || {
+                let mut runtime = runtime;
+                let question = Frame::read(&mut runtime).unwrap().unwrap();
+                assert_eq!(question.kind, frame::IDENTIFY);
+                assert!(!question.body.values().any(|value| value == &json!("5".repeat(64))));
+                let (theirs, own) = (question.text("nonce").unwrap().to_owned(), "e".repeat(64));
+                let proof = host.proof(&format!("runtime:{theirs}:{own}"));
+                let first = first.unwrap_or_else(|| Frame::new(frame::PROOF, json!({"nonce": own, "proof": proof})));
+                first.write(&mut runtime).unwrap();
+                let answer = Frame::read(&mut runtime).ok().flatten()?;
+                assert!(host.confirms(&format!("client:{theirs}:{own}"), answer.text("proof").unwrap()));
+                Frame::new(frame::PAIR_RESULT, json!({"status": "allowed"}))
+                    .write(&mut runtime)
+                    .unwrap();
+                Some(())
+            });
+            let mut stream = Stream::from_fd(client);
+            let access = identify(&mut stream, &Credential("5".repeat(64)), "vm", false);
+            drop(stream);
+            (access, worker.join().unwrap().is_some())
+        };
+        let claim = |status| Some(Frame::new(frame::PAIR_RESULT, json!({"status": status})));
+        assert!(matches!(ask(&"5".repeat(64), None), (Ok(Access::Allowed), true)));
+        assert!(matches!(ask(&"6".repeat(64), None), (Err(_), false)));
+        assert!(matches!(ask(&"6".repeat(64), claim("unknown")), (Ok(Access::Unknown), false)));
+        for status in ["allowed", "denied", "revoked", "expired", "busy"] {
+            assert!(
+                matches!(ask(&"6".repeat(64), claim(status)), (Err(_), false)),
+                "{status} without a proof"
+            );
+        }
     }
 
     #[test]

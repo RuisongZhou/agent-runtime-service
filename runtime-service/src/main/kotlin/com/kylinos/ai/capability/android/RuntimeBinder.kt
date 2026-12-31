@@ -282,7 +282,7 @@ internal class AppRuntimeBinder(core: RuntimeCore, private val pairings: Pairing
                 )
                 Pairings.Status.DENIED -> Admission.Refused(ErrorCodes.PERMISSION_DENIED, "the user refused the access")
                 Pairings.Status.EXPIRED -> Admission.Refused(ErrorCodes.PERMISSION_DENIED, "the user did not decide in time")
-                Pairings.Status.REVOKED, Pairings.Status.ALLOWED -> Admission.Refused(ErrorCodes.PERMISSION_DENIED, "the user withdrew the access")
+                Pairings.Status.REVOKED, Pairings.Status.ALLOWED, Pairings.Status.UNKNOWN -> Admission.Refused(ErrorCodes.PERMISSION_DENIED, "the user withdrew the access")
             }
         } finally {
             leave(uid)

@@ -1,0 +1,145 @@
+// Compact form of the frames that carry requests, answers and events. README.md describes when it is used and what
+// the frames mean.
+//
+// A field stands for the JSON field of the same name and is sent whenever that one would be, even when it is empty.
+// Fields of type bytes hold JSON text, except for parts of files. The format may only grow: a number never gets another meaning.
+syntax = "proto3";
+
+package com.kylinos.ai.capability.wire;
+
+message Frame {
+  // Its first byte would be a line break, which may also start a JSON frame.
+  reserved 1;
+
+  oneof body {
+    Request discover = 2;
+    Request call = 3;
+    Request get_health = 4;
+    Request cancel = 5;
+    Response response = 6;
+    Progress progress = 7;
+    Event event = 8;
+    AckEvents ack_events = 9;
+    DropSubscription drop_subscription = 10;
+    SubscriptionClosed subscription_closed = 11;
+    Request read_file = 12;
+    Request write_file = 13;
+  }
+}
+
+// The type of the frame decides which fields a request needs.
+message Request {
+  optional string request_id = 1;
+  optional string protocol_version = 2;
+  optional string deadline = 3;
+  optional string session_id = 4;
+  optional string project_id = 5;
+  optional string service_id = 6;
+  optional string capability_id = 7;
+  optional string capability_version = 8;
+  optional string idempotency_key = 9;
+  optional Payload payload = 10;
+  optional string target_request_id = 11;
+  optional JobRef job_ref = 12;
+  optional Filter filter = 13;
+  optional string detail = 14;
+  optional bool refresh = 15;
+  optional bool diagnostics = 16;
+  repeated File files = 17;
+  optional string file_id = 18;
+  optional int64 offset = 19;
+  // Raw bytes of a file, which JSON cannot carry. Senders put them last, readers accept them anywhere.
+  optional bytes part = 20;
+}
+
+message Response {
+  optional string request_id = 1;
+  optional string status = 2;
+  // Both stand for the JSON field "result". A call returns a payload, the other operations an object of their own.
+  optional Payload result = 3;
+  optional bytes result_json = 4;
+  optional JobRef job_ref = 5;
+  optional SessionRef session_ref = 6;
+  optional SubscriptionRef subscription_ref = 7;
+  optional Error error = 8;
+  repeated File files = 9;
+  // Like the one of a request.
+  optional bytes part = 10;
+}
+
+message Progress {
+  optional string request_id = 1;
+  optional int64 sequence = 2;
+  optional Payload payload = 3;
+}
+
+message Event {
+  optional string service_id = 1;
+  optional string subscription_id = 2;
+  optional int64 sequence = 3;
+  optional string cursor = 4;
+  optional Payload payload = 5;
+}
+
+message AckEvents {
+  optional string service_id = 1;
+  optional string subscription_id = 2;
+  optional int64 count = 3;
+}
+
+message DropSubscription {
+  optional string service_id = 1;
+  optional string subscription_id = 2;
+}
+
+message SubscriptionClosed {
+  optional string service_id = 1;
+  optional string subscription_id = 2;
+  optional string reason = 3;
+  optional int64 last_sequence = 4;
+}
+
+message Payload {
+  optional string encoding = 1;
+  optional bytes data = 2;
+}
+
+message Filter {
+  optional string service_id = 1;
+  optional string capability_id = 2;
+}
+
+message File {
+  optional string file_id = 1;
+  optional string name = 2;
+  optional int64 size = 3;
+  optional string mime_type = 4;
+  optional bool writable = 5;
+  optional string public_path = 6;
+}
+
+message JobRef {
+  optional string service_id = 1;
+  optional string job_id = 2;
+  optional string query_capability = 3;
+}
+
+message SessionRef {
+  optional string service_id = 1;
+  optional string id = 2;
+  optional string close_capability = 3;
+  optional string expires_at = 4;
+}
+
+message SubscriptionRef {
+  optional string service_id = 1;
+  optional string subscription_id = 2;
+  optional string close_capability = 3;
+  optional string expires_at = 4;
+}
+
+message Error {
+  optional string code = 1;
+  optional string message = 2;
+  optional string execution = 3;
+}

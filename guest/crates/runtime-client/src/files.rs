@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::bytes::Bytes;
 use crate::client::{Client, Pending};
-use crate::content::Content;
 use crate::envelope::{Response, Status, code};
-use crate::frame::MAX_CONTENT_BYTES;
+use crate::frame::MAX_PART_BYTES;
 
 /// Parts under way at the same time. More of them hardly help and take the places of other clients of the Bridge.
 const WINDOW: usize = 4;
@@ -30,7 +30,7 @@ impl Client {
         let mut next = 0;
         while next < size || !parts.is_empty() {
             while next < size && parts.len() < WINDOW {
-                let length = (size - next).min(MAX_CONTENT_BYTES as u64) as usize;
+                let length = (size - next).min(MAX_PART_BYTES as u64) as usize;
                 parts.push_back(Part {
                     offset: next,
                     length,
@@ -40,7 +40,7 @@ impl Client {
             }
             let part = parts.pop_front().expect("a part is under way");
             let response = settled(part.pending, until, || request(part.offset))?;
-            let Some(content) = response.content.filter(|content| content.len() == part.length) else {
+            let Some(content) = response.part.filter(|content| content.len() == part.length) else {
                 return Err("the file changed while it was read".to_owned());
             };
             output
@@ -54,8 +54,8 @@ impl Client {
     pub fn upload(&self, input: &mut impl Read, size: u64, until: Instant) -> Result<String, String> {
         // Kept until the answer, because the Runtime can ask to try again.
         let mut part = |offset: u64| {
-            let length = (size - offset).min(MAX_CONTENT_BYTES as u64) as usize;
-            Content::read(input, length).map_err(|error| match error.kind() {
+            let length = (size - offset).min(MAX_PART_BYTES as u64) as usize;
+            Bytes::read(input, length).map_err(|error| match error.kind() {
                 io::ErrorKind::UnexpectedEof => "the file changed while it was read".to_owned(),
                 _ => format!("the file cannot be read: {error}"),
             })
@@ -68,14 +68,14 @@ impl Client {
             .and_then(|result| result["fileId"].as_str())
             .ok_or("the Runtime gave no fileId")?
             .to_owned();
-        let write = |offset, content: &Content| self.write_file(Some(&id), offset, content.clone(), left(until));
+        let write = |offset, content: &Bytes| self.write_file(Some(&id), offset, content.clone(), left(until));
         let mut parts = VecDeque::new();
         let mut next = first.len() as u64;
         while next < size || !parts.is_empty() {
             while next < size && parts.len() < WINDOW {
                 let content = part(next)?;
                 parts.push_back((next, write(next, &content), content));
-                next = (next + MAX_CONTENT_BYTES as u64).min(size);
+                next = (next + MAX_PART_BYTES as u64).min(size);
             }
             let (offset, pending, content) = parts.pop_front().expect("a part is under way");
             settled(pending, until, || write(offset, &content))?;

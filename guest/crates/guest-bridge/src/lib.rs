@@ -5,6 +5,9 @@
 //! nothing about permissions and never repeats a request. Its state can be rebuilt at any time:
 //! which local client waits for which answer, and which one owns which subscription.
 
+mod identity;
+mod packet;
+
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,10 +15,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use runtime_client::envelope::{PROTOCOL_VERSION, Response, code, protocol_problem};
-use runtime_client::frame::{self, Encoded, Frame};
+use runtime_client::frame::{self, Encoded, Encoding, Frame};
 use runtime_client::outbox::Outbox;
 use runtime_client::{Link, Listener, Stream};
 use serde_json::{Map, Value, json};
+
+use packet::Packet;
+
+pub use identity::{PairedLink, Refusal};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -23,8 +30,14 @@ pub struct Config {
     pub max_backoff: Duration,
     /// How long a new local client waits for the first upstream connection.
     pub connect_wait: Duration,
-    /// The Runtime pings well within this time, so silence means the connection is dead.
+    /// How often the Bridge asks for a sign of life, which also tells the Runtime that this machine is online.
+    pub heartbeat: Duration,
+    /// Several heartbeats were not answered within this time, so the connection is dead.
     pub silence: Duration,
+    /// A timer that is late by this much means that the machine was asleep.
+    pub nap: Duration,
+    /// How long the Runtime may take to answer after that. It has usually closed the connection.
+    pub wake: Duration,
     /// How long a new local client may take to introduce itself.
     pub handshake: Duration,
     /// Frames that may wait for a peer that does not read.
@@ -39,7 +52,10 @@ impl Default for Config {
             // An attempt costs one local socket, so a returning host is found quickly.
             max_backoff: Duration::from_secs(1),
             connect_wait: Duration::from_secs(3),
-            silence: Duration::from_secs(70),
+            heartbeat: Duration::from_secs(5),
+            silence: Duration::from_secs(15),
+            nap: Duration::from_secs(2),
+            wake: Duration::from_secs(2),
             handshake: Duration::from_secs(10),
             queue: 256,
             max_clients: 64,
@@ -57,12 +73,14 @@ struct Outgoing {
 
 struct Upstream {
     outbox: Arc<Outbox<Outgoing>>,
+    encoding: Encoding,
     welcome: Map<String, Value>,
     since: Instant,
 }
 
 struct LocalClient {
     outbox: Arc<Outbox<Encoded>>,
+    encoding: Encoding,
     stream: Stream,
 }
 
@@ -75,6 +93,8 @@ struct Route {
 #[derive(Default)]
 struct State {
     upstream: Option<Upstream>,
+    /// Set while the Runtime can be reached, but does not serve this machine.
+    refusal: Option<Refusal>,
     clients: HashMap<ClientId, LocalClient>,
     requests: HashMap<String, Route>,
     subscriptions: HashMap<(String, String), ClientId>,
@@ -100,18 +120,31 @@ impl Bridge {
     /// Keeps the upstream connection alive. Never returns.
     pub fn run_upstream(&self, mut link: impl Link) -> ! {
         let mut failures = 0u32;
+        let mut reported = String::new();
         loop {
-            match link.open().and_then(|stream| self.serve_upstream(stream)) {
-                Ok(()) => failures = 0,
+            let delay = match link.open().and_then(|stream| self.serve_upstream(stream)) {
+                Ok(()) => {
+                    failures = 0;
+                    reported.clear();
+                    self.backoff(failures)
+                }
                 Err(error) => {
-                    // The first failure of a series is worth a line, the retries are not.
-                    if failures == 0 {
-                        log(&format!("cannot reach the Runtime: {error}"));
+                    // A new problem is worth a line, the retries are not.
+                    let message = error.to_string();
+                    if message != reported {
+                        log(&format!("cannot use the Runtime: {message}"));
+                        reported = message;
                     }
                     failures += 1;
+                    let refusal = error.get_ref().and_then(|error| error.downcast_ref::<Refusal>());
+                    self.state.lock().unwrap().refusal = refusal.cloned();
+                    self.connected.notify_all();
+                    refusal
+                        .map_or(Duration::ZERO, |refusal| refusal.retry)
+                        .max(self.backoff(failures))
                 }
-            }
-            std::thread::sleep(self.backoff(failures));
+            };
+            std::thread::sleep(delay);
         }
     }
 
@@ -129,12 +162,8 @@ impl Bridge {
     /// Handles one upstream connection. Fails only when the handshake did not complete.
     fn serve_upstream(&self, mut stream: Stream) -> io::Result<()> {
         stream.set_read_timeout(self.config.silence)?;
-        Frame::new(
-            frame::HELLO,
-            json!({"protocolVersions": [PROTOCOL_VERSION], "client": "guest-bridge"}),
-        )
-        .write(&mut stream)?;
-        let welcome = loop {
+        frame::hello("guest-bridge").write(&mut stream)?;
+        let mut welcome = loop {
             let answer = Frame::read(&mut stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
             match answer.kind.as_str() {
                 frame::WELCOME => break answer.body,
@@ -150,19 +179,30 @@ impl Bridge {
         let outbox = Arc::new(Outbox::new(self.config.queue));
         let mut output = stream.try_clone()?;
         let closer = stream.try_clone()?;
+        let watched = stream.try_clone()?;
+        let heard = Mutex::new(Instant::now());
         std::thread::scope(|scope| {
+            let (heard, alive) = (&heard, Arc::clone(&outbox));
+            scope.spawn(move || {
+                if !self.keep_alive(&alive, heard) {
+                    watched.shutdown();
+                }
+            });
             let queue = Arc::clone(&outbox);
             scope.spawn(move || {
                 self.write_upstream(&queue, &mut output);
                 closer.shutdown();
             });
-            self.upstream_opened(welcome, &outbox);
+            let encoding = Encoding::take_chosen(&mut welcome);
+            self.upstream_opened(welcome, encoding, &outbox);
             let reason = loop {
-                match Frame::read(&mut stream) {
-                    Ok(Some(frame)) if frame.kind == frame::GOODBYE => {
-                        break frame.text("reason").unwrap_or("goodbye").to_owned();
+                let next = Packet::read(&mut stream);
+                *heard.lock().unwrap() = Instant::now();
+                match next {
+                    Ok(Some(packet)) if packet.frame.kind == frame::GOODBYE => {
+                        break packet.frame.text("reason").unwrap_or("goodbye").to_owned();
                     }
-                    Ok(Some(frame)) => self.handle_upstream(frame, &outbox),
+                    Ok(Some(packet)) => self.handle_upstream(packet, &outbox),
                     Ok(None) => break "the stream ended".to_owned(),
                     Err(error) => break error.to_string(),
                 }
@@ -172,6 +212,37 @@ impl Bridge {
             self.upstream_lost(&outbox);
         });
         Ok(())
+    }
+
+    /// Sends heartbeats until the connection ends. Returns false when it has to be given up.
+    ///
+    /// A machine that is suspended does nothing at all, so the Runtime notices that it is offline. The machine itself
+    /// notices afterwards, by the clock, and does not wait for the next heartbeat to find out what became of the
+    /// connection.
+    fn keep_alive(&self, outbox: &Outbox<Outgoing>, heard: &Mutex<Instant>) -> bool {
+        let tick = self.config.heartbeat.min(Duration::from_secs(1));
+        let (mut before, mut sent) = (Instant::now(), Instant::now());
+        while !outbox.wait_closed(tick) {
+            let slept = before.elapsed().checked_sub(tick + self.config.nap).is_some();
+            if slept {
+                log(&format!("this machine was asleep for {} s", before.elapsed().as_secs()));
+                // What arrived before the machine slept is read first. It must not pass for an answer.
+                outbox.wait_closed(Duration::from_millis(100));
+            }
+            if slept || sent.elapsed() >= self.config.heartbeat {
+                sent = Instant::now();
+                let _ = outbox.push_urgent(Outgoing {
+                    frame: Frame::new(frame::PING, json!({})).encode(),
+                    request_id: None,
+                });
+            }
+            if slept && !outbox.wait_closed(self.config.wake) && *heard.lock().unwrap() < sent {
+                log("the Runtime does not answer any more");
+                return false;
+            }
+            before = Instant::now();
+        }
+        true
     }
 
     fn write_upstream(&self, outbox: &Outbox<Outgoing>, output: &mut Stream) {
@@ -188,15 +259,17 @@ impl Bridge {
         }
     }
 
-    fn upstream_opened(&self, welcome: Map<String, Value>, outbox: &Arc<Outbox<Outgoing>>) {
+    fn upstream_opened(&self, welcome: Map<String, Value>, encoding: Encoding, outbox: &Arc<Outbox<Outgoing>>) {
         let mut state = self.state.lock().unwrap();
-        let notice = Frame::from((frame::WELCOME, welcome.clone())).encode();
-        state.clients.values().for_each(|client| deliver(client, notice.clone()));
+        let notify = |client| deliver(client, welcome_frame(welcome.clone(), client.encoding));
+        state.clients.values().for_each(notify);
         state.upstream = Some(Upstream {
             outbox: Arc::clone(outbox),
+            encoding,
             welcome,
             since: Instant::now(),
         });
+        state.refusal = None;
         self.connected.notify_all();
     }
 
@@ -229,8 +302,9 @@ impl Bridge {
         }
     }
 
-    fn handle_upstream(&self, frame: Frame, outbox: &Outbox<Outgoing>) {
+    fn handle_upstream(&self, packet: Packet, outbox: &Outbox<Outgoing>) {
         let mut state = self.state.lock().unwrap();
+        let frame = &packet.frame;
         match frame.kind.as_str() {
             frame::PING => {
                 let _ = outbox.push_urgent(Outgoing {
@@ -256,7 +330,7 @@ impl Bridge {
                     .and_then(subscription_key);
                 match state.clients.get(&route.client) {
                     Some(client) => {
-                        deliver(client, frame.encode());
+                        deliver(client, packet.encode_as(client.encoding));
                         if let Some(key) = subscription {
                             state.subscriptions.insert(key, route.client);
                         }
@@ -271,7 +345,7 @@ impl Bridge {
                     .and_then(|id| state.requests.get(id))
                     .map(|route| route.client);
                 if let Some(client) = client.and_then(|id| state.clients.get(&id)) {
-                    deliver(client, frame.encode());
+                    deliver(client, packet.encode_as(client.encoding));
                 }
             }
             frame::EVENT | frame::SUBSCRIPTION_CLOSED => {
@@ -281,7 +355,7 @@ impl Bridge {
                     state.subscriptions.remove(&key);
                 }
                 if let Some(client) = owner.and_then(|id| state.clients.get(&id)) {
-                    deliver(client, frame.encode());
+                    deliver(client, packet.encode_as(client.encoding));
                 }
             }
             frame::CATALOG_CHANGED => {
@@ -325,6 +399,7 @@ impl Bridge {
         stream.set_write_timeout(Duration::from_secs(10))?;
         stream.set_read_timeout(self.config.handshake)?;
         let hello = Frame::read(&mut stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
+        let encoding = Encoding::offered(&hello.body);
         let problem = match hello.kind.as_str() {
             frame::HELLO => protocol_problem(hello.body.get("protocolVersions")),
             _ => Some(code::UNSUPPORTED_PROTOCOL),
@@ -336,8 +411,8 @@ impl Bridge {
         stream.set_read_timeout(Duration::ZERO)?;
         let id = self.next_client.fetch_add(1, Ordering::Relaxed);
         let outbox = Arc::new(Outbox::new(self.config.queue));
-        if let Err(reason) = self.admit(id, &stream, &outbox)? {
-            let body = json!({"code": code::CONNECTION_LOST, "reason": reason});
+        if let Err((code, reason)) = self.admit(id, &stream, encoding, &outbox)? {
+            let body = json!({"code": code, "reason": reason});
             return Frame::new(frame::GOODBYE, body).write(&mut stream);
         }
         let mut output = stream.try_clone()?;
@@ -348,8 +423,8 @@ impl Bridge {
             closer.shutdown();
         });
         let result = loop {
-            match Frame::read(&mut stream) {
-                Ok(Some(frame)) => self.handle_client(id, frame),
+            match Packet::read(&mut stream) {
+                Ok(Some(packet)) => self.handle_client(id, packet),
                 Ok(None) => break Ok(()),
                 Err(error) => break Err(error),
             }
@@ -360,35 +435,47 @@ impl Bridge {
     }
 
     /// Registers the client together with its welcome, so it sees every later change exactly once.
-    fn admit(&self, id: ClientId, stream: &Stream, outbox: &Arc<Outbox<Encoded>>) -> io::Result<Result<(), &'static str>> {
+    fn admit(
+        &self,
+        id: ClientId,
+        stream: &Stream,
+        encoding: Encoding,
+        outbox: &Arc<Outbox<Encoded>>,
+    ) -> io::Result<Result<(), (&'static str, String)>> {
         let stream = stream.try_clone()?;
         let (mut state, _) = self
             .connected
             .wait_timeout_while(self.state.lock().unwrap(), self.config.connect_wait, |state| {
-                state.upstream.is_none()
+                state.upstream.is_none() && state.refusal.is_none()
             })
             .unwrap();
         if state.clients.len() >= self.config.max_clients {
-            return Ok(Err("too many local clients"));
+            return Ok(Err((code::CONNECTION_LOST, "too many local clients".to_owned())));
         }
         let Some(upstream) = &state.upstream else {
-            return Ok(Err("the host cannot be reached"));
+            let unreachable = || (code::CONNECTION_LOST, "the host cannot be reached".to_owned());
+            let refused = state.refusal.as_ref().map(|refusal| (refusal.code, refusal.reason.clone()));
+            return Ok(Err(refused.unwrap_or_else(unreachable)));
         };
         let mut welcome = upstream.welcome.clone();
         // The time in the welcome is as old as the upstream connection.
         welcome.insert("time".to_owned(), json!(host_time(&upstream.welcome, upstream.since)));
         let client = LocalClient {
             outbox: Arc::clone(outbox),
+            encoding,
             stream,
         };
-        deliver(&client, Frame::from((frame::WELCOME, welcome)).encode());
+        deliver(&client, welcome_frame(welcome, encoding));
         state.clients.insert(id, client);
         Ok(Ok(()))
     }
 
-    fn handle_client(&self, id: ClientId, frame: Frame) {
+    fn handle_client(&self, id: ClientId, packet: Packet) {
         let mut state = self.state.lock().unwrap();
         let Some(client) = state.clients.get(&id) else { return };
+        let encoding = state.upstream.as_ref().map_or(Encoding::Json, |upstream| upstream.encoding);
+        let packet = packet.readable_in(encoding);
+        let frame = &packet.frame;
         match frame.kind.as_str() {
             frame::DISCOVER | frame::CALL | frame::GET_HEALTH | frame::CANCEL | frame::READ_FILE | frame::WRITE_FILE => {
                 let Some(request_id) = frame.text("requestId").map(str::to_owned) else {
@@ -404,18 +491,26 @@ impl Bridge {
                 } else if state.requests.contains_key(&request_id) {
                     Some((code::INVALID_REQUEST, "requestId is already in use"))
                 } else if let Some(upstream) = &state.upstream {
+                    let cancel = frame.kind == frame::CANCEL;
+                    let parts = matches!(frame.kind.as_str(), frame::READ_FILE | frame::WRITE_FILE);
                     let item = Outgoing {
-                        frame: frame.encode(),
+                        frame: packet.encode_as(encoding),
                         request_id: Some(request_id.clone()),
                     };
-                    let queued = if frame.kind == frame::CANCEL {
-                        upstream.outbox.push_reserved(item)
+                    if parts && [client.encoding, encoding].contains(&Encoding::Json) {
+                        Some((code::INVALID_REQUEST, "parts of files need the protobuf encoding"))
+                    } else if !item.frame.fits() {
+                        // The Runtime would end the connection of every client.
+                        Some((code::INVALID_REQUEST, "the request is too large"))
                     } else {
-                        upstream.outbox.push(item)
-                    };
-                    queued
-                        .err()
-                        .map(|_| (code::RESOURCE_EXHAUSTED, "too many requests are waiting for the host"))
+                        let queued = match cancel {
+                            true => upstream.outbox.push_reserved(item),
+                            false => upstream.outbox.push(item),
+                        };
+                        queued
+                            .err()
+                            .map(|_| (code::RESOURCE_EXHAUSTED, "too many requests are waiting for the host"))
+                    }
                 } else {
                     Some((code::CONNECTION_LOST, "the host cannot be reached"))
                 };
@@ -428,11 +523,12 @@ impl Bridge {
             frame::ACK_EVENTS | frame::DROP_SUBSCRIPTION => {
                 let owned = subscription_key(&frame.body).filter(|key| state.subscriptions.get(key) == Some(&id));
                 if let (Some(key), Some(upstream)) = (owned, &state.upstream) {
+                    let dropped = frame.kind == frame::DROP_SUBSCRIPTION;
                     let _ = upstream.outbox.push_urgent(Outgoing {
-                        frame: frame.encode(),
+                        frame: packet.encode_as(encoding),
                         request_id: None,
                     });
-                    if frame.kind == frame::DROP_SUBSCRIPTION {
+                    if dropped {
                         state.subscriptions.remove(&key);
                     }
                 }
@@ -464,6 +560,11 @@ impl Bridge {
 /// The rule of the Runtime. It cannot answer a request whose ID it does not accept.
 fn is_valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:@/-".contains(&b))
+}
+
+fn welcome_frame(mut body: Map<String, Value>, encoding: Encoding) -> Encoded {
+    encoding.choose(&mut body);
+    Frame::from((frame::WELCOME, body)).encode()
 }
 
 fn response_frame(response: Response) -> Encoded {

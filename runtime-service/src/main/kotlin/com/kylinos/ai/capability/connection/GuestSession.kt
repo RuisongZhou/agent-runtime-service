@@ -2,6 +2,8 @@ package com.kylinos.ai.capability.connection
 
 import com.kylinos.ai.capability.RuntimeConfig
 import com.kylinos.ai.capability.RuntimeCore
+import com.kylinos.ai.capability.contract.EnvelopeCodec
+import com.kylinos.ai.capability.contract.ErrorCodes
 import com.kylinos.ai.capability.contract.Frame
 import com.kylinos.ai.capability.contract.FrameException
 import com.kylinos.ai.capability.contract.FrameReader
@@ -9,6 +11,8 @@ import com.kylinos.ai.capability.contract.Frames
 import com.kylinos.ai.capability.contract.Hello
 import com.kylinos.ai.capability.contract.MalformedJsonException
 import com.kylinos.ai.capability.contract.Operation
+import com.kylinos.ai.capability.contract.ProtoFrames
+import com.kylinos.ai.capability.contract.RuntimeResponse
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.contract.wireValueOrNull
 import com.kylinos.ai.capability.policy.Caller
@@ -16,7 +20,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.OutputStream
 import java.time.Instant
-import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -39,6 +43,10 @@ class GuestSession(
 ) {
     private val writer = FrameWriter(output)
 
+    /** The peer reads the compact form of frames. */
+    @Volatile
+    private var compact = false
+
     @Volatile
     private var lastHeardNanos = System.nanoTime()
 
@@ -47,6 +55,9 @@ class GuestSession(
 
     @Volatile
     private var closed = false
+
+    @Volatile
+    private var offline = false
 
     /** Blocks until the stream ends. The caller provides the thread. */
     fun run() {
@@ -59,7 +70,8 @@ class GuestSession(
             connection = handshake() ?: return
             established = true
             timeout.cancel(false)
-            keepAlive()
+            ping()
+            watch(config.silenceMillis)
             while (true) {
                 val frame = frames.next() ?: break
                 lastHeardNanos = System.nanoTime()
@@ -71,6 +83,7 @@ class GuestSession(
             reason = "the stream failed"
         } finally {
             closed = true
+            if (offline) reason = "nothing was heard for ${config.silenceMillis} ms, the peer is asleep or gone"
             connection?.let { core.disconnect(it, reason) }
             writer.finish(reason)
         }
@@ -84,9 +97,11 @@ class GuestSession(
         } catch (e: MalformedJsonException) {
             throw FrameException(e.message!!)
         }
+        compact = (frame.body["encodings"] as? JsonArray).orEmpty().contains(JsonPrimitive(ProtoFrames.ENCODING))
         return when (val result = core.connect(hello, caller, channel)) {
             is RuntimeCore.ConnectResult.Connected -> {
-                writer.control(Frames.WELCOME, result.welcome.toJson())
+                val encoding = if (compact) mapOf("encoding" to JsonPrimitive(ProtoFrames.ENCODING)) else emptyMap()
+                writer.control(Frames.WELCOME, JsonObject(result.welcome.toJson() + encoding))
                 result.connection
             }
             is RuntimeCore.ConnectResult.Refused -> {
@@ -99,7 +114,7 @@ class GuestSession(
     private fun handle(connection: ClientConnection, frame: Frame) {
         val operation = wireValueOrNull<Operation>(frame.type)
         when {
-            operation != null -> core.submit(connection, operation, frame.body, frame.content)
+            operation != null -> core.submit(connection, operation, frame.body, frame.part)
             frame.type == Frames.ACK_EVENTS -> {
                 val service = frame.body.string("serviceId")
                 val subscription = frame.body.string("subscriptionId")
@@ -119,23 +134,34 @@ class GuestSession(
         }
     }
 
-    /** Detects a peer that vanished without closing the stream. */
-    private fun keepAlive() {
+    /** Makes a living peer answer, and lets it follow a host clock that was adjusted. */
+    private fun ping() {
         core.after(config.pingMillis) {
             if (closed) return@after
-            val silentMillis = (System.nanoTime() - lastHeardNanos) / 1_000_000
-            if (silentMillis > config.silenceMillis) stream.close()
-            else {
-                // Lets the guest follow a host clock that was adjusted.
-                writer.control(Frames.PING, buildJsonObject { put("time", Instant.now().toString()) })
-                keepAlive()
-            }
+            writer.control(Frames.PING, buildJsonObject { put("time", Instant.now().toString()) })
+            ping()
+        }
+    }
+
+    /** Detects a peer that vanished without closing the stream, like a machine that was suspended. */
+    private fun watch(delayMillis: Long) {
+        core.after(delayMillis) {
+            if (closed) return@after
+            val leftMillis = config.silenceMillis - (System.nanoTime() - lastHeardNanos) / 1_000_000
+            if (leftMillis > 0) return@after watch(leftMillis)
+            offline = true
+            stream.close()
         }
     }
 
     private val channel = object : ClientChannel {
-        override fun response(message: JsonObject, content: ByteArray?) =
-            if (content == null) writer.control(Frames.RESPONSE, message) else writer.file(Frames.RESPONSE, message, content)
+        override fun response(message: JsonObject, content: ByteArray?) = when {
+            content == null -> writer.control(Frames.RESPONSE, message)
+            compact -> writer.file(Frames.RESPONSE, message, content)
+            else -> writer.control(Frames.RESPONSE, EnvelopeCodec.encodeResponse(RuntimeResponse.notStarted(
+                message.string("requestId")!!, ErrorCodes.INVALID_REQUEST, "parts of files need the protobuf encoding",
+            )))
+        }
         override fun progress(message: JsonObject) = writer.droppable(Frames.PROGRESS, message)
         override fun event(message: JsonObject) = writer.event(Frames.EVENT, message, message.string("serviceId"))
         override fun subscriptionClosed(message: JsonObject) = writer.event(Frames.SUBSCRIPTION_CLOSED, message)
@@ -154,13 +180,13 @@ class GuestSession(
         private var queuedBytes = 0
         private var finished = false
 
-        fun control(type: String, body: JsonElement) = enqueue(control, Queued(Frames.encode(type, body)))
+        fun control(type: String, body: JsonObject) = enqueue(control, Queued(Frames.encode(type, body, compact)))
 
         /** Bounded by the event window of each subscription. */
-        fun event(type: String, body: JsonObject, content: String? = null) = enqueue(events, Queued(Frames.encode(type, body), content))
+        fun event(type: String, body: JsonObject, content: String? = null) = enqueue(events, Queued(Frames.encode(type, body, compact), content))
 
         /** Bounded by the file operations of the connection. */
-        fun file(type: String, body: JsonObject, content: ByteArray) = enqueue(files, Queued(Frames.encode(type, body, content)))
+        fun file(type: String, body: JsonObject, content: ByteArray) = enqueue(files, Queued(Frames.encode(type, body, compact = true, content)))
 
         /** Also covers subscriptions that ended before, which nobody else remembers. */
         fun withhold(services: Set<String>) = synchronized(lock) {
@@ -169,7 +195,7 @@ class GuestSession(
             Unit
         }
 
-        fun droppable(type: String, body: JsonElement) {
+        fun droppable(type: String, body: JsonObject) {
             synchronized(lock) { if (control.size > MAX_CONTROL_FRAMES / 4) return }
             control(type, body)
         }

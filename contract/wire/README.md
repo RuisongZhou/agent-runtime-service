@@ -1,20 +1,22 @@
 # 对上协议
 
-Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`IRuntime`）传递封套的 UTF-8 字节，Guest 经任意可靠字节流传递帧。`fixtures/` 是 Kotlin 与 Rust 两侧共用的样例，两边的单元测试都读取它。
+Android 本机调用方和 Guest 用同一套封套，本文用 JSON 描述。本机经 Binder（`IRuntime`）传递封套的 UTF-8 字节，Guest 经任意可靠字节流传递帧，其中请求、响应和事件可以改用 [protobuf](#protobuf-编码)。`fixtures/` 是 Kotlin 与 Rust 两侧共用的样例，两边的单元测试都读取它。
 
 ## 帧
 
-每帧是 4 字节大端长度加一个 UTF-8 JSON 对象 `{"type": ..., "body": {...}}`，JSON 最大 260 KiB，单个封套最大 256 KiB。长度的最高位为 1 时，JSON 后面还有[文件内容](#文件)。长度非法时关闭连接。长度正确但内容不是合法消息的帧直接跳过，因为一条连接可能由多个调用方共用。未知 `type` 忽略。
+每帧是 4 字节大端长度加内容。内容是一个 UTF-8 JSON 对象 `{"type": ..., "body": {...}}`，或者对应的 [protobuf](#protobuf-编码)，最大 260 KiB，单个封套最大 256 KiB。长度非法时关闭连接。长度正确但内容不是合法消息的帧直接跳过，因为一条连接可能由多个调用方共用。未知 `type` 忽略。
 
-JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发 `NaN` 之类其他解析器会拒绝的内容。连接建立后 10 秒内没有 `hello` 时关闭。其他应用里的 Agent 须先发送[接入首帧](#配对)。
+JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发 `NaN` 之类其他解析器会拒绝的内容。连接建立后 10 秒内没有 `hello` 时关闭。其他应用里的 Agent 和经 TCP 连接的虚拟机须先发送[接入首帧](#配对)。
 
 | type | 方向 | body |
 |---|---|---|
 | `guest` | 网关 → Runtime | `guestId`。只在宿主网关接入时作为首帧，由宿主侧组件担保 |
-| `pair` | 其他应用里的 Agent → Runtime | `secret`、`name`、可选 `renew` 和 `checkOnly`。只作为首帧，见[配对](#配对) |
-| `pairResult` | Runtime → Agent | `status`，等待用户处理时带 `code` |
-| `hello` | 客户端 → Runtime | `protocolVersions`、`client` |
-| `welcome` | Runtime → 客户端 | `protocolVersion`、`instanceId`、`buildId`、`catalogRevision`、`maxInFlight`、`maxMessageBytes`、`time` |
+| `pair` | 其他应用里的 Agent、虚拟机 → Runtime | `secret`、`name`、可选 `renew` 和 `checkOnly`。只作为首帧，见[配对](#配对) |
+| `identify` | 虚拟机 → Runtime | `key`、`nonce`、`name`、可选 `renew` 和 `checkOnly`。只作为首帧，见[经 TCP 连接的虚拟机](#经-tcp-连接的虚拟机) |
+| `proof` | 双向 | Runtime 发 `nonce` 和 `proof`，虚拟机发 `proof`。只在 `identify` 之后 |
+| `pairResult` | Runtime → Agent、虚拟机 | `status`，等待用户处理时带 `code` |
+| `hello` | 客户端 → Runtime | `protocolVersions`、`client`、可选 `encodings` |
+| `welcome` | Runtime → 客户端 | 选用 protobuf 时带 `encoding`，另有 `protocolVersion`、`instanceId`、`buildId`、`catalogRevision`、`maxInFlight`、`maxMessageBytes`、`time` |
 | `discover`、`call`、`getHealth`、`cancel` | 客户端 → Runtime | 请求封套 |
 | `readFile`、`writeFile` | 客户端 → Runtime | 请求封套，见[文件](#文件) |
 | `response` | Runtime → 客户端 | 响应封套 |
@@ -41,6 +43,24 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 | `UNSUPPORTED_PROTOCOL` | 没有列出版本、版本格式不对，或列出的版本对方不支持 |
 
 协议只增加内容。收到不认识的字段和帧类型时忽略，不要报错。`fixtures/` 里已发布的样例不能删改。
+
+### protobuf 编码
+
+业务正文较大时，在 Android 上解析和重新生成 JSON 占了转发的大部分时间。protobuf 把正文作为一段字节携带，Runtime 只检查它是不是合法的 JSON，然后原样转发。
+
+客户端在 `hello.encodings` 中列出 `"protobuf"`，Runtime 选用时在 `welcome.encoding` 中写 `"protobuf"`。没有这个字段就只能用 JSON，所以新旧两端可以任意搭配。选择只对这条连接有效，Bridge 与宿主、Bridge 与本地客户端之间分别协商，编码不同时由 Bridge 转换。
+
+选用之后：
+
+- [`frames.proto`](frames.proto) 里 `Frame` 列出的帧可以用 protobuf 发送，其余的帧始终是 JSON。
+- 同一条连接上两种编码可以混用，按内容的第一个字节区分：`{` 或 JSON 空白是 JSON，其他是 protobuf。
+- 字段与 JSON 同名，JSON 里有这个字段就发送，值为空也一样。`data` 和 `result_json` 的内容是 JSON 文本，`part` 是[文件内容](#文件)，不属于 JSON。
+- 帧里有 `frames.proto` 没有的字段、值的类型对不上，或 `files` 是空数组时，改用 JSON 发送，不要丢掉这些内容。
+- 不认识的字段跳过。除 `files` 外，同一个字段出现两次的帧按不合法处理，没有正文或有两个正文时也一样。
+
+`data` 不是合法 JSON 时，Runtime 以 `INVALID_REQUEST` 答复这个请求。
+
+修改 `frames.proto` 时，要同步修改 Kotlin 的 `ProtoFrames` 和 Rust 的 `proto` 模块，两边的单元测试都会与这个文件逐项核对。`fixtures/frames.json` 里的字节由官方编译器 `protoc --encode` 生成。
 
 ## 配对
 
@@ -70,6 +90,29 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 未允许的服务在目录中不可见，调用和健康查询的答复与未安装的服务相同。服务范围改变后，Runtime 以 `PERMISSION_DENIED` 结束被取消的服务的订阅，拒绝还没有派发的调用，丢弃还没有发出的事件，并发送 `catalogChanged`。之后重新允许这些服务，也需要重新订阅。Runtime 收到请求时就确定它能用哪些服务：当时没有允许的，或者处理之前被取消过的，即使又重新允许，也按未安装的服务答复，需要重新发送。撤销后，等正在执行的调用答复完再以 `goodbye` 关闭连接。
 
+### 经 TCP 连接的虚拟机
+
+虚拟机里的 Bridge 主动连接 Runtime 监听的地址，用户逐台允许，每台虚拟机的用法与一个 Agent 相同。Runtime 没有运行时，其他应用可以占用这个地址，冒充 Runtime，所以口令只发送一次，以后双方都要先证明自己知道它。
+
+1. Bridge 生成口令，在第一条连接上用 `pair` 发送，得到配对码。这个口令以后不再发送。
+2. 之后的每条连接，首帧都是 `identify`。Runtime 认识这个口令时先答 `proof`，Bridge 核对后再答 `proof`，Runtime 核对后答 `pairResult`。Bridge 核对不通过时断开，不发送其他内容。
+
+| 字段 | 内容 |
+|---|---|
+| `identify.key` | `MAC("id")`，指明是哪个口令 |
+| 两边的 `nonce` | 本条连接新生成的随机数，64 个小写十六进制字符 |
+| Runtime 的 `proof` | `MAC("runtime:" + Bridge 的 nonce + ":" + Runtime 的 nonce)` |
+| Bridge 的 `proof` | `MAC("client:" + Bridge 的 nonce + ":" + Runtime 的 nonce)` |
+
+`MAC` 是 HMAC-SHA256，密钥是口令文本的 SHA-256 摘要（32 字节），结果写成小写十六进制。样例见 `fixtures/proof.json`。
+
+`identify` 的答复比上表多一种：`unknown` 表示 Runtime 没有这个口令的记录。这个答复没有经过证明，任何程序都能伪造，处理方法取决于用户有没有允许过这台虚拟机：
+
+- 还没有允许：丢弃口令，换一个新的重新申请。
+- 已经允许：继续用原来的口令重试，不自动重新申请，由用户决定是否重来。
+
+这样可以防止口令泄露和事后冒充，有两点防不住：第一次申请就发给了冒充者，而且它谎称已允许；以及能监听虚拟机与宿主之间网络的程序看到第一次发送的口令。这个网络只有宿主系统和虚拟机能接触到，内容不加密。
+
 ### Android 应用
 
 没有 `ACCESS_RUNTIME` 权限的 Android 应用不使用 `pair` 帧。它绑定 Action `com.kylinos.ai.capability.action.APP_RUNTIME`，再调用 `IRuntime.connect`。Runtime 从 Binder 取得 UID 并核实包名和签名证书，所以没有口令和配对码。
@@ -83,6 +126,12 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 | `RESOURCE_EXHAUSTED` | 连接或申请太多 | 稍后再试 |
 
 申请限额与配对相同。连接由 Runtime 结束时，客户端会收到 `IRuntimeClientCallback.onDisconnected`。
+
+## 在线与心跳
+
+双方都用 `ping` 确认对方还在，收到 `ping` 立即答 `pong`。Runtime 每 20 秒发一次，超过期限没有收到任何内容就断开连接：经 TCP 连接的虚拟机是 15 秒，其他是 60 秒。
+
+Bridge 每 5 秒发一次 `ping`，15 秒没有收到任何内容就断开重连。虚拟机休眠时 Bridge 停止运行，Runtime 因此判定它离线，按[断连](#重启与断连)处理。唤醒后 Bridge 从时钟发现自己睡过，立即检查连接，已经断开就马上重连，不等下一次心跳。不到 15 秒的休眠不影响连接。
 
 ## 时间
 
@@ -98,7 +147,7 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 调用和结果都可以附带文件。文件信息在封套里，内容另外分块传输。本机调用方用 `IRuntimeConnection` 的 `callWithFiles` 和 `openFile` 直接传递描述符，不使用下面的请求。
 
-**帧。** 长度字段的最高位为 1 时，其余 31 位仍是 JSON 的长度，JSON 后面跟 4 字节大端长度和相应的原始字节，最多 256 KiB，可以为 0。只有 `writeFile` 的请求和 `readFile` 的成功响应使用这种帧。
+**内容。** `writeFile` 的请求和 `readFile` 的成功响应各带一块内容，放在 [`frames.proto`](frames.proto) 的 `part` 字段里。它是原始字节，最多 256 KiB，可以为空。JSON 没有对应的字段，所以这两种请求只能在选用 [protobuf](#protobuf-编码) 的连接上使用，否则返回 `INVALID_REQUEST`。发送时把 `part` 放在最后，可以少复制一次内容。接收时不能依赖这个顺序。
 
 **封套。** 响应可带 `files`，`call` 请求也可带 `files`，最多 8 项：
 

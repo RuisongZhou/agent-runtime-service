@@ -41,7 +41,7 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
     val notices = LinkedBlockingQueue<Frame>()
 
     /** Parts of files by request. */
-    private val contents = ConcurrentHashMap<String, ByteArray>()
+    private val parts = ConcurrentHashMap<String, ByteArray>()
 
     /** Tests set this to false to be a slow subscriber. */
     @Volatile
@@ -61,7 +61,7 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
         check(Device.context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) { "guest channels are not available" }
         channels.get(10, TimeUnit.SECONDS).attach(guestId, pair[1])
         pair[1].close()
-        send(Frames.HELLO, """{"protocolVersions":["1"],"client":"test-guest"}""")
+        send(Frames.HELLO, """{"protocolVersions":["1"],"encodings":["protobuf"],"client":"test-guest"}""")
         check(frames.next()!!.type == Frames.WELCOME)
         Thread(::read, "test-guest").apply { isDaemon = true }.start()
     }
@@ -73,7 +73,7 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
                 when (frame.type) {
                     Frames.RESPONSE -> {
                         val response = EnvelopeCodec.decodeResponse(frame.body.toUtf8())
-                        frame.content?.let { contents[response.requestId] = it }
+                        frame.part?.let { parts[response.requestId] = it }
                         synchronized(waiting) { waiting.remove(response.requestId) }?.complete(response) ?: answers.add(response)
                     }
                     Frames.PING -> send(Frames.PONG, "{}")
@@ -91,15 +91,15 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
         notices += Frame("ended", JsonObject(emptyMap()))
     }
 
-    private fun send(type: String, body: String, content: ByteArray? = null) = synchronized(output) {
-        Frames.write(output, type, BoundedJson.parseObject(body.toByteArray()), content)
+    private fun send(type: String, body: String, part: ByteArray? = null) = synchronized(output) {
+        Frames.write(output, type, BoundedJson.parseObject(body.toByteArray()), part)
     }
 
-    fun request(type: String, fields: String, session: String? = null, id: String = UUID.randomUUID().toString(), timeout: Long = 10_000, content: ByteArray? = null): Pair<String, CompletableFuture<RuntimeResponse>> {
+    fun request(type: String, fields: String, session: String? = null, id: String = UUID.randomUUID().toString(), timeout: Long = 10_000, part: ByteArray? = null): Pair<String, CompletableFuture<RuntimeResponse>> {
         val future = CompletableFuture<RuntimeResponse>()
         synchronized(waiting) { waiting[id] = future }
         val context = session?.let { """"sessionId":"$it",""" }.orEmpty()
-        send(type, """{"requestId":"$id","protocolVersion":"1","deadline":"${Instant.now().plusMillis(timeout)}",$context$fields}""", content)
+        send(type, """{"requestId":"$id","protocolVersion":"1","deadline":"${Instant.now().plusMillis(timeout)}",$context$fields}""", part)
         return id to future
     }
 
@@ -121,12 +121,12 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
         val (id, future) = request("readFile", """"fileId":"$fileId","offset":$offset""")
         return future.thenApply { response ->
             assertOk(response)
-            contents.remove(id)!! to response.result!!.text("eof").toBoolean()
+            parts.remove(id)!! to response.result!!.text("eof").toBoolean()
         }
     }
 
-    fun write(content: ByteArray, offset: Long = 0, fileId: String? = null): RuntimeResponse =
-        request("writeFile", """${fileId?.let { """"fileId":"$it",""" }.orEmpty()}"offset":$offset""", content = content).second.get(10, TimeUnit.SECONDS)
+    fun write(part: ByteArray, offset: Long = 0, fileId: String? = null): RuntimeResponse =
+        request("writeFile", """${fileId?.let { """"fileId":"$it",""" }.orEmpty()}"offset":$offset""", part = part).second.get(10, TimeUnit.SECONDS)
 
     /** The whole file, part by part. */
     fun download(file: RuntimeFile): ByteArray {

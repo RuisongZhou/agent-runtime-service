@@ -152,7 +152,7 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 | 调用方 | `callerId` | 是否会变 |
 |---|---|---|
 | 同签名或系统特权应用 | `android:u0:包名` | 不变 |
-| 用户允许的应用和智能体 | `agent:随机标识` | 恢复接入或重新允许后会变 |
-| 虚拟机 | `guest:虚拟机标识` | 由管理虚拟机的组件决定 |
+| 用户允许的应用、智能体和虚拟机 | `agent:随机标识` | 恢复接入或重新允许后会变 |
+| 由系统组件经 vsock 接入的虚拟机 | `guest:虚拟机标识` | 由这个组件决定 |
 
 `callerName` 可能重名，也可能由对方自报，只用于显示。`sessionId` 和 `projectId` 由调用方填写，不能作为权限依据。

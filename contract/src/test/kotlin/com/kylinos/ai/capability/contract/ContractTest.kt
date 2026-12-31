@@ -217,4 +217,37 @@ class ContractTest {
             assertEquals(text, BoundedJson.parse(text.toByteArray()).toString())
         }
     }
+
+    /** The quick check of content that is only passed on. It may leave more to the parser, but never accept more. */
+    @Test
+    fun contentIsPassedOnUnchangedWhenTheParserAcceptsIt() {
+        val nested = { levels: Int -> "[".repeat(levels) + "]".repeat(levels) }
+        val valid = listOf(
+            "{}", "[]", "null", "-0", "0.10", "2.5e+3", "1E-7", "\"示例😀\"", " { \"a\" : [1, true ,false,null] , \"b\":{} } ",
+            "\"\\\" \\\\ \\/ \\b\\f\\n\\r\\t \\u4E2d \\ud83d\\ude00\"", nested(32),
+        )
+        for (text in valid) {
+            assertTrue(text, JsonText(text.toByteArray(), 32).isValid())
+            assertEquals(BoundedJson.parse(text.toByteArray()), BoundedJson.parse(BoundedJson.raw(text.toByteArray()).toUtf8()))
+            assertEquals(text, BoundedJson.raw(text.toByteArray()).toString())
+        }
+        val invalid = listOf(
+            "", " ", "NaN", "tru", "nulls", "-", "01", "1.", ".5", "+1", "1e", "1e+", "[1,]", "[,1]", "[1 2]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}",
+            "{a:1}", "{1:1}", "'a'", "\"a", "\"\\", "\"a\nb\"", "\"\u0000\"", "\"\\x\"", "\"\\u12g4\"", "{} {}", "[}", "[", "{", nested(33),
+        ).map(String::toByteArray) + listOf(
+            intArrayOf(0xC0, 0x80), intArrayOf(0xE0, 0x80, 0x80), intArrayOf(0xED, 0xA0, 0x80), intArrayOf(0xF4, 0x90, 0x80, 0x80),
+            intArrayOf(0xF0, 0x80, 0x80, 0x80), intArrayOf(0xE4, 0xB8), intArrayOf(0x80), intArrayOf(0xF5, 0x80, 0x80, 0x80),
+        ).map { character -> "\"".toByteArray() + ByteArray(character.size) { character[it].toByte() } + "\"".toByteArray() }
+        for (bytes in invalid) {
+            val text = bytes.toString(Charsets.ISO_8859_1)
+            assertFalse(text, JsonText(bytes, 32).isValid())
+            assertThrows(text, MalformedJsonException::class.java) { BoundedJson.raw(bytes) }
+        }
+        // Many parsers refuse half of a surrogate pair, so it is replaced as before.
+        for (half in listOf("\\ud83d", "\\ude00", "\\ud83dx", "\\ud83d\\n", "\\ud83d\\ud83d")) {
+            val text = "\"$half\"".toByteArray()
+            assertFalse(half, JsonText(text, 32).isValid())
+            assertEquals(BoundedJson.parse(text), BoundedJson.raw(text))
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Microdroid payload for the AVF device test. Runs the real Guest Bridge in a virtual machine
 //! started by the Android Virtualization Framework, next to a stand-in for the Harness.
 //!
-//! With AVF the host connects to the guest, so the Bridge waits for the Runtime on [`BRIDGE_PORT`].
+//! Microdroid does not let a payload connect to the host, so the Bridge waits for the Runtime on [`BRIDGE_PORT`].
 //! The test sends calls to [`HARNESS_PORT`], and they come back to the host through the Bridge.
 
 use std::io;

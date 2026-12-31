@@ -37,4 +37,4 @@
 
 ## 连接地址
 
-依次取 `--endpoint`、环境变量 `RUNTIME_ENDPOINT`、`unix:/run/agent-runtime/bridge.sock`。支持 `unix:路径`、`unix-abstract:名称`、`tcp:主机:端口` 和 `vsock:CID:端口`。`runtime-mcp --pair` 例外，它不读取这个环境变量。
+依次取 `--endpoint`、环境变量 `RUNTIME_ENDPOINT`、`unix:/run/agent-runtime/bridge.sock`。支持 `unix:路径`、`unix-abstract:名称`、`tcp:主机:端口` 和 `vsock:CID:端口`。TCP 的主机写 `gateway` 时表示默认网关，虚拟机用它找到宿主。`runtime-mcp --pair` 例外，它不读取这个环境变量。

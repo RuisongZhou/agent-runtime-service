@@ -1,0 +1,8 @@
+{
+  "secret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "clientNonce": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+  "runtimeNonce": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+  "key": "4d990bbdc2095029102946ba183c877845235e8b78e2fca6c4e6c729ac0621b6",
+  "runtimeProof": "8deea3a873bf5d18455845d97fa6cf58f85c3ac016e9c9da98a5179c3e5d867f",
+  "clientProof": "0d657617cbf295e19a617d7b5a0f27e86b09e797fffa58ddc461f90f277cd63e"
+}

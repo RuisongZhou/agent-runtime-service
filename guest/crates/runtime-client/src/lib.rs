@@ -4,18 +4,19 @@
 //! deadlines on the host clock, events and notices. The CLI, the MCP adapter and the Guest Bridge
 //! are built on it. Nothing here knows a concrete Service.
 
+pub mod bytes;
 pub mod client;
 pub mod clock;
-pub mod content;
 pub mod envelope;
 pub mod files;
 pub mod frame;
 pub mod outbox;
 pub mod pairing;
+pub mod proto;
 pub mod transport;
 
+pub use bytes::Bytes;
 pub use client::{Call, Client, ConnectError, Notice, Pending, Upload};
-pub use content::Content;
 pub use envelope::{Context, Response, Status};
 pub use frame::Frame;
 pub use transport::{Endpoint, Link, Listener, Stream};
@@ -42,5 +43,9 @@ fn random_hex<const N: usize>() -> String {
         &mut bytes,
     )
     .expect("/dev/urandom is readable");
+    hex(&bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

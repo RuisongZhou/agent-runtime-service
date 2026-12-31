@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
 import android.database.ContentObserver
+import android.net.InetAddresses
 import android.os.Binder
 import android.os.Handler
 import android.os.IBinder
@@ -20,6 +21,7 @@ import com.kylinos.ai.capability.observe.Telemetry
 import com.kylinos.ai.capability.policy.Pairings
 import com.kylinos.ai.capability.resource.FileHoldStore
 import java.io.File
+import java.net.InetSocketAddress
 import java.util.concurrent.Executors
 
 /** Owns the only RuntimeCore of the device. The process hosts nothing else. */
@@ -69,6 +71,7 @@ open class RuntimeApplication : Application() {
         core.start()
         guests = GuestEndpoint(core, config, telemetry, pairings)
         if (resources.getBoolean(R.bool.guest_gateway_socket)) guests.listen(GUEST_SOCKET)
+        guestAddress()?.let(guests::listen)
         // The console binds to these without starting them, which works only while they exist.
         for (component in listOf(RuntimeDiagnosticsService::class.java, AgentAccessService::class.java)) {
             bindService(Intent(this, component), selfConnection, BIND_AUTO_CREATE)
@@ -76,6 +79,12 @@ open class RuntimeApplication : Application() {
     }
 
     protected open fun config() = RuntimeConfig()
+
+    /** Where virtual machines reach the Runtime over TCP, or null when the build does not offer that. */
+    internal fun guestAddress(): InetSocketAddress? {
+        val text = resources.getString(R.string.guest_address).ifEmpty { return null }
+        return InetSocketAddress(InetAddresses.parseNumericAddress(text.substringBeforeLast(':')), text.substringAfterLast(':').toInt())
+    }
 
     protected open fun onPackageChanged(packageName: String) = core.catalog.refreshPackage(packageName)
 

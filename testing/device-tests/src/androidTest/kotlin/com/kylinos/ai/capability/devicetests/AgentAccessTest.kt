@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
 import android.util.Log
+import androidx.test.platform.app.InstrumentationRegistry
 import com.kylinos.ai.capability.api.IAgentAccess
 import com.kylinos.ai.capability.contract.BoundedJson
 import com.kylinos.ai.capability.contract.ContractNames
@@ -33,6 +34,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 internal fun manage(block: (IAgentAccess) -> Unit) {
@@ -65,11 +67,11 @@ class AgentAccessTest {
         private val frames = FrameReader(socket.inputStream.buffered())
 
         /** The part of a file that came with the last frame. */
-        var content: ByteArray? = null
+        var part: ByteArray? = null
             private set
 
-        fun send(type: String, body: String, content: ByteArray? = null) =
-            Frames.write(socket.outputStream, type, BoundedJson.parseObject(body.toByteArray()), content)
+        fun send(type: String, body: String, part: ByteArray? = null) =
+            Frames.write(socket.outputStream, type, BoundedJson.parseObject(body.toByteArray()), part)
 
         fun present(secret: String): JsonObject {
             send(Frames.PAIR, """{"secret":"$secret","name":"device test"}""")
@@ -77,19 +79,20 @@ class AgentAccessTest {
         }
 
         fun hello() = apply {
-            send(Frames.HELLO, """{"protocolVersions":["1"],"client":"device test"}""")
+            send(Frames.HELLO, """{"protocolVersions":["1"],"encodings":["protobuf"],"client":"device test"}""")
             expect(Frames.WELCOME)
         }
 
         fun expect(type: String): JsonObject {
             while (true) checkNotNull(frames.next()) { "the stream ended before $type" }.let {
-                content = it.content
-                if (it.type == type) return it.body
+                part = it.part
+                // Content is kept as text in protobuf frames and has to be read again.
+                if (it.type == type) return json(it.body.toString())
             }
         }
 
-        fun request(type: String, fields: String, content: ByteArray? = null): JsonObject {
-            send(type, """{"requestId":"${UUID.randomUUID()}","protocolVersion":"1","deadline":"${Instant.now().plusSeconds(10)}",$fields}""", content)
+        fun request(type: String, fields: String, part: ByteArray? = null): JsonObject {
+            send(type, """{"requestId":"${UUID.randomUUID()}","protocolVersion":"1","deadline":"${Instant.now().plusSeconds(10)}",$fields}""", part)
             return expect(Frames.RESPONSE)
         }
 
@@ -259,7 +262,7 @@ class AgentAccessTest {
         assertTrue("$answer", answer.toString().contains(sha256(sent)))
         val file = call("file.get", """{"bytes":1000}""").also { assertEquals("ok", it.text("status")) }.getValue("files").jsonArray.single().jsonObject
         assertEquals("ok", agent.request("readFile", """"fileId":"${file.text("fileId")}","offset":0""").text("status"))
-        assertEquals(1_000, agent.content!!.size)
+        assertEquals(1_000, agent.part!!.size)
     }
 
     @Test
@@ -323,6 +326,22 @@ class AgentAccessTest {
                     Device.forgetRevoked(current)
                 }
             }
+        }
+    }
+}
+
+/** Stands in for the user when scripts/guest_tests.py connects a virtual machine over TCP. Skipped in other runs. */
+class MachineAccess {
+    @Test
+    fun allowTheMachineWithThisCode() {
+        val code = InstrumentationRegistry.getArguments().getString("machineCode")
+        assumeTrue("only for scripts/guest_tests.py", code != null)
+        manage { access ->
+            val snapshot = json(access.snapshot)
+            val request = snapshot.getValue("requests").jsonArray.map { it.jsonObject }.single { it.text("code") == code }
+            assertEquals("a virtual machine", "-1", request.getValue("uid").toString())
+            val services = snapshot.getValue("services").jsonArray.map { it.jsonObject.text("id") }
+            assertEquals("done", access.editAgent(access.revision(), "allow", request.text("id"), code, -1, "", services.toTypedArray()))
         }
     }
 }

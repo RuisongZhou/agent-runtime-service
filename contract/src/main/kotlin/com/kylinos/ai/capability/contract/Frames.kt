@@ -5,16 +5,13 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.ByteBuffer
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
  * Framing for stream transports: a big-endian uint32 length followed by a UTF-8 JSON object
- * {"type": ..., "body": {...}}. With the highest bit of the length set, another uint32 length and that many bytes
- * of file content follow the JSON. See contract/wire/README.md.
+ * {"type": ..., "body": {...}} or its compact form, see [ProtoFrames]. See contract/wire/README.md.
  */
 @InternalCapabilityApi
 object Frames {
@@ -40,31 +37,39 @@ object Frames {
     const val PAIR = "pair"
     const val PAIR_RESULT = "pairResult"
 
+    /** First frame from a peer whose secret the Runtime has seen before. It names the secret without telling it. */
+    const val IDENTIFY = "identify"
+
+    /** Sent by both sides after [IDENTIFY]. Shows that the sender knows the secret as well. */
+    const val PROOF = "proof"
+
     /** Type of a frame whose content is not a valid message. Its length was fine, so the stream goes on. */
     const val MALFORMED = "malformed"
 
-    internal const val CONTENT_FOLLOWS = 1 shl 31
-
-    fun encode(type: String, body: JsonElement, content: ByteArray? = null): ByteArray {
-        val json = buildJsonObject {
+    /** [compact] when the peer has agreed to it. Not every frame has a compact form, and no other form has room for a [part]. */
+    fun encode(type: String, body: JsonObject, compact: Boolean = false, part: ByteArray? = null): ByteArray {
+        val head = (if (compact) ProtoFrames.encode(type, body, part?.size) else null) ?: buildJsonObject {
+            require(part == null) { "only the compact form carries files" }
             put("type", type)
             put("body", body)
         }.toUtf8()
-        val frame = ByteBuffer.allocate(4 + json.size + if (content == null) 0 else 4 + content.size)
-        frame.putInt(if (content == null) json.size else json.size or CONTENT_FOLLOWS).put(json)
-        if (content != null) frame.putInt(content.size).put(content)
-        return frame.array()
+        val size = head.size + (part?.size ?: 0)
+        val frame = ByteArray(4 + size)
+        for (i in 0 until 4) frame[i] = (size ushr (24 - 8 * i)).toByte()
+        head.copyInto(frame, 4)
+        part?.copyInto(frame, 4 + head.size)
+        return frame
     }
 
-    fun write(output: OutputStream, type: String, body: JsonElement, content: ByteArray? = null) {
-        output.write(encode(type, body, content))
+    fun write(output: OutputStream, type: String, body: JsonObject, part: ByteArray? = null) {
+        output.write(encode(type, body, compact = part != null, part))
         output.flush()
     }
 }
 
-/** [content] is a part of a file. Null when the frame carries none, which differs from an empty one. */
+/** [part] is a part of a file. Null when the frame carries none, which differs from an empty one. */
 @InternalCapabilityApi
-data class Frame(val type: String, val body: JsonObject, val content: ByteArray? = null)
+data class Frame(val type: String, val body: JsonObject, val part: ByteArray? = null)
 
 /** Broken framing cannot be resynchronised, so the stream must be closed. */
 @InternalCapabilityApi
@@ -78,29 +83,26 @@ class FrameReader(input: InputStream) {
     fun next(): Frame? {
         val first = input.read()
         if (first < 0) return null
-        val header = (first shl 24) or (input.readUnsignedByte() shl 16) or
+        val length = (first shl 24) or (input.readUnsignedByte() shl 16) or
             (input.readUnsignedByte() shl 8) or input.readUnsignedByte()
-        val length = header and Frames.CONTENT_FOLLOWS.inv()
-        if (length !in 1..Frames.MAX_FRAME_BYTES) throw FrameException("invalid frame length")
-        val bytes = read(length)
-        val content = if (header == length) null else {
-            val size = input.readInt()
-            if (size !in 0..ContractLimits.MAX_FILE_CHUNK_BYTES) throw FrameException("invalid content length")
-            read(size)
+        if (length <= 0 || length > Frames.MAX_FRAME_BYTES) throw FrameException("invalid frame length")
+        val bytes = ByteArray(length)
+        try {
+            input.readFully(bytes)
+        } catch (e: EOFException) {
+            throw FrameException("stream ended inside a frame")
         }
         // A stream can carry many callers. One bad message must not end it for the others.
-        val json = try {
-            BoundedJson.parseObject(bytes, Frames.MAX_FRAME_BYTES, ContractLimits.MAX_ENVELOPE_DEPTH + 1)
+        return try {
+            if (ProtoFrames.isProto(bytes)) ProtoFrames.decode(bytes) else fromJson(bytes) ?: MALFORMED
         } catch (e: MalformedJsonException) {
-            return MALFORMED
+            MALFORMED
         }
-        return Frame(json.string("type") ?: return MALFORMED, json["body"] as? JsonObject ?: return MALFORMED, content)
     }
 
-    private fun read(length: Int) = try {
-        ByteArray(length).also(input::readFully)
-    } catch (e: EOFException) {
-        throw FrameException("stream ended inside a frame")
+    private fun fromJson(bytes: ByteArray): Frame? {
+        val json = BoundedJson.parseObject(bytes, Frames.MAX_FRAME_BYTES, ContractLimits.MAX_ENVELOPE_DEPTH + 1)
+        return Frame(json.string("type") ?: return null, json["body"] as? JsonObject ?: return null)
     }
 
     private companion object {

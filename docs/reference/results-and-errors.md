@@ -46,7 +46,7 @@ SDK、Bridge 和 Runtime 都不会自动重试。每项能力在描述符里用 
 | `DEADLINE_EXCEEDED` | 超时。`status` 为 `unknown` 时可能已经执行 |
 | `CANCELLED` | 调用已取消。是否产生影响看 `error.execution` |
 | `SERVICE_DISCONNECTED`、`CONNECTION_LOST` | 执行期间 Service 退出，或与 Runtime 的连接断开。没有等到连接时也返回 `CONNECTION_LOST`，执行影响为 `not_started` |
-| `ACCESS_PENDING` | 用户还没有决定是否允许这个应用，本次没有执行 |
+| `ACCESS_PENDING` | 用户还没有决定是否允许这个应用或这台虚拟机，本次没有执行 |
 | `PERMISSION_DENIED` | 用户没有允许，或撤销了授权 |
 | `RESPONSE_TOO_LARGE` | 返回内容超过上限。查询能力列表时缩小范围；调用能力时通常已经执行 |
 | `INVALID_SERVICE_RESPONSE` | Service 的答复不符合约定，`status` 为 `unknown`，可能已经执行 |

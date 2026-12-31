@@ -62,6 +62,11 @@ data class RuntimeConfig(
     val handshakeMillis: Long = 10_000,
     val pingMillis: Long = 20_000,
     val silenceMillis: Long = 60_000,
+    /**
+     * The same for a machine on the network. Its Bridge sends something every 5 seconds. A machine that sleeps
+     * does not, and counts as offline until it wakes up and connects again.
+     */
+    val guestSilenceMillis: Long = 15_000,
     /** How long an agent may take to read the last frames after its connection ended. */
     val farewellMillis: Long = 5_000,
 )

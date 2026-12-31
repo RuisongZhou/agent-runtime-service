@@ -153,22 +153,22 @@ object EnvelopeCodec {
         return decodeRequest(operation, json)
     }
 
-    /** [content] is the part of a file that came in the same frame. */
-    fun decodeRequest(operation: Operation, json: JsonObject, content: ByteArray? = null): RuntimeRequest {
+    /** [part] is the part of a file that came in the same frame. */
+    fun decodeRequest(operation: Operation, json: JsonObject, part: ByteArray? = null): RuntimeRequest {
         val requestId = json.string("requestId").orEmpty()
         if (!isValidId(requestId)) {
             // Returned as sent where possible, so the sender can still match the refusal.
             val echo = requestId.takeIf { it.length <= MAX_ECHO_LENGTH }.orEmpty()
             throw InvalidEnvelopeException(echo, ErrorCodes.INVALID_REQUEST, "requestId is missing or invalid")
         }
-        return RequestReader(requestId, json).read(operation, content)
+        return RequestReader(requestId, json).read(operation, part)
     }
 
     private class RequestReader(val requestId: String, val json: JsonObject) {
         fun fail(message: String, code: String = ErrorCodes.INVALID_REQUEST): Nothing =
             throw InvalidEnvelopeException(requestId, code, message)
 
-        fun read(operation: Operation, content: ByteArray?): RuntimeRequest {
+        fun read(operation: Operation, part: ByteArray?): RuntimeRequest {
             val protocol = json.string("protocolVersion") ?: fail("protocolVersion is missing")
             if (protocol !in InterfaceVersions.CLIENT.names()) {
                 fail("protocolVersion $protocol is not supported", ErrorCodes.UNSUPPORTED_PROTOCOL)
@@ -188,9 +188,7 @@ object EnvelopeCodec {
                 Operation.GET_HEALTH -> RequestBody.GetHealth(json.requiredId("serviceId"))
                 Operation.CANCEL -> readCancel()
                 Operation.READ_FILE -> RequestBody.ReadFile(json.requiredId("fileId"), json.requiredSize("offset"))
-                Operation.WRITE_FILE -> RequestBody.WriteFile(
-                    json.optionalId("fileId"), json.requiredSize("offset"), content ?: fail("the frame carries no content"),
-                )
+                Operation.WRITE_FILE -> RequestBody.WriteFile(json.optionalId("fileId"), json.requiredSize("offset"), requiredPart(part))
             }
             return RuntimeRequest(requestId, deadline, sessionId, json.optionalId("projectId"), body, protocol)
         }
@@ -223,10 +221,16 @@ object EnvelopeCodec {
                     encoding = payload.string("encoding") ?: fail("payload.encoding is missing"),
                     data = payload["data"]?.also {
                         if (BoundedJson.depth(it) > ContractLimits.MAX_JSON_DEPTH) fail("payload.data is nested too deeply")
-                    } ?: fail("payload.data is missing"),
+                    } ?: fail("payload.data is missing, not valid JSON or nested too deeply"),
                 ),
                 files = readFiles(),
             )
+        }
+
+        private fun requiredPart(part: ByteArray?): ByteArray {
+            if (part == null) fail("the frame carries no part of a file")
+            if (part.size > ContractLimits.MAX_FILE_CHUNK_BYTES) fail("the part of the file is too large")
+            return part
         }
 
         private fun readFiles(): List<UploadedFile> {
