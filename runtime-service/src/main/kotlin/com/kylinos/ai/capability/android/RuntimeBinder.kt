@@ -19,6 +19,7 @@ import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.Delivery
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.ErrorCodes
+import com.kylinos.ai.capability.contract.FramePart
 import com.kylinos.ai.capability.contract.Hello
 import com.kylinos.ai.capability.contract.MalformedJsonException
 import com.kylinos.ai.capability.contract.Operation
@@ -140,7 +141,7 @@ abstract class RuntimeBinder(private val core: RuntimeCore) : IRuntime.Stub() {
 
         override fun binderDied() = disconnect("the client process ended")
 
-        override fun response(message: JsonObject, content: ByteArray?) = message.toUtf8().let { reply { callback.onResponse(it) } }
+        override fun response(message: JsonObject, content: FramePart?) = message.toUtf8().let { reply { callback.onResponse(it) } }
         override fun event(message: JsonObject) {
             val serviceId = message.string("serviceId") ?: return
             val bytes = message.toUtf8()

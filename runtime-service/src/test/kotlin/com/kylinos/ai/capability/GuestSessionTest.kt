@@ -157,7 +157,7 @@ class GuestSessionTest {
             assertTrue("the short answer does not wait for all parts", answers.last().body.string("requestId") != "d1")
             for (answer in answers) {
                 val number = answer.body.string("requestId")!!.removePrefix("r").toIntOrNull() ?: continue
-                assertArrayEquals(ByteArray(chunk) { number.toByte() }, answer.part)
+                assertArrayEquals(ByteArray(chunk) { number.toByte() }, answer.part!!.toByteArray())
             }
         }
     }

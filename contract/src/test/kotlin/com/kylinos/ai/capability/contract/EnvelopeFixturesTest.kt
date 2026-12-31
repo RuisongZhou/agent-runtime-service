@@ -22,7 +22,7 @@ class EnvelopeFixturesTest {
             val message = fixture.getValue("message").jsonObject
             val error = fixture.string("error")
             val content = ByteArray(0).takeIf { operation == Operation.WRITE_FILE }
-            fun decode() = EnvelopeCodec.decodeRequest(operation, BoundedJson.parseObject(message.toUtf8()), content)
+            fun decode() = EnvelopeCodec.decodeRequest(operation, BoundedJson.parseObject(message.toUtf8()), content?.let(::FramePart))
             if (error == null) {
                 assertEquals(name, message, EnvelopeCodec.encodeRequest(decode()))
             } else {

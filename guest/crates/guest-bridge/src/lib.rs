@@ -252,7 +252,7 @@ impl Bridge {
             {
                 route.sent = true;
             }
-            if item.frame.write(output).is_err() {
+            if item.frame.send(output).is_err() {
                 outbox.close();
                 return;
             }
@@ -315,8 +315,7 @@ impl Bridge {
                 if let (Some(upstream), Some(time)) = (&mut state.upstream, frame.body.get("time")) {
                     upstream.welcome.insert("time".to_owned(), time.clone());
                     upstream.since = Instant::now();
-                    let notice = frame.encode();
-                    state.clients.values().for_each(|client| deliver(client, notice.clone()));
+                    state.clients.values().for_each(|client| deliver(client, frame.encode()));
                 }
             }
             frame::RESPONSE => {
@@ -364,8 +363,7 @@ impl Bridge {
                 {
                     upstream.welcome.insert("catalogRevision".to_owned(), revision.clone());
                 }
-                let notice = frame.encode();
-                state.clients.values().for_each(|client| deliver(client, notice.clone()));
+                state.clients.values().for_each(|client| deliver(client, frame.encode()));
             }
             _ => {}
         }

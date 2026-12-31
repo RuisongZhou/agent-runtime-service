@@ -85,7 +85,7 @@ class AgentAccessTest {
 
         fun expect(type: String): JsonObject {
             while (true) checkNotNull(frames.next()) { "the stream ended before $type" }.let {
-                part = it.part
+                part = it.part?.toByteArray()
                 // Content is kept as text in protobuf frames and has to be read again.
                 if (it.type == type) return json(it.body.toString())
             }

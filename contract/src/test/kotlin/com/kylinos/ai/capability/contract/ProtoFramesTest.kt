@@ -26,7 +26,7 @@ class ProtoFramesTest {
         assertEquals(name, fixture.string("type"), frame.type)
         // Content is kept as text and has to be read before it can be compared.
         assertEquals(name, fixture.body(), BoundedJson.parseObject(frame.body.toUtf8(), maxDepth = ContractLimits.MAX_ENVELOPE_DEPTH))
-        assertArrayEquals(name, fixture.bytes("part"), frame.part)
+        assertArrayEquals(name, fixture.bytes("part"), frame.part?.toByteArray())
     }
 
     @Test

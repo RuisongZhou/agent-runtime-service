@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::bytes::Bytes;
+use crate::content::Content;
 
 pub const PROTOCOL_VERSION: &str = "1";
 
@@ -75,12 +75,12 @@ pub enum Status {
 }
 
 /// A response that satisfies the contract. `body` is the complete envelope.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct Response {
     pub status: Status,
     pub body: Map<String, Value>,
     /// The part of a file that came with the envelope.
-    pub part: Option<Bytes>,
+    pub part: Option<Content>,
 }
 
 impl Response {

@@ -147,7 +147,7 @@ Bridge 每 5 秒发一次 `ping`，15 秒没有收到任何内容就断开重连
 
 调用和结果都可以附带文件。文件信息在封套里，内容另外分块传输。本机调用方用 `IRuntimeConnection` 的 `callWithFiles` 和 `openFile` 直接传递描述符，不使用下面的请求。
 
-**内容。** `writeFile` 的请求和 `readFile` 的成功响应各带一块内容，放在 [`frames.proto`](frames.proto) 的 `part` 字段里。它是原始字节，最多 256 KiB，可以为空。JSON 没有对应的字段，所以这两种请求只能在选用 [protobuf](#protobuf-编码) 的连接上使用，否则返回 `INVALID_REQUEST`。发送时把 `part` 放在最后，可以少复制一次内容。接收时不能依赖这个顺序。
+**内容。** `writeFile` 的请求和 `readFile` 的成功响应各带一块内容，放在 [`frames.proto`](frames.proto) 的 `part` 字段里。它是原始字节，最多 256 KiB，可以为空。JSON 没有对应的字段，所以这两种请求只能在选用 [protobuf](#protobuf-编码) 的连接上使用，否则返回 `INVALID_REQUEST`。发送时把 `part` 放在最后，接收方读完前面的字段就能把内容直接转走，不必复制。接收时不能依赖这个顺序。
 
 **封套。** 响应可带 `files`，`call` 请求也可带 `files`，最多 8 项：
 
@@ -167,7 +167,7 @@ Bridge 每 5 秒发一次 `ping`，15 秒没有收到任何内容就断开重连
 | `readFile` | `fileId`、`offset` | 从 `offset` 开始的一块内容，`result.eof` 表示是否读完。除最后一块外都是 256 KiB |
 | `writeFile` | `offset` 和一块内容。第一块不带 `fileId`，后面各块都带上 | `result.fileId` |
 
-第一块的响应到达后，其余各块可以同时发送，不必按顺序。每条连接同时最多 8 个文件请求，超出时返回 `RESOURCE_EXHAUSTED`，稍后可以重发同一块。上传的内容超过额度时也返回这个错误，文件随即关闭，再次使用会得到 `FILE_UNAVAILABLE`。
+第一块的响应到达后，其余各块可以同时发送，不必按顺序。每条连接同时最多 16 个文件请求，超出时返回 `RESOURCE_EXHAUSTED`，稍后可以重发同一块。上传的内容超过额度时也返回这个错误，文件随即关闭，再次使用会得到 `FILE_UNAVAILABLE`。
 
 文件属于收到它或上传它的连接，断开后失效。编号不存在、已过期、不属于这条连接或授权已撤销时，都返回 `FILE_UNAVAILABLE`。上传的文件只能用于一次 `call`，调用被拒绝后也不能再用。
 

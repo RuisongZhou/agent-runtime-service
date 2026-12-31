@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use crate::bytes::Bytes;
 use crate::clock::HostClock;
+use crate::content::Content;
 use crate::envelope::{self, Context, Response, code};
-use crate::frame::{self, Encoded, Encoding, Frame};
+use crate::frame::{self, Encoded, Encoding, Frame, Packet};
 use crate::outbox::Outbox;
 use crate::transport::Stream;
 
@@ -172,8 +172,15 @@ impl Client {
         let reader = Arc::clone(&shared);
         std::thread::spawn(move || {
             // An unreadable stream and a closed one mean the same: this connection is over.
-            while let Ok(Some(frame)) = Frame::read(&mut stream) {
-                reader.receive(frame, &notices);
+            while let Ok(Some(packet)) = Packet::read(&mut stream) {
+                match packet {
+                    Packet::Whole(content) => {
+                        let mut frame = Frame::parse(&content);
+                        let part = frame.part.take().map(Content::from);
+                        reader.receive(frame, part, &notices);
+                    }
+                    Packet::Split { frame, part, .. } => reader.receive(frame, Some(part), &notices),
+                }
             }
             reader.disconnected(&notices);
         });
@@ -263,7 +270,7 @@ impl Client {
     }
 
     /// Without a `file_id` this starts a new file.
-    pub(crate) fn write_file(&self, file_id: Option<&str>, offset: u64, part: Bytes, timeout: Duration) -> Pending {
+    pub(crate) fn write_file(&self, file_id: Option<&str>, offset: u64, part: Content, timeout: Duration) -> Pending {
         let mut fields = json!({"offset": offset});
         if let Some(id) = file_id {
             fields["fileId"] = json!(id);
@@ -275,12 +282,11 @@ impl Client {
         self.send_with(kind, context, timeout, fields, None)
     }
 
-    fn send_with(&self, kind: &str, context: &Context, timeout: Duration, fields: Value, part: Option<Bytes>) -> Pending {
+    fn send_with(&self, kind: &str, context: &Context, timeout: Duration, fields: Value, part: Option<Content>) -> Pending {
         let request_id = crate::new_id();
         let deadline = self.0.welcome.read().unwrap().1.deadline(timeout);
-        let mut frame = Frame::new(kind, envelope::request(&request_id, &deadline, context, fields));
-        frame.part = part;
-        let frame = frame.encode_as(self.0.encoding);
+        let frame = Frame::new(kind, envelope::request(&request_id, &deadline, context, fields));
+        let frame = frame.encode_with(self.0.encoding, part);
         let (sender, answer) = channel();
         let refusal = if !frame.fits() {
             Some((code::INVALID_REQUEST, "the request is too large"))
@@ -313,7 +319,7 @@ impl Client {
 }
 
 impl Shared {
-    fn receive(&self, mut frame: Frame, notices: &Sender<Notice>) {
+    fn receive(&self, mut frame: Frame, part: Option<Content>, notices: &Sender<Notice>) {
         // Nobody has to listen for notices.
         let notify = |notice| drop(notices.send(notice));
         match frame.kind.as_str() {
@@ -325,7 +331,7 @@ impl Shared {
                 if let Some(answer) = answer {
                     let mut response = Response::parse(frame.body)
                         .unwrap_or_else(|reason| Response::unknown(&id, "INVALID_RUNTIME_RESPONSE", &reason));
-                    response.part = frame.part;
+                    response.part = part;
                     let _ = answer.send(response);
                 }
             }

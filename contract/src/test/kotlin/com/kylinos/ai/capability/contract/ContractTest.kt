@@ -2,6 +2,7 @@ package com.kylinos.ai.capability.contract
 
 import java.io.ByteArrayInputStream
 import java.io.File
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -206,6 +207,26 @@ class ContractTest {
         assertThrows(FrameException::class.java) { FrameReader(ByteArrayInputStream(byteArrayOf(0x7F, 0, 0, 0))).next() }
         assertThrows(FrameException::class.java) { FrameReader(ByteArrayInputStream(byteArrayOf(0, 0, 0, 0))).next() }
         assertThrows(FrameException::class.java) { FrameReader(ByteArrayInputStream(bytes.copyOf(8))).next() }
+    }
+
+    @Test
+    fun aUsedBufferShowsNothingOfTheFrameBefore() {
+        val body = BoundedJson.parseObject("""{"requestId":"r","offset":0}""".toByteArray())
+        val type = Operation.WRITE_FILE.wire
+        val sizes = listOf(ContractLimits.MAX_FILE_CHUNK_BYTES, ContractLimits.MAX_FILE_CHUNK_BYTES / 2, 3, ContractLimits.MAX_FILE_CHUNK_BYTES - 1)
+        val parts = sizes.mapIndexed { index, size -> ByteArray(size) { (it + index).toByte() } }
+        val text = BoundedJson.parseObject("{\"a\":\"${"x".repeat(200_000)}\"}".toByteArray())
+        val stream = ByteArrayInputStream(
+            parts.map { Frames.encode(type, body, compact = true, it) }.reduce(ByteArray::plus) + Frames.encode("event", text),
+        )
+        val reader = FrameReader(stream)
+        val kept = reader.next()!!.part!!
+        for (part in parts.drop(1)) reader.next()!!.part!!.let {
+            assertArrayEquals(part, it.toByteArray())
+            it.release()
+        }
+        assertEquals(Frame("event", text), reader.next())
+        assertArrayEquals("a buffer in use is not given to anybody else", parts[0], kept.toByteArray())
     }
 
     @Test

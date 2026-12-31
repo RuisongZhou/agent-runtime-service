@@ -73,7 +73,7 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
                 when (frame.type) {
                     Frames.RESPONSE -> {
                         val response = EnvelopeCodec.decodeResponse(frame.body.toUtf8())
-                        frame.part?.let { parts[response.requestId] = it }
+                        frame.part?.let { parts[response.requestId] = it.toByteArray() }
                         synchronized(waiting) { waiting.remove(response.requestId) }?.complete(response) ?: answers.add(response)
                     }
                     Frames.PING -> send(Frames.PONG, "{}")

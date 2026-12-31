@@ -847,7 +847,8 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 
 **传输**
 
-- 每块最多 256 KiB，`runtime-mcp` 同时传 4 块。内容是 protobuf 里的一段原始字节，不转成 base64，速度对比见[测试报告](../reports/2026-12-31-files.md)。
+- 每块最多 256 KiB，`runtime-mcp` 同时传 8 块，每条连接最多同时处理 16 个文件请求。内容是 protobuf 里的一段原始字节，不转成 base64，速度对比见[测试报告](../reports/2026-12-31-files.md)。
+- 在虚拟机里，内容由内核在文件和套接字之间转移（`splice`），不进入 `guest-bridge` 和 `runtime-mcp` 的内存。系统不支持时改为复制。Runtime 重复使用缓冲区，不用同样的办法，原因见[测试报告](../reports/2027-01-01-files-copies.md#没有采用的做法)。
 - 同一连接上按控制消息、事件、文件内容的顺序发送，传输大文件不会耽误调用和取消。
 - 共享哪些目录由虚拟机决定，virtiofs 标签须与 Android 上的目录名相同，例如 `Download`。Service 返回公共目录里的文件时，SDK 附上相对路径。`runtime-mcp` 从 `/proc/self/mountinfo` 找到对应目录，确认文件存在且大小一致后给出原文件的路径，否则改为下载。
 
@@ -889,7 +890,7 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 | Service 返回 `content://` 地址 | 只有 Android 应用能打开 |
 | 由每个 Service 提供分块读取的能力 | 占用调用名额，Service 退出后读不到，Agent 会看到多余的工具 |
 | 只用虚拟机的共享目录 | Service 私有目录里的文件不在其中，其他应用里的 Agent 也没有共享目录 |
-| 专用通道 | 要多管理一条连接。在 AVF 虚拟机里，现有连接的速度够用，见[测试报告](../reports/2026-12-31-files-tcp.md#速度) |
+| 专用通道 | 要多管理一条连接。在 AVF 虚拟机里，现有连接的速度够用，见[测试报告](../reports/2027-01-01-files-copies.md) |
 
 由中间方转交描述符、默认只读，参考了 Linux 桌面沙箱的 [File Transfer Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileTransfer.html)。按编号和偏移经 vsock 读写宿主的描述符，参考了 Android 虚拟化模块的 [authfs](https://android.googlesource.com/platform/packages/modules/Virtualization/+/fa7ca326d/authfs/aidl/com/android/virt/fs/IVirtFdService.aidl)。用参数标记指明哪个参数是文件，参考了 MCP 的[文件扩展草案](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md)。
 

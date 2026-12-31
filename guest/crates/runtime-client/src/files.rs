@@ -1,18 +1,19 @@
 //! Transfers whole files in parts, several of them at once.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::bytes::Bytes;
 use crate::client::{Client, Pending};
+use crate::content::{Source, Target};
 use crate::envelope::{Response, Status, code};
 use crate::frame::MAX_PART_BYTES;
 
-/// Parts under way at the same time. More of them hardly help and take the places of other clients of the Bridge.
-const WINDOW: usize = 4;
+/// Parts under way at the same time. The Runtime takes twice as many from one connection, so that two clients of the
+/// Bridge do not have to wait for each other.
+const WINDOW: usize = 8;
 const RETRY: Duration = Duration::from_millis(20);
 
 /// One part, which can be asked for again.
@@ -24,7 +25,7 @@ struct Part {
 
 impl Client {
     /// Writes the content of a file from a response to `output`, exactly `size` bytes. Fails with a reason to show.
-    pub fn download(&self, file_id: &str, size: u64, output: &mut impl Write, until: Instant) -> Result<(), String> {
+    pub fn download(&self, file_id: &str, size: u64, output: &mut impl Target, until: Instant) -> Result<(), String> {
         let request = |offset| self.read_file(file_id, offset, left(until));
         let mut parts = VecDeque::new();
         let mut next = 0;
@@ -39,46 +40,44 @@ impl Client {
                 next += length as u64;
             }
             let part = parts.pop_front().expect("a part is under way");
-            let response = settled(part.pending, until, || request(part.offset))?;
+            let response = settled(part.pending, until, || Ok(request(part.offset)))?;
             let Some(content) = response.part.filter(|content| content.len() == part.length) else {
                 return Err("the file changed while it was read".to_owned());
             };
             output
-                .write_all(&content)
+                .store(part.offset, content)
                 .map_err(|error| format!("the file cannot be stored: {error}"))?;
         }
         Ok(())
     }
 
     /// Uploads `size` bytes for the next call and returns the ID of the file. Fails with a reason to show.
-    pub fn upload(&self, input: &mut impl Read, size: u64, until: Instant) -> Result<String, String> {
-        // Kept until the answer, because the Runtime can ask to try again.
-        let mut part = |offset: u64| {
+    pub fn upload(&self, input: &(impl Source + ?Sized), size: u64, until: Instant) -> Result<String, String> {
+        // Read again when the Runtime asks to try again.
+        let write = |id: Option<&str>, offset: u64| {
             let length = (size - offset).min(MAX_PART_BYTES as u64) as usize;
-            Bytes::read(input, length).map_err(|error| match error.kind() {
+            let content = input.part(offset, length).map_err(|error| match error.kind() {
                 io::ErrorKind::UnexpectedEof => "the file changed while it was read".to_owned(),
                 _ => format!("the file cannot be read: {error}"),
-            })
+            })?;
+            Ok(self.write_file(id, offset, content, left(until)))
         };
-        let first = part(0)?;
-        let start = || self.write_file(None, 0, first.clone(), left(until));
-        let response = settled(start(), until, start)?;
+        let start = || write(None, 0);
+        let response = settled(start()?, until, start)?;
         let id = response
             .result()
             .and_then(|result| result["fileId"].as_str())
             .ok_or("the Runtime gave no fileId")?
             .to_owned();
-        let write = |offset, content: &Bytes| self.write_file(Some(&id), offset, content.clone(), left(until));
         let mut parts = VecDeque::new();
-        let mut next = first.len() as u64;
+        let mut next = size.min(MAX_PART_BYTES as u64);
         while next < size || !parts.is_empty() {
             while next < size && parts.len() < WINDOW {
-                let content = part(next)?;
-                parts.push_back((next, write(next, &content), content));
+                parts.push_back((next, write(Some(&id), next)?));
                 next = (next + MAX_PART_BYTES as u64).min(size);
             }
-            let (offset, pending, content) = parts.pop_front().expect("a part is under way");
-            settled(pending, until, || write(offset, &content))?;
+            let (offset, pending) = parts.pop_front().expect("a part is under way");
+            settled(pending, until, || write(Some(&id), offset))?;
         }
         Ok(id)
     }
@@ -89,13 +88,13 @@ fn left(until: Instant) -> Duration {
 }
 
 /// Waits for an answer, and asks again while others use all places of the connection.
-fn settled(pending: Pending, until: Instant, again: impl Fn() -> Pending) -> Result<Response, String> {
+fn settled(pending: Pending, until: Instant, again: impl Fn() -> Result<Pending, String>) -> Result<Response, String> {
     let mut response = pending.wait();
     let mut refusal = None;
     while response.error_code() == Some(code::RESOURCE_EXHAUSTED) && left(until) > RETRY {
         refusal = Some(response);
         std::thread::sleep(RETRY);
-        response = again().wait();
+        response = again()?.wait();
     }
     if response.status == Status::Ok {
         return Ok(response);

@@ -120,7 +120,7 @@ fn transfer(client: &Client, service: &str, bytes: u64, rounds: u64) -> Result<V
         received.push(started.elapsed().as_millis() as u64);
         let started = Instant::now();
         let upload = Upload {
-            file_id: client.upload(&mut content.as_slice(), bytes, until)?,
+            file_id: client.upload(content.as_slice(), bytes, until)?,
             name: "a.bin".to_owned(),
             size: bytes,
             mime_type: None,

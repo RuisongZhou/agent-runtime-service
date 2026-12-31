@@ -152,9 +152,9 @@ impl Files {
         }
         files
             .into_iter()
-            .map(|mut file| {
+            .map(|file| {
                 let file_id = client
-                    .upload(&mut file.file, file.size, until)
+                    .upload(&file.file, file.size, until)
                     .map_err(|reason| (code::FILE_UNAVAILABLE, format!("{} was not uploaded: {reason}", file.name)))?;
                 Ok(Upload {
                     file_id,

@@ -36,10 +36,10 @@ object ProtoFrames {
 
     /**
      * JSON content is checked and kept as text. Content that is not valid is left out, so that the request can still
-     * be answered. Throws [MalformedJsonException] when the frame itself cannot be read.
+     * be answered. The part of a file stays in [bytes]. Throws [MalformedJsonException] when the frame itself cannot be read.
      */
-    fun decode(bytes: ByteArray): Frame {
-        val input = Input(bytes, 0, bytes.size)
+    fun decode(bytes: ByteArray, size: Int = bytes.size): Frame {
+        val input = Input(bytes, 0, size)
         val (type, content) = input.read(FRAME).entries.singleOrNull() ?: throw MalformedJsonException("expected one body")
         return Frame(type, content as JsonObject, input.part)
     }
@@ -110,7 +110,7 @@ object ProtoFrames {
 
     private class Input(private val bytes: ByteArray, private var at: Int, private val end: Int) {
         /** The only thing that has no place in the JSON object. */
-        var part: ByteArray? = null
+        var part: FramePart? = null
             private set
 
         fun read(message: Message): JsonObject {
@@ -147,7 +147,7 @@ object ProtoFrames {
             }
             Kind.PART -> {
                 val length = length()
-                keep(bytes.copyOfRange(at, at + length))
+                keep(FramePart(bytes, at, length))
                 at += length
                 null
             }
@@ -163,7 +163,7 @@ object ProtoFrames {
             }
         }
 
-        private fun keep(found: ByteArray?) {
+        private fun keep(found: FramePart?) {
             if (found != null && part != null) malformed()
             part = found ?: part
         }

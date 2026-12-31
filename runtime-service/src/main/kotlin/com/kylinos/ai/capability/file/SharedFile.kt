@@ -1,6 +1,7 @@
 package com.kylinos.ai.capability.file
 
 import android.os.ParcelFileDescriptor
+import com.kylinos.ai.capability.contract.FramePart
 import java.io.Closeable
 import java.io.IOException
 
@@ -12,8 +13,8 @@ interface FileContent : Closeable {
     fun inspect(writable: Boolean): Long
 
     /** Can block. Returns fewer bytes only at the end of the file. */
-    fun read(offset: Long, length: Int): ByteArray
-    fun write(offset: Long, bytes: ByteArray)
+    fun read(offset: Long, length: Int): FramePart
+    fun write(offset: Long, part: FramePart)
 
     /** For somebody who closes it independently. */
     fun duplicate(): ParcelFileDescriptor

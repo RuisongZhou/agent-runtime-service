@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use guest_bridge::{Bridge, Config};
 use runtime_client::frame::{self, Encoded, Encoding, Frame};
-use runtime_client::{Call, Client, Context, Endpoint, Listener, Notice, Status, Stream, proto};
+use runtime_client::{Call, Client, Content, Context, Endpoint, Listener, Notice, Status, Stream, proto};
 use serde_json::{Value, json};
 
 const SHORT: Duration = Duration::from_secs(3);
@@ -382,7 +382,7 @@ fn compact_content_is_not_touched_and_only_the_runtime_judges_it() {
     let mut client = raw_client(&setup, Encoding::Protobuf);
     let request = |content: &str| {
         let body = json!({"requestId": "r", "payload": {"encoding": "application/json", "data": "?".repeat(content.len() - 2)}});
-        let bytes = proto::encode(&Frame::new(frame::CALL, body)).unwrap();
+        let bytes = proto::encode(&Frame::new(frame::CALL, body), None).unwrap();
         let placeholder = format!("\"{}\"", "?".repeat(content.len() - 2));
         let at = bytes
             .windows(content.len())
@@ -392,7 +392,7 @@ fn compact_content_is_not_touched_and_only_the_runtime_judges_it() {
     };
     for content in [r#" {"b" : 1e999, "a":[ ] } "#, "{\"a\":NaN}"] {
         let sent = request(content);
-        Encoded::new(&sent, None).write(&mut client).unwrap();
+        Encoded::new(&sent, Content::default()).write(&mut client).unwrap();
         assert_eq!(*frame::read_content(&mut runtime.0).unwrap().unwrap(), sent);
         runtime.send(frame::RESPONSE, json!({"requestId": "r", "status": "ok"}));
         assert_eq!(Frame::read(&mut client).unwrap().unwrap().kind, frame::RESPONSE);
@@ -605,7 +605,7 @@ fn files_of_every_size_arrive_unchanged_in_both_directions() {
         let (client, _) = setup.client();
         let bytes: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
         let until = Instant::now() + SHORT;
-        let id = client.upload(&mut bytes.as_slice(), size as u64, until).unwrap();
+        let id = client.upload(bytes.as_slice(), size as u64, until).unwrap();
         assert_eq!(id, "f-1");
         let mut copy = Vec::new();
         client.download(&id, size as u64, &mut copy, until).unwrap();
@@ -624,7 +624,7 @@ fn transfers_say_why_they_fail() {
     let until = Instant::now() + SHORT;
     let changed = Err("the file changed while it was read".to_owned());
     assert_eq!(client.download("f-1", 11, &mut Vec::new(), until), changed);
-    assert_eq!(client.upload(&mut [0u8; 10].as_slice(), 11, until).map(|_| ()), changed);
+    assert_eq!(client.upload([0u8; 10].as_slice(), 11, until).map(|_| ()), changed);
 
     let setup = Setup::new();
     let _silent = setup.accept_with("one", Encoding::Protobuf);

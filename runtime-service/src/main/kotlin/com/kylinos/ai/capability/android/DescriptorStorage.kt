@@ -4,6 +4,8 @@ import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import com.kylinos.ai.capability.contract.FramePart
+import com.kylinos.ai.capability.contract.Frames
 import com.kylinos.ai.capability.file.FileContent
 import com.kylinos.ai.capability.file.FileStorage
 import java.io.File
@@ -32,20 +34,22 @@ class DescriptorStorage(private val directory: File) : FileStorage {
             status.st_size
         }
 
-        override fun read(offset: Long, length: Int): ByteArray = system {
-            val bytes = ByteArray(length)
+        override fun read(offset: Long, length: Int): FramePart = system {
+            val buffer = Frames.partBuffer()
             var count = 0
             while (count < length) {
-                val more = Os.pread(descriptor.fileDescriptor, bytes, count, length - count, offset + count)
+                val more = Os.pread(descriptor.fileDescriptor, buffer, count, length - count, offset + count)
                 if (more <= 0) break
                 count += more
             }
-            if (count == length) bytes else bytes.copyOf(count)
+            FramePart(buffer, 0, count)
         }
 
-        override fun write(offset: Long, bytes: ByteArray) = system {
+        override fun write(offset: Long, part: FramePart) = system {
             var count = 0
-            while (count < bytes.size) count += Os.pwrite(output!!.fileDescriptor, bytes, count, bytes.size - count, offset + count)
+            while (count < part.size) {
+                count += Os.pwrite(output!!.fileDescriptor, part.buffer, part.offset + count, part.size - count, offset + count)
+            }
         }
 
         override fun duplicate(): ParcelFileDescriptor = descriptor.dup()

@@ -8,6 +8,7 @@ import com.kylinos.ai.capability.connection.ClientConnection
 import com.kylinos.ai.capability.contract.ContractLimits
 import com.kylinos.ai.capability.contract.ErrorCodes
 import com.kylinos.ai.capability.contract.FileRules
+import com.kylinos.ai.capability.contract.FramePart
 import com.kylinos.ai.capability.contract.RequestBody
 import com.kylinos.ai.capability.contract.RuntimeFile
 import com.kylinos.ai.capability.contract.RuntimeResponse
@@ -122,21 +123,21 @@ class FileTable(private val config: RuntimeConfig, private val threads: RuntimeT
         null
     }
 
-    fun read(connection: ClientConnection, requestId: String, body: RequestBody.ReadFile, reply: (RuntimeResponse, ByteArray?) -> Unit) {
+    fun read(connection: ClientConnection, requestId: String, body: RequestBody.ReadFile, reply: (RuntimeResponse, FramePart?) -> Unit) {
         fun unavailable() = reply(RuntimeResponse.notStarted(requestId, ErrorCodes.FILE_UNAVAILABLE, "the file is not available"), null)
         val entry = find(connection, body.fileId, upload = false) ?: return unavailable()
         val left = entry.file.size - body.offset
         if (left < 0) return reply(RuntimeResponse.notStarted(requestId, ErrorCodes.INVALID_REQUEST, "the offset is behind the end of the file"), null)
         val length = left.coerceAtMost(ContractLimits.MAX_FILE_CHUNK_BYTES.toLong()).toInt()
         laneOf(entry.serviceId!!).submit({ entry.file.access { it.read(body.offset, length) } }) { outcome ->
-            val bytes = (outcome as? SyncLane.Outcome.Done)?.value
+            val part = (outcome as? SyncLane.Outcome.Done)?.value
             // The file may have become shorter, and the access may have ended in the meantime.
-            if (bytes == null || bytes.size < length || find(connection, body.fileId, upload = false) == null) unavailable()
-            else reply(RuntimeResponse.ok(requestId, buildJsonObject { put("eof", left == length.toLong()) }), bytes)
+            if (part == null || part.size < length || find(connection, body.fileId, upload = false) == null) unavailable()
+            else reply(RuntimeResponse.ok(requestId, buildJsonObject { put("eof", left == length.toLong()) }), part)
         }
     }
 
-    fun write(connection: ClientConnection, requestId: String, body: RequestBody.WriteFile, reply: (RuntimeResponse, ByteArray?) -> Unit) {
+    fun write(connection: ClientConnection, requestId: String, body: RequestBody.WriteFile, reply: (RuntimeResponse, FramePart?) -> Unit) {
         fun refuse(code: String, message: String) = reply(RuntimeResponse.notStarted(requestId, code, message), null)
         // Before anything is added up, so that no sum can overflow.
         if (body.offset > config.maxUploadBytes) return refuse(ErrorCodes.RESOURCE_EXHAUSTED, TOO_MUCH)
@@ -145,6 +146,8 @@ class FileTable(private val config: RuntimeConfig, private val threads: RuntimeT
                 store(connection, body)
             } catch (e: IOException) {
                 throw FileException(ErrorCodes.RESOURCE_EXHAUSTED, "the file cannot be stored")
+            } finally {
+                body.content.release()
             }
         }) { outcome ->
             when (outcome) {

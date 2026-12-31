@@ -23,6 +23,7 @@ import com.kylinos.ai.capability.contract.Delivery
 import com.kylinos.ai.capability.contract.DescriptorCheck
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.ErrorCodes
+import com.kylinos.ai.capability.contract.FramePart
 import com.kylinos.ai.capability.contract.HealthStatus
 import com.kylinos.ai.capability.contract.Hello
 import com.kylinos.ai.capability.contract.InterfaceVersions
@@ -246,7 +247,7 @@ class RuntimeCore(
         submit(connection, operation, files.receive(attached)) { EnvelopeCodec.decodeRequest(operation, message) }
 
     /** [content] is the part of a file that came in the same frame. */
-    fun submit(connection: ClientConnection, operation: Operation, message: JsonObject, content: ByteArray? = null) =
+    fun submit(connection: ClientConnection, operation: Operation, message: JsonObject, content: FramePart? = null) =
         submit(connection, operation, emptyList()) { EnvelopeCodec.decodeRequest(operation, message, content) }
 
     private fun submit(connection: ClientConnection, operation: Operation, attached: List<NamedFile>, decode: () -> RuntimeRequest) {
@@ -383,7 +384,7 @@ class RuntimeCore(
     private fun control(connection: ClientConnection, request: RuntimeRequest, action: (reply: (RuntimeResponse) -> Unit, wanted: () -> Boolean) -> Unit) =
         bounded(connection, request, connection.controlOperations, config.maxControlPerConnection) { reply, wanted -> action({ reply(it, null) }, wanted) }
 
-    private fun fileOperation(connection: ClientConnection, request: RuntimeRequest, action: (reply: (RuntimeResponse, ByteArray?) -> Unit) -> Unit) =
+    private fun fileOperation(connection: ClientConnection, request: RuntimeRequest, action: (reply: (RuntimeResponse, FramePart?) -> Unit) -> Unit) =
         bounded(connection, request, connection.fileOperations, config.maxFileOperationsPerConnection) { reply, _ -> action(reply) }
 
     /**
@@ -392,7 +393,7 @@ class RuntimeCore(
      */
     private fun bounded(
         connection: ClientConnection, request: RuntimeRequest, running: AtomicInteger, limit: Int,
-        action: (reply: (RuntimeResponse, ByteArray?) -> Unit, wanted: () -> Boolean) -> Unit,
+        action: (reply: (RuntimeResponse, FramePart?) -> Unit, wanted: () -> Boolean) -> Unit,
     ) {
         val remaining = request.deadline.toEpochMilli() - Instant.now().toEpochMilli()
         if (remaining <= 0) {
@@ -405,7 +406,7 @@ class RuntimeCore(
             return
         }
         val answered = AtomicBoolean()
-        val reply = { response: RuntimeResponse, content: ByteArray? ->
+        val reply = { response: RuntimeResponse, content: FramePart? ->
             if (answered.compareAndSet(false, true)) {
                 running.decrementAndGet()
                 connection.respond(response, content)

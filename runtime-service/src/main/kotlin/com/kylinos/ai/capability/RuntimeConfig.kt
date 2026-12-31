@@ -8,7 +8,7 @@ data class RuntimeConfig(
     /** Separate budget so that cancellation and health checks still work when calls are saturated. */
     val maxControlPerConnection: Int = 16,
     /** Reads and uploads of files, apart from the others, so that a cancellation never waits behind them. */
-    val maxFileOperationsPerConnection: Int = 8,
+    val maxFileOperationsPerConnection: Int = 16,
     val maxConnections: Int = 64,
     /** Requests of one connection that were received but not looked at yet. */
     val maxUnreadPerConnection: Int = 64,

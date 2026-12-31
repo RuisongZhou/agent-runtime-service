@@ -14,6 +14,8 @@ import com.kylinos.ai.capability.connection.ClientChannel
 import com.kylinos.ai.capability.connection.ClientConnection
 import com.kylinos.ai.capability.contract.CapabilityDeclaration
 import com.kylinos.ai.capability.contract.ContractVersion
+import com.kylinos.ai.capability.contract.FramePart
+import com.kylinos.ai.capability.contract.Frames
 import com.kylinos.ai.capability.contract.Hello
 import com.kylinos.ai.capability.contract.InteractionMode
 import com.kylinos.ai.capability.contract.InterfaceVersions
@@ -289,17 +291,19 @@ class FakeFiles : FileStorage {
             return bytes.size.toLong()
         }
 
-        override fun read(offset: Long, length: Int): ByteArray {
+        override fun read(offset: Long, length: Int): FramePart {
             check()
             reads.incrementAndGet()
-            return bytes.copyOfRange(offset.toInt().coerceAtMost(bytes.size), (offset + length).coerceAtMost(bytes.size.toLong()).toInt())
+            val start = offset.toInt().coerceAtMost(bytes.size)
+            val end = (offset + length).coerceAtMost(bytes.size.toLong()).toInt()
+            return FramePart(Frames.partBuffer().also { bytes.copyInto(it, 0, start, end) }, 0, end - start)
         }
 
-        override fun write(offset: Long, bytes: ByteArray) = synchronized(this) {
+        override fun write(offset: Long, part: FramePart) = synchronized(this) {
             check()
-            val end = offset.toInt() + bytes.size
-            if (end > this.bytes.size) this.bytes = this.bytes.copyOf(end)
-            bytes.copyInto(this.bytes, offset.toInt())
+            val end = offset.toInt() + part.size
+            if (end > bytes.size) bytes = bytes.copyOf(end)
+            part.toByteArray().copyInto(bytes, offset.toInt())
             Unit
         }
 
@@ -346,8 +350,9 @@ class RecordingChannel : ClientChannel {
     /** Parts of files by request. */
     val contents = ConcurrentHashMap<String, ByteArray>()
 
-    override fun response(message: JsonObject, content: ByteArray?) {
-        content?.let { contents[message.string("requestId")!!] = it }
+    override fun response(message: JsonObject, content: FramePart?) {
+        content?.let { contents[message.string("requestId")!!] = it.toByteArray() }
+        content?.release()
         order += "response"
         answered += message.string("requestId")!!
         queue(message.string("requestId")!!) += message
@@ -383,7 +388,7 @@ class TestClient(private val harness: Harness, val caller: Caller) {
                 if (key == "requestId") onDecode()
                 return message[key]
             }
-        }), content)
+        }), content?.let(::FramePart))
         return requestId
     }
 

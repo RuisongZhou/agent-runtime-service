@@ -48,22 +48,21 @@ struct Message {
     fields: &'static [Field],
 }
 
-/// Everything before the part of a file, which comes last. `None` when the frame has something that this form has no
-/// field for. It is sent as JSON then.
-pub fn encode(frame: &Frame) -> Option<Vec<u8>> {
+/// Everything before a part of a file with `part` bytes, which comes last. `None` when the frame has something that
+/// this form has no field for. It is sent as JSON then.
+pub fn encode(frame: &Frame, part: Option<usize>) -> Option<Vec<u8>> {
     let field = FRAME.fields.iter().find(|field| field.key == frame.kind)?;
     let Kind::Message(message) = field.kind else { return None };
     let mut content = Vec::new();
     if !message.write(&frame.body, &mut content) {
         return None;
     }
-    let part = frame.part.as_deref();
     if let Some(part) = part {
         let field = message.fields.iter().find(|field| matches!(field.kind, Kind::Part))?;
-        field.write_head(part.len(), &mut content);
+        field.write_head(part, &mut content);
     }
     let mut output = Vec::with_capacity(content.len() + 8);
-    field.write_head(content.len() + part.map_or(0, <[u8]>::len), &mut output);
+    field.write_head(content.len() + part.unwrap_or(0), &mut output);
     output.extend_from_slice(&content);
     Some(output)
 }
@@ -76,6 +75,40 @@ pub fn decode(bytes: &Bytes) -> Option<Frame> {
 /// The same without the JSON content, for a frame that is passed on as it is.
 pub fn decode_head(bytes: &Bytes) -> Option<Frame> {
     read_frame(bytes, false)
+}
+
+/// Reads a frame of `length` bytes of which only `start` has arrived. Returns where the part of a file begins, which
+/// is the only thing that may be missing. `None` when the whole frame is needed.
+pub fn decode_start(start: &[u8], length: usize) -> Option<(Frame, usize)> {
+    let mut input = Input(start);
+    let position = |input: &Input| start.len() - input.0.len();
+    let tag = input.varint()?;
+    let field = FRAME
+        .fields
+        .iter()
+        .find(|field| (field.number, BYTES) == (tag >> 3, tag & 7))?;
+    let Kind::Message(message) = field.kind else { return None };
+    let size = input.varint()?;
+    let begin = position(&input);
+    if size != length.checked_sub(begin)? as u64 {
+        return None;
+    }
+    loop {
+        let end = position(&input);
+        let tag = input.varint()?;
+        let is_part = |field: &&Field| field.number == tag >> 3 && matches!(field.kind, Kind::Part);
+        if !message.fields.iter().any(|field| is_part(&field)) {
+            input.skip(tag)?;
+            continue;
+        }
+        let size = input.varint()?;
+        let at = position(&input);
+        if tag & 7 != BYTES || size != length.checked_sub(at)? as u64 {
+            return None;
+        }
+        let body = Input(&start[begin..end]).read(message, true, &mut None)?;
+        return Some(((field.key, body).into(), at));
+    }
 }
 
 /// Whether a frame is in this form. None of its fields starts with one of the bytes a JSON object can start with.
@@ -475,6 +508,35 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn the_start_of_a_frame_is_enough_when_only_a_part_is_missing() {
+        let mut found = 0;
+        for fixture in fixtures("frames") {
+            let (whole, bytes) = (frame(&fixture), bytes(&fixture));
+            let begin = bytes.len() - whole.part.as_ref().map_or(0, |part| part.len());
+            for end in 0..=bytes.len() {
+                let expected = (whole.part.is_some() && end >= begin).then(|| {
+                    (
+                        Frame {
+                            part: None,
+                            ..whole.clone()
+                        },
+                        begin,
+                    )
+                });
+                assert_eq!(
+                    decode_start(&bytes[..end], bytes.len()),
+                    expected,
+                    "{} {end}",
+                    fixture["name"]
+                );
+                found += usize::from(expected.is_some());
+            }
+            assert_eq!(decode_start(&bytes, bytes.len() + 1), None, "a wrong length");
+        }
+        assert!(found > 0);
+    }
+
     /// The fixtures have been made by the official compiler. The Runtime reads the same file.
     #[test]
     fn frames_are_read_and_written_like_the_official_compiler_does() {
@@ -491,7 +553,7 @@ mod tests {
     fn a_frame_without_a_compact_form_is_sent_as_json() {
         for fixture in fixtures("jsonOnly") {
             let frame = frame(&fixture);
-            assert_eq!(encode(&frame), None, "{}", fixture["name"]);
+            assert_eq!(encode(&frame, None), None, "{}", fixture["name"]);
             assert_eq!(Frame::read(&mut written(&frame).as_slice()).unwrap(), Some(frame));
         }
     }

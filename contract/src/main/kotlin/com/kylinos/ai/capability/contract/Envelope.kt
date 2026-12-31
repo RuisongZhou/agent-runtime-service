@@ -74,7 +74,7 @@ sealed interface RequestBody {
 
     /** Without [fileId] it starts a new file. [content] travels next to the envelope. */
     @InternalCapabilityApi
-    class WriteFile(val fileId: String?, val offset: Long, val content: ByteArray) : RequestBody
+    class WriteFile(val fileId: String?, val offset: Long, val content: FramePart) : RequestBody
 }
 
 @InternalCapabilityApi
@@ -154,7 +154,7 @@ object EnvelopeCodec {
     }
 
     /** [part] is the part of a file that came in the same frame. */
-    fun decodeRequest(operation: Operation, json: JsonObject, part: ByteArray? = null): RuntimeRequest {
+    fun decodeRequest(operation: Operation, json: JsonObject, part: FramePart? = null): RuntimeRequest {
         val requestId = json.string("requestId").orEmpty()
         if (!isValidId(requestId)) {
             // Returned as sent where possible, so the sender can still match the refusal.
@@ -168,7 +168,7 @@ object EnvelopeCodec {
         fun fail(message: String, code: String = ErrorCodes.INVALID_REQUEST): Nothing =
             throw InvalidEnvelopeException(requestId, code, message)
 
-        fun read(operation: Operation, part: ByteArray?): RuntimeRequest {
+        fun read(operation: Operation, part: FramePart?): RuntimeRequest {
             val protocol = json.string("protocolVersion") ?: fail("protocolVersion is missing")
             if (protocol !in InterfaceVersions.CLIENT.names()) {
                 fail("protocolVersion $protocol is not supported", ErrorCodes.UNSUPPORTED_PROTOCOL)
@@ -227,7 +227,7 @@ object EnvelopeCodec {
             )
         }
 
-        private fun requiredPart(part: ByteArray?): ByteArray {
+        private fun requiredPart(part: FramePart?): FramePart {
             if (part == null) fail("the frame carries no part of a file")
             if (part.size > ContractLimits.MAX_FILE_CHUNK_BYTES) fail("the part of the file is too large")
             return part

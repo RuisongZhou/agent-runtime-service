@@ -2,6 +2,7 @@ package com.kylinos.ai.capability.connection
 
 import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.EnvelopeCodec
+import com.kylinos.ai.capability.contract.FramePart
 import com.kylinos.ai.capability.contract.RuntimeResponse
 import com.kylinos.ai.capability.file.NamedFile
 import com.kylinos.ai.capability.policy.Caller
@@ -13,7 +14,7 @@ import kotlinx.serialization.json.JsonObject
 /** Delivers messages to one client. Implementations must not block the caller. */
 interface ClientChannel {
     /** [content] is a part of a file, which only streams can carry. */
-    fun response(message: JsonObject, content: ByteArray? = null)
+    fun response(message: JsonObject, content: FramePart? = null)
 
     /** Progress may be dropped when the client is slow. */
     fun progress(message: JsonObject)
@@ -80,7 +81,7 @@ class ClientConnection(
     var open = true
         private set
 
-    fun respond(response: RuntimeResponse, content: ByteArray? = null) {
+    fun respond(response: RuntimeResponse, content: FramePart? = null) {
         if (open) channel.response(EnvelopeCodec.encodeResponse(response), content)
     }
 

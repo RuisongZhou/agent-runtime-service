@@ -3,6 +3,7 @@
 //! `serve` runs commands for whoever connects, which lets a test script drive a virtual machine that
 //! has no shell. `run` is the other end. `bench` measures calls through the Bridge.
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
@@ -207,17 +208,21 @@ fn bench_files(endpoint: &str, service: &str, count: &str, bytes: &str) -> Outco
     };
     let answer = client.call(request(service, "file.get", json!({"bytes": bytes}))).wait();
     let file = answer.body["files"][0]["fileId"].as_str().ok_or("no file")?.to_owned();
+    // From file to file, like an Agent.
+    let path = std::env::temp_dir().join(runtime_client::new_id());
+    let mut copy = File::options().read(true).write(true).create_new(true).open(&path)?;
+    std::fs::remove_file(&path)?;
     let mut samples = Vec::with_capacity(count);
     for _ in 0..count {
         let started = Instant::now();
-        client.download(&file, bytes, &mut std::io::sink(), until())?;
+        client.download(&file, bytes, &mut copy, until())?;
         samples.push(started.elapsed());
     }
     record("received", samples);
     let mut samples = Vec::with_capacity(count);
     for _ in 0..count {
         let started = Instant::now();
-        let file = client.upload(&mut std::io::repeat(b'x'), bytes, until())?;
+        let file = client.upload(&copy, bytes, until())?;
         samples.push(started.elapsed());
         // An upload only goes away with a call that takes it, and the space is limited.
         let mut call = request(service, "nothing", json!({}));

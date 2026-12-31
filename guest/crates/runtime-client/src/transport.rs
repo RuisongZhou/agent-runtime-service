@@ -31,6 +31,20 @@ impl Stream {
         unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_RDWR) };
     }
 
+    /// Waits for the next bytes and leaves them where they are. Returns 0 at the end of the stream.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn peek(&self) -> io::Result<usize> {
+        let mut byte = 0u8;
+        loop {
+            // SAFETY: `byte` is valid for writes of its length.
+            let count = unsafe { libc::recv(self.0.as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK) };
+            match usize::try_from(count).map_err(|_| io::Error::last_os_error()) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+
     /// Reading fails when the peer stays silent for longer than this.
     pub fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
         set_timeout(self.0.as_raw_fd(), libc::SO_RCVTIMEO, timeout)
@@ -39,6 +53,12 @@ impl Stream {
     /// Writing fails when the peer does not read for longer than this.
     pub fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
         set_timeout(self.0.as_raw_fd(), libc::SO_SNDTIMEO, timeout)
+    }
+}
+
+impl AsRawFd for Stream {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
     }
 }
 
