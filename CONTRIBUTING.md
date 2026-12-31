@@ -72,6 +72,20 @@ scripts/guest_vm/prepare.sh                   # 只在首次使用 vm 方式前�
 python3 scripts/guest_tests.py                # unix、loopback、vm 三种传输方式
 ```
 
+`avf` 方式使用应用已经在 AVF 中运行的 Linux 虚拟机，例如 [Podroid](https://github.com/ExTV/Podroid)。把 `guest/target/aarch64-unknown-linux-musl/release/` 里的 `guest-bridge`、`guest-testkit`、`runtime-cli` 和 `runtime-mcp` 放进虚拟机的 `PATH`，然后在虚拟机里运行：
+
+```sh
+guest-bridge --connect vsock:2:7100 &
+guest-testkit serve vsock:any:7200 &
+```
+
+再从电脑上执行：
+
+```sh
+adb shell /apex/com.android.virt/bin/vm list  # 查看虚拟机的 CID
+python3 scripts/guest_tests.py --transport avf --cid <CID>
+```
+
 ## AVF 测试
 
 需要支持 AVF 的设备，其他设备会自动跳过。先用 NDK 构建载荷：

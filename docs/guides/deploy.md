@@ -54,6 +54,8 @@ adb shell settings delete global capability_runtime_trusted_signers         # �
 
 管理虚拟机的系统组件负责建立 vsock 连接，再通过 [`IGuestChannels.attach(guestId, channel)`](../../contract/src/main/aidl/com/kylinos/ai/capability/api/IGuestChannels.aidl) 交给 Runtime。虚拟机运行期间要保持绑定。Runtime 不创建虚拟机，也不自己打开 vsock。
 
+从 Android 17 起，SELinux 的默认策略不允许普通应用把 vsock 交给另一个应用，`attach` 会抛出 `DeadObjectException`。此时由管理虚拟机的应用保留 vsock，用 `ParcelFileDescriptor.createReliableSocketPair()` 建立一对本地套接字，把其中一端交给 `attach`，并在另一端与 vsock 之间双向转发字节。写法见 [`AvfTest`](../../testing/device-tests/src/androidTest/kotlin/com/kylinos/ai/capability/devicetests/AvfTest.kt)。
+
 在禁止启动子进程的 Microdroid 载荷中，可把 `runtime-mcp` 作为 Rust 库链接进载荷。每个会话用一个独立线程运行 `runtime_mcp::serve(input, output, endpoint, context, timeout, files)`，传入两条单向管道的读端和写端、Bridge 地址、含会话和项目 ID 的 `Context`、调用超时及存放文件的目录。没有可写目录时 `files` 传 `None`，Agent 只能得到文件信息，得不到文件。请求和响应均为每行一条 JSON-RPC 消息，与命令行的标准输入输出共用实现。关闭输入结束会话，已派发的请求仍可完成。
 
 虚拟机用 virtiofs 共享 Android 的公共目录时，标签要与目录名相同，例如 `Download`，并共享整个目录。这样 Agent 可以直接使用其中的原文件，不用下载，`runtime-mcp` 会自动识别，不需要配置。

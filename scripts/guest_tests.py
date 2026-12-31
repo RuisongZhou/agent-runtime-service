@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Runs the guest scenarios end to end: CLI or MCP, Guest Bridge, transport, RuntimeService, Service.
 
-The same scenarios run over three transports:
+The same scenarios run over several transports:
 
   unix      Bridge on the Android side, local socket. Checks Bridge and protocol only.
   loopback  Bridge on the Android side, vsock loopback. Same kernel, still no virtual machine.
   vm        Bridge in a Linux virtual machine with its own kernel, virtio-vsock to the Android host.
             QEMU emulates the CPU in software, because the emulator offers no KVM. This is not AVF.
+  avf       Bridge in a Linux virtual machine that an app already runs with AVF, see CONTRIBUTING.md.
+            Only runs when it is asked for, with the CID of the machine.
 
 Needs a device with `adb root`, the fixtures of device_tests.py in /data/local/tmp/ars and, for vm,
 network access on the device for the first run. Large downloads stay on the device.
@@ -67,10 +69,12 @@ def expect(actual, expected, what=""):
 class Guest:
     """One way to run guest programs, with the Bridge between them and the host."""
 
-    def __init__(self, transport):
+    def __init__(self, transport, cid=CID):
         self.transport = transport
-        self.identity = {"unix": "guest:local-test", "loopback": "guest:cid-1", "vm": f"guest:cid-{CID}"}[transport]
-        self.endpoint = f"unix:{LOCAL}" if transport != "vm" else "unix:/run/agent-runtime/bridge.sock"
+        self.machine = transport in ("vm", "avf")
+        self.cid = cid
+        self.identity = {"unix": "guest:local-test", "loopback": "guest:cid-1", "vm": f"guest:cid-{cid}", "avf": f"guest:cid-{cid}"}[transport]
+        self.endpoint = f"unix:{LOCAL}" if not self.machine else "unix:/run/agent-runtime/bridge.sock"
 
     def start_gateway(self):
         listen = f"tcp:127.0.0.1:{PORT} --guest local-test" if self.transport == "unix" else f"vsock:any:{PORT}"
@@ -96,7 +100,7 @@ class Guest:
                   f"-chardev socket,id=shared,path=/ars/shared.sock -device vhost-user-fs-pci,chardev=shared,tag=Download "
                   f"-smp 2 -m 256 -nographic -no-reboot -kernel /boot/vmlinuz-virt -initrd /ars/guest.cpio.gz "
                   f"-append 'console=ttyAMA0 quiet panic=1' -device vhost-vsock-pci,guest-cid={CID} </dev/null >{WORK}/vm.log 2>&1 &")
-        else:
+        elif not self.machine:
             connect = f"tcp:127.0.0.1:{PORT}" if self.transport == "unix" else f"vsock:1:{PORT}"
             shell(f"nohup {BIN}/guest-bridge --connect {connect} --listen unix:{LOCAL} >{WORK}/bridge.log 2>&1 &")
         eventually("the Bridge serves clients", lambda: self.cli("info")[0] == 0, 60)
@@ -108,15 +112,15 @@ class Guest:
     def command(self, *words):
         """The adb command line that runs a program inside the guest."""
         program = " ".join(quote(w) for w in words)
-        if self.transport == "vm":
-            return ["adb", "shell", f"{BIN}/guest-testkit run vsock:{CID}:{COMMAND_PORT} {program}"]
+        if self.machine:
+            return ["adb", "shell", f"{BIN}/guest-testkit run vsock:{self.cid}:{COMMAND_PORT} {program}"]
         return ["adb", "shell", f"RUNTIME_ENDPOINT={self.endpoint} {BIN}/{program}"]
 
     def digest(self, path):
         """What the Agent finds under a path that it was given."""
         words = ["sha256sum", path]
-        if self.transport == "vm":
-            return host("adb", "shell", f"{BIN}/guest-testkit run vsock:{CID}:{COMMAND_PORT} {' '.join(map(quote, words))}", check=False).split(" ")[0]
+        if self.machine:
+            return host("adb", "shell", f"{BIN}/guest-testkit run vsock:{self.cid}:{COMMAND_PORT} {' '.join(map(quote, words))}", check=False).split(" ")[0]
         return shell(" ".join(map(quote, words)), check=False).split(" ")[0]
 
     def cli(self, *arguments):
@@ -302,7 +306,7 @@ def mcp_cancel_progress_and_keys(guest):
 
 def files_through_mcp(guest):
     """An Agent gets files and hands them over, by paths on its own system."""
-    options = [] if guest.transport == "vm" else ["--files", f"{WORK}/files"]
+    options = [] if guest.machine else ["--files", f"{WORK}/files"]
     mcp = Mcp(guest, *options)
 
     def call(tool, arguments):
@@ -336,7 +340,7 @@ def files_through_mcp(guest):
         expect(guest.digest(shared["files"][0]["path"]), shared["result"]["data"]["sha256"])
     finally:
         mcp.close()
-    kept = guest.transport != "vm"
+    kept = not guest.machine
     eventually("copies end with the session, unless the user chose their place", lambda: (guest.digest(path) == digest) == kept)
     if guest.transport == "vm":
         expect(guest.digest(f"/mnt/shared files/{name}"), shared["result"]["data"]["sha256"], "the original stays")
@@ -378,8 +382,10 @@ def runtime_restart(guest):
 
 def guest_stops(guest):
     """The host only notices the disconnect, keeps holds and accepts the next machine."""
-    if guest.transport != "vm":
+    if not guest.machine:
         return "needs a virtual machine"
+    if guest.transport == "avf":
+        return "only the app that runs the machine can start it again"
     expect(guest.call("alpha", "session.open", {}, "--session", "A")[0], 0)
     shell("pkill -9 qemu-system")
     eventually("the Runtime noticed", lambda: "connections=0 " in runtime_dump())
@@ -430,30 +436,34 @@ def reset(guest):
 
 def measure(guest):
     reset(guest)
-    report = {"machine": {"unix": "none", "loopback": "none", "vm": "QEMU TCG, 2 cores, 256 MiB"}[guest.transport]}
+    report = {"machine": {"unix": "none", "loopback": "none", "vm": "QEMU TCG, 2 cores, 256 MiB", "avf": "AVF"}[guest.transport]}
     report["warm"] = guest.bench("bench", "fixture.alpha", 1000, 1)
     report["warm16KiB"] = guest.bench("bench", "fixture.alpha", 300, 1, 16384)
     report["parallel8"] = guest.bench("bench", "fixture.alpha", 300, 8)
     report["parallel32"] = guest.bench("bench", "fixture.alpha", 100, 32)
     report["events"] = guest.bench("bench-events", "fixture.alpha", 1000)
+    report["files64MiB"] = guest.bench("bench-files", "fixture.alpha", 10, 64 * 1024 * 1024)
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--transport", action="append", choices=["unix", "loopback", "vm"], help="may be repeated, default all")
+    parser.add_argument("--transport", action="append", choices=["unix", "loopback", "vm", "avf"], help="may be repeated, default all but avf")
+    parser.add_argument("--cid", type=int, help="for avf: the machine, from /apex/com.android.virt/bin/vm list")
     parser.add_argument("--scenario", help="run only this scenario")
     parser.add_argument("--measure", action="store_true", help="measure latencies instead of running the scenarios")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--report", type=pathlib.Path)
     options = parser.parse_args()
+    if "avf" in (options.transport or []) and options.cid is None:
+        parser.error("avf needs --cid")
     options.transport = options.transport or ["unix", "loopback", "vm"]
     options.report = options.report or ROOT / ("out/guest-performance.json" if options.measure else "out/guest-tests.json")
     prepare(options)
 
     results, measurements = [], {}
     for transport in options.transport:
-        guest = Guest(transport)
+        guest = Guest(transport, options.cid if transport == "avf" else CID)
         try:
             if options.measure:
                 measurements[transport] = measure(guest)

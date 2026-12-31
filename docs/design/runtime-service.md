@@ -887,7 +887,7 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 | Service 返回 `content://` 地址 | 只有 Android 应用能打开 |
 | 由每个 Service 提供分块读取的能力 | 占用调用名额，Service 退出后读不到，Agent 会看到多余的工具 |
 | 只用虚拟机的共享目录 | Service 私有目录里的文件不在其中，其他应用里的 Agent 也没有共享目录 |
-| 专用 vsock 通道 | 要多管理一条连接。模拟器上现有连接的速度够用，真机待测，见 §21 |
+| 专用 vsock 通道 | 要多管理一条连接。在 AVF 虚拟机里，现有连接的速度够用，见[测试报告](../reports/2026-12-31-avf.md#速度) |
 
 由中间方转交描述符、默认只读，参考了 Linux 桌面沙箱的 [File Transfer Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileTransfer.html)。按编号和偏移经 vsock 读写宿主的描述符，参考了 Android 虚拟化模块的 [authfs](https://android.googlesource.com/platform/packages/modules/Virtualization/+/fa7ca326d/authfs/aidl/com/android/virt/fs/IVirtFdService.aidl)。用参数标记指明哪个参数是文件，参考了 MCP 的[文件扩展草案](https://github.com/modelcontextprotocol/experimental-ext-file-uploads/blob/main/specification/draft/file-uploads.md)。
 
@@ -916,7 +916,7 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 - **Guest Bridge**。随虚拟机镜像部署和启动，统一管理跨虚拟机连接、复用和重连，转发调用、回执、业务事件与目录通知。
 - **虚拟机生命周期**。由系统管理。Runtime 只根据跨虚拟机连接的建立和断开调整自身状态，不启动、停止或保活虚拟机。
 - **目录同步**。Runtime 可向支持通知的连接推送目录变更及 catalogRevision，Bridge 只转发通知，Client 据此失效能力与 Schema 缓存。MCP 支持工具列表变更通知时，适配器转发变更提示，由客户端重新执行 tools/list。链路或客户端不支持推送时，Client 在重连、显式刷新、缓存到期或能力不可用时重新 discover。新增 Service 无需重新编译 Bridge、CLI、Runtime Client、MCP 或 Harness。
-- **控制通道**。Guest 与 Runtime 之间使用自定义的分帧 JSON 协议，格式见[协议文档](../../contract/wire/README.md)。它只要求可靠的字节流，正式环境使用 vsock，由管理虚拟机的系统组件建立连接，再通过 `IGuestChannels.attach` 交给 Runtime。没有采用 Binder RPC over vsock，因为它只能通过 AVF 或未公开的库使用。Android 本机调用使用内核 Binder 和 AIDL。
+- **控制通道**。Guest 与 Runtime 之间使用自定义的分帧 JSON 协议，格式见[协议文档](../../contract/wire/README.md)。它只要求可靠的字节流，正式环境使用 vsock，由管理虚拟机的系统组件建立连接，再通过 `IGuestChannels.attach` 交给 Runtime。系统策略不允许直接交出 vsock 时，由该组件转发字节，见[部署](../guides/deploy.md#接入虚拟机)。没有采用 Binder RPC over vsock，因为它只能通过 AVF 或未公开的库使用。Android 本机调用使用内核 Binder 和 AIDL。
 - **文件**。与调用共用一条连接，分块传输原始字节，不另建通道。文件在虚拟机的共享目录里时直接使用原文件，见 §14.4。
 - **其他应用里的 Agent**。复用 Guest 的帧协议和本地套接字，不经过虚拟机。Agent 提交自己生成的口令，受信应用按当前证书和包名接入，普通应用首次申请时产生待处理申请和随机配对码。用户在管理界面核对配对码并选择 Service 后，授权绑定到口令和内核给出的 UID，自报名称不参与判断。管理接口是单独的 Binder 组件，使用单独的签名级权限。协议见 `contract/wire/README.md` 的「配对」一节。
 - **本机接入**。Android 本机的 Agent 能力调用和事件统一经 RuntimeService 代理。平台不向调用方分发下层 Service 的 Binder 接口。
@@ -1079,13 +1079,13 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 
 **待实机确认**
 
-- 在支持 AVF 的设备上验证分帧 JSON 协议经 vsock 的连接、身份映射、错误、取消和断连语义。目前只在 QEMU 软件模拟的虚拟机上验证过。
+- 在麒麟100 上接入 AVF 虚拟机，确认系统策略是否允许直接交出 vsock。协议、身份、取消、断连和文件传递目前只在 Mac 上的虚拟设备里[验证过](../reports/2026-12-31-avf.md)。
 - 在目标 Android 版本和用户范围验证 Action 可见性、签名权限及包事件覆盖。核对 JSON 描述符和 JSON Schema 的 APK 内解析、AIDL 兼容性与现有 Service 改造成本。
 - 验证幂等任务的原子受理、判重有效期、JobRef 查询与重启恢复。确定各能力的业务保留期和 MCP 工具列表变更支持范围。
 - 测量并发、转发、绑定等待、取消与超时开销，确定在途上限、报文和事件缓冲预算。
 - 确定占用核对时限和重试上限。验证释放通知与快照并发到达时的一致性，以及进程退出后等待 Service 恢复的时限。
 - 相机接入时验证前台启动、原生确认、输出 URI 授权与清理，以及相机 Activity 在 Service 退出后的状态核对。
-- 在目标设备的虚拟机里确认 virtiofs 标签与 Android 目录名一致，`runtime-mcp` 能直接给出原文件的路径。测量文件经 vsock 的速度，据此调整 §14.4 的上限。目前只在 QEMU 虚拟机上验证过。
+- 在目标设备的虚拟机里确认 virtiofs 标签与 Android 目录名一致，`runtime-mcp` 能直接给出原文件的路径，并复测文件经 vsock 的速度。共享目录目前只在 QEMU 虚拟机上验证过。
 - 验证统一连接上的事件转发、订阅缺口与续接规则，确定 MemoryService 索引滞后期间的读行为。
 
 ## 附录 A · 现有架构依据

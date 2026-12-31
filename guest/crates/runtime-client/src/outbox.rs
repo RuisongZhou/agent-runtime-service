@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Condvar, Mutex};
 
+use crate::frame::Encoded;
+
 pub struct Outbox<T> {
     state: Mutex<State<T>>,
     changed: Condvar,
@@ -96,11 +98,11 @@ impl<T> Outbox<T> {
     }
 }
 
-impl Outbox<Vec<u8>> {
+impl Outbox<Encoded> {
     /// Writes until the queue is closed or the stream breaks.
     pub fn drain_to(&self, output: &mut impl Write) {
-        while let Some(bytes) = self.pop() {
-            if output.write_all(&bytes).and_then(|()| output.flush()).is_err() {
+        while let Some(frame) = self.pop() {
+            if frame.write(output).is_err() {
                 self.abort();
                 return;
             }

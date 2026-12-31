@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::client::{Client, Pending};
+use crate::content::Content;
 use crate::envelope::{Response, Status, code};
 use crate::frame::MAX_CONTENT_BYTES;
 
@@ -39,10 +40,9 @@ impl Client {
             }
             let part = parts.pop_front().expect("a part is under way");
             let response = settled(part.pending, until, || request(part.offset))?;
-            let content = response.content.unwrap_or_default();
-            if content.len() != part.length {
+            let Some(content) = response.content.filter(|content| content.len() == part.length) else {
                 return Err("the file changed while it was read".to_owned());
-            }
+            };
             output
                 .write_all(&content)
                 .map_err(|error| format!("the file cannot be stored: {error}"))?;
@@ -53,13 +53,12 @@ impl Client {
     /// Uploads `size` bytes for the next call and returns the ID of the file. Fails with a reason to show.
     pub fn upload(&self, input: &mut impl Read, size: u64, until: Instant) -> Result<String, String> {
         // Kept until the answer, because the Runtime can ask to try again.
-        let mut part = |offset: u64| -> Result<Vec<u8>, String> {
-            let mut content = vec![0; (size - offset).min(MAX_CONTENT_BYTES as u64) as usize];
-            input.read_exact(&mut content).map_err(|error| match error.kind() {
+        let mut part = |offset: u64| {
+            let length = (size - offset).min(MAX_CONTENT_BYTES as u64) as usize;
+            Content::read(input, length).map_err(|error| match error.kind() {
                 io::ErrorKind::UnexpectedEof => "the file changed while it was read".to_owned(),
                 _ => format!("the file cannot be read: {error}"),
-            })?;
-            Ok(content)
+            })
         };
         let first = part(0)?;
         let start = || self.write_file(None, 0, first.clone(), left(until));
@@ -69,7 +68,7 @@ impl Client {
             .and_then(|result| result["fileId"].as_str())
             .ok_or("the Runtime gave no fileId")?
             .to_owned();
-        let write = |offset, content: &[u8]| self.write_file(Some(&id), offset, content.to_vec(), left(until));
+        let write = |offset, content: &Content| self.write_file(Some(&id), offset, content.clone(), left(until));
         let mut parts = VecDeque::new();
         let mut next = first.len() as u64;
         while next < size || !parts.is_empty() {

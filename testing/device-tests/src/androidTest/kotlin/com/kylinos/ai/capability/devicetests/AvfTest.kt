@@ -5,13 +5,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.util.Log
 import com.kylinos.ai.capability.api.IGuestChannels
 import com.kylinos.ai.capability.contract.BoundedJson
+import com.kylinos.ai.capability.contract.ContractLimits
 import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.FrameReader
@@ -19,12 +22,18 @@ import com.kylinos.ai.capability.contract.Frames
 import com.kylinos.ai.capability.contract.RuntimeResponse
 import com.kylinos.ai.capability.contract.toUtf8
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -47,7 +56,8 @@ class AvfTest {
     /** What the device offers, in the order in which a machine needs it. */
     private fun missingConditions(): List<String> = buildList {
         if (!context.packageManager.hasSystemFeature("android.software.virtualization_framework")) add("no feature android.software.virtualization_framework")
-        if (Device.shell("ls /apex/com.android.virt/bin/crosvm") != "/apex/com.android.virt/bin/crosvm") add("no crosvm in the com.android.virt APEX")
+        // Without root, SELinux shows the name of the file but not the file.
+        if ("crosvm" !in Device.shell("ls /apex/com.android.virt/bin").lines()) add("no crosvm in the com.android.virt APEX")
         if (Device.shell("ls /dev/kvm") != "/dev/kvm") add("no /dev/kvm, so no hardware virtualization for guests")
         if (runCatching { Class.forName("android.system.virtualmachine.VirtualMachineManager") }.isFailure) add("no android.system.virtualmachine API")
         if (!File(context.applicationInfo.nativeLibraryDir, "libavf_payload.so").exists() && !hasPackagedPayload()) add("the test APK was built without the payload")
@@ -77,17 +87,18 @@ class AvfTest {
         val machine = Machine(context)
         try {
             machine.start()
-            channels.attach(GUEST, machine.connect(BRIDGE_PORT))
+            attach(channels, machine.connect(BRIDGE_PORT))
             Harness(machine.connect(HARNESS_PORT)).use { harness ->
                 val echo = harness.call("echo", """{"text":"你好"}""")
                 assertOk(echo)
                 assertEquals("guest:$GUEST", echo.field("callerId"))
                 assertOk(harness.call("session.open", session = "A"))
                 assertAnswer("error RESOURCE_BUSY not_started", harness.call("session.act", session = "B", service = "beta"))
+                filesPassInBothDirections(harness)
             }
 
             // The Bridge accepts the next connection after losing one.
-            channels.attach(GUEST, machine.connect(BRIDGE_PORT))
+            attach(channels, machine.connect(BRIDGE_PORT))
             eventually("the Bridge is connected again") { Harness(machine.connect(HARNESS_PORT)).use { it.call("echo").summary() == "ok" } }
 
             observeDiagnostics { future ->
@@ -103,6 +114,56 @@ class AvfTest {
             }
         } finally {
             machine.delete()
+        }
+    }
+
+    /**
+     * SELinux lets another app use a vsock only when both have the same level, which ordinary apps never have.
+     * The app that runs the machine then has to pass the bytes on.
+     */
+    private fun attach(channels: IGuestChannels, machine: ParcelFileDescriptor) {
+        try {
+            channels.attach(GUEST, machine)
+            machine.close()
+            Log.i("AvfTest", "the Runtime uses the vsock itself")
+        } catch (e: DeadObjectException) {
+            Log.i("AvfTest", "the Runtime may not use the vsock ($e), so this app passes the bytes on")
+            val (own, runtimes) = ParcelFileDescriptor.createReliableSocketPair()
+            runtimes.use { channels.attach(GUEST, it) }
+            val incoming = thread { pass(machine, own) }
+            thread {
+                pass(own, machine)
+                incoming.join()
+                machine.close()
+                own.close()
+            }
+        }
+    }
+
+    private fun pass(from: ParcelFileDescriptor, to: ParcelFileDescriptor) {
+        val buffer = ByteArray(ContractLimits.MAX_FILE_CHUNK_BYTES)
+        try {
+            val input = FileInputStream(from.fileDescriptor)
+            val output = FileOutputStream(to.fileDescriptor)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                output.write(buffer, 0, count)
+            }
+        } catch (_: IOException) {
+            // Either side is gone, which ends both.
+        }
+        // Wakes the other direction.
+        for (side in listOf(from, to)) runCatching { Os.shutdown(side.fileDescriptor, OsConstants.SHUT_RDWR) }
+    }
+
+    private fun filesPassInBothDirections(harness: Harness) {
+        val chunk = ContractLimits.MAX_FILE_CHUNK_BYTES
+        for ((size, rounds) in listOf(0 to 1, 1 to 1, chunk to 1, chunk + 1 to 1, 64 * 1024 * 1024 to 10)) {
+            val report = harness.transfer(size, rounds)
+            val got = checkNotNull(report["got"]) { "$size bytes: $report" }.jsonArray.map { it.jsonPrimitive.content }
+            assertEquals("$size bytes", List(rounds) { report.text("given") }, got)
+            Log.i("AvfTest", "$size bytes: received in ${report["receivedMillis"]} ms, sent in ${report["sentMillis"]} ms")
         }
     }
 
@@ -127,8 +188,15 @@ class AvfTest {
         fun call(capability: String, data: String = "{}", session: String? = null, service: String = "alpha"): RuntimeResponse {
             val context = session?.let { ""","session":"$it"""" }.orEmpty()
             val command = """{"service":"fixture.$service","capability":"$capability","data":$data$context}"""
-            Frames.write(output, "call", BoundedJson.parseObject(command.toByteArray()))
-            return EnvelopeCodec.decodeResponse(checkNotNull(frames.next()) { "the machine closed the connection" }.body.toUtf8())
+            return EnvelopeCodec.decodeResponse(send("call", command).toUtf8())
+        }
+
+        /** Lets the machine get a file and hand it back, [rounds] times. */
+        fun transfer(bytes: Int, rounds: Int) = send("transfer", """{"service":"fixture.alpha","bytes":$bytes,"rounds":$rounds}""")
+
+        private fun send(type: String, command: String): JsonObject {
+            Frames.write(output, type, BoundedJson.parseObject(command.toByteArray()))
+            return checkNotNull(frames.next()) { "the machine closed the connection" }.body
         }
 
         override fun close() = output.close()

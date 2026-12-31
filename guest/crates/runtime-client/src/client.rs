@@ -9,8 +9,9 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::clock::HostClock;
+use crate::content::Content;
 use crate::envelope::{self, Context, PROTOCOL_VERSION, Response, code};
-use crate::frame::{self, Frame};
+use crate::frame::{self, Encoded, Frame};
 use crate::outbox::Outbox;
 use crate::transport::Stream;
 
@@ -85,7 +86,7 @@ pub struct Upload {
 }
 
 struct Shared {
-    outbox: Outbox<Vec<u8>>,
+    outbox: Outbox<Encoded>,
     waiting: Mutex<Waiting>,
     welcome: RwLock<(Map<String, Value>, HostClock)>,
     stream: Stream,
@@ -256,7 +257,7 @@ impl Client {
     }
 
     /// Without a `file_id` this starts a new file.
-    pub(crate) fn write_file(&self, file_id: Option<&str>, offset: u64, content: Vec<u8>, timeout: Duration) -> Pending {
+    pub(crate) fn write_file(&self, file_id: Option<&str>, offset: u64, content: Content, timeout: Duration) -> Pending {
         let mut fields = json!({"offset": offset});
         if let Some(id) = file_id {
             fields["fileId"] = json!(id);
@@ -268,24 +269,23 @@ impl Client {
         self.send_with(kind, context, timeout, fields, None)
     }
 
-    fn send_with(&self, kind: &str, context: &Context, timeout: Duration, fields: Value, content: Option<Vec<u8>>) -> Pending {
+    fn send_with(&self, kind: &str, context: &Context, timeout: Duration, fields: Value, content: Option<Content>) -> Pending {
         let request_id = crate::new_id();
         let deadline = self.0.welcome.read().unwrap().1.deadline(timeout);
         let mut frame = Frame::new(kind, envelope::request(&request_id, &deadline, context, fields));
-        let content_length = content.as_ref().map_or(0, Vec::len);
         frame.content = content;
-        let bytes = frame.encode();
+        let frame = frame.encode();
         let (sender, answer) = channel();
-        let refusal = if bytes.len() - content_length > frame::MAX_FRAME_BYTES {
+        let refusal = if frame.head.len() > frame::MAX_FRAME_BYTES {
             Some((code::INVALID_REQUEST, "the request is too large"))
         } else {
             let mut waiting = self.0.waiting.lock().unwrap();
             if waiting.connected {
                 waiting.answers.insert(request_id.clone(), sender.clone());
                 let queued = if kind == frame::CANCEL {
-                    self.0.outbox.push_reserved(bytes)
+                    self.0.outbox.push_reserved(frame)
                 } else {
-                    self.0.outbox.push(bytes)
+                    self.0.outbox.push(frame)
                 };
                 queued
                     .err()

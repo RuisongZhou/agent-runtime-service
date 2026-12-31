@@ -2,6 +2,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::content::Content;
+
 pub const PROTOCOL_VERSION: &str = "1";
 
 pub mod code {
@@ -75,7 +77,7 @@ pub struct Response {
     pub status: Status,
     pub body: Map<String, Value>,
     /// The part of a file that came with the envelope.
-    pub content: Option<Vec<u8>>,
+    pub content: Option<Content>,
 }
 
 impl Response {

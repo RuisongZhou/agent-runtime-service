@@ -428,7 +428,7 @@ fn keep_file(mut runtime: Runtime, mut file: Vec<u8>) -> std::thread::JoinHandle
                 assert_eq!(request.body["fileId"], "f-1");
                 let end = file.len().min(offset + frame::MAX_CONTENT_BYTES);
                 result = json!({"eof": end == file.len()});
-                Some(file[offset.min(end)..end].to_vec())
+                Some(file[offset.min(end)..end].to_vec().into())
             };
             let mut answer = Frame::new(frame::RESPONSE, json!({"requestId": id, "status": "ok", "result": result}));
             answer.content = content;

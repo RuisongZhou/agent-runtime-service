@@ -4,6 +4,8 @@ use std::io::{self, Read, Write};
 
 use serde_json::{Map, Value, json};
 
+use crate::content::Content;
+
 /// Largest JSON body of a frame, matching the Runtime.
 pub const MAX_FRAME_BYTES: usize = 260 * 1024;
 
@@ -46,7 +48,25 @@ pub struct Frame {
     pub kind: String,
     pub body: Map<String, Value>,
     /// `None` when the frame carries no part of a file, which differs from an empty one.
-    pub content: Option<Vec<u8>>,
+    pub content: Option<Content>,
+}
+
+/// A frame as it goes over the stream. The part of a file stays where it is instead of being copied.
+#[derive(Debug, Clone)]
+pub struct Encoded {
+    /// Everything before the part of a file.
+    pub head: Vec<u8>,
+    content: Option<Content>,
+}
+
+impl Encoded {
+    pub fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.head)?;
+        if let Some(content) = &self.content {
+            output.write_all(content)?;
+        }
+        output.flush()
+    }
 }
 
 impl From<(&str, Map<String, Value>)> for Frame {
@@ -72,23 +92,21 @@ impl Frame {
         self.body.get(key)?.as_str()
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Encoded {
         let json = json!({"type": self.kind, "body": self.body}).to_string();
-        let content = self.content.as_deref();
-        let mut bytes = Vec::with_capacity(4 + json.len() + content.map_or(0, |content| 4 + content.len()));
+        let content = self.content.clone();
+        let mut head = Vec::with_capacity(8 + json.len());
         let flag = if content.is_some() { CONTENT_FOLLOWS } else { 0 };
-        bytes.extend_from_slice(&(json.len() as u32 | flag).to_be_bytes());
-        bytes.extend_from_slice(json.as_bytes());
-        if let Some(content) = content {
-            bytes.extend_from_slice(&(content.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(content);
+        head.extend_from_slice(&(json.len() as u32 | flag).to_be_bytes());
+        head.extend_from_slice(json.as_bytes());
+        if let Some(content) = &content {
+            head.extend_from_slice(&(content.len() as u32).to_be_bytes());
         }
-        bytes
+        Encoded { head, content }
     }
 
     pub fn write(&self, output: &mut impl Write) -> io::Result<()> {
-        output.write_all(&self.encode())?;
-        output.flush()
+        self.encode().write(output)
     }
 
     /// Returns `None` when the stream ends between two frames. After an error the stream cannot be
@@ -123,9 +141,7 @@ impl Frame {
             if length > MAX_CONTENT_BYTES {
                 return Err(invalid("invalid content length"));
             }
-            let mut content = vec![0u8; length];
-            input.read_exact(&mut content)?;
-            Some(content)
+            Some(Content::read(input, length)?)
         };
         let message = match serde_json::from_slice(&bytes) {
             Ok(Value::Object(mut frame)) => match (frame.remove("type"), frame.remove("body")) {
@@ -162,11 +178,17 @@ fn invalid(message: &str) -> io::Error {
 mod tests {
     use super::*;
 
+    fn written(frame: &Frame) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        frame.write(&mut bytes).unwrap();
+        bytes
+    }
+
     #[test]
     fn frames_survive_a_round_trip_and_end_cleanly() {
         let frame = Frame::new(EVENT, json!({"n": 1, "text": "示例"}));
-        let mut bytes = frame.encode();
-        bytes.extend(Frame::new(PING, json!({})).encode());
+        let mut bytes = written(&frame);
+        bytes.extend(written(&Frame::new(PING, json!({}))));
         let mut input = bytes.as_slice();
         assert_eq!(Frame::read(&mut input).unwrap(), Some(frame));
         assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, PING);
@@ -191,9 +213,9 @@ mod tests {
             }
             let frame = read.unwrap().unwrap();
             let mut expected = Frame::new(fixture["type"].as_str().unwrap(), fixture["body"].clone());
-            expected.content = fixture["content"].as_str().map(bytes);
+            expected.content = fixture["content"].as_str().map(|hex| bytes(hex).into());
             assert_eq!(frame, expected, "{name}");
-            assert_eq!(Frame::read(&mut frame.encode().as_slice()).unwrap(), Some(frame), "{name}");
+            assert_eq!(Frame::read(&mut written(&frame).as_slice()).unwrap(), Some(frame), "{name}");
         }
     }
 
@@ -205,7 +227,7 @@ mod tests {
         for content in ["[]", "{}", "{\"type\":\"event\",\"body\":NaN}"] {
             let mut bytes = (content.len() as u32).to_be_bytes().to_vec();
             bytes.extend(content.as_bytes());
-            bytes.extend(Frame::new(PING, json!({})).encode());
+            bytes.extend(written(&Frame::new(PING, json!({}))));
             let mut input = bytes.as_slice();
             assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, MALFORMED, "{content}");
             assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, PING, "the stream goes on");
@@ -218,7 +240,7 @@ mod tests {
         let mut bytes = (text.len() as u32).to_be_bytes().to_vec();
         bytes.extend(text.as_bytes());
         let frame = Frame::read(&mut bytes.as_slice()).unwrap().unwrap();
-        let written = String::from_utf8(frame.encode()[4..].to_vec()).unwrap();
+        let written = String::from_utf8(written(&frame)[4..].to_vec()).unwrap();
         for number in ["12345678901234567890123", "0.10", "1e+999"] {
             assert!(written.contains(number), "{written}");
         }

@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod clock;
+pub mod content;
 pub mod envelope;
 pub mod files;
 pub mod frame;
@@ -14,6 +15,7 @@ pub mod pairing;
 pub mod transport;
 
 pub use client::{Call, Client, ConnectError, Notice, Pending, Upload};
+pub use content::Content;
 pub use envelope::{Context, Response, Status};
 pub use frame::Frame;
 pub use transport::{Endpoint, Link, Listener, Stream};

@@ -16,6 +16,7 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 | `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `RUNTIME_ENDPOINT` 是否正确 |
 | Agent 一直连不上 Runtime | 确认 Runtime 正在运行，而且是开放了 `guest_gateway_socket` 的调试版 |
 | Agent 提示系统策略禁止连接 | SELinux 拒绝了应用之间的连接，`adb shell dmesg` 里有 `denied { connectto }`。需要在系统策略里放行 |
+| `IGuestChannels.attach` 抛出 `DeadObjectException` | 从 Android 17 起，SELinux 不允许另一个应用使用这条 vsock，`adb shell dmesg` 里有 `tclass=vsock_socket`。改为[由应用转发](deploy.md#接入虚拟机) |
 | Agent 提示口令不被接受 | 口令文件是从另一个应用复制来的。删除后重新申请 |
 | Agent 已被允许，工具列表却没有更新 | 有些 Agent 只在新对话里读取工具列表，新开一个对话再试 |
 | 一直返回 `RESOURCE_UNCONFIRMED` | 诊断信息中会列出占用界面的 Service。它的进程仍在运行但没有响应时，结束该进程或重启设备 |

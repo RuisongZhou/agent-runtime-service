@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use runtime_client::envelope::{PROTOCOL_VERSION, Response, code, protocol_problem};
-use runtime_client::frame::{self, Frame};
+use runtime_client::frame::{self, Encoded, Frame};
 use runtime_client::outbox::Outbox;
 use runtime_client::{Link, Listener, Stream};
 use serde_json::{Map, Value, json};
@@ -50,7 +50,7 @@ impl Default for Config {
 type ClientId = u64;
 
 struct Outgoing {
-    bytes: Vec<u8>,
+    frame: Encoded,
     /// Set for requests, to record that writing has started.
     request_id: Option<String>,
 }
@@ -62,7 +62,7 @@ struct Upstream {
 }
 
 struct LocalClient {
-    outbox: Arc<Outbox<Vec<u8>>>,
+    outbox: Arc<Outbox<Encoded>>,
     stream: Stream,
 }
 
@@ -181,7 +181,7 @@ impl Bridge {
             {
                 route.sent = true;
             }
-            if io::Write::write_all(output, &item.bytes).is_err() {
+            if item.frame.write(output).is_err() {
                 outbox.close();
                 return;
             }
@@ -234,7 +234,7 @@ impl Bridge {
         match frame.kind.as_str() {
             frame::PING => {
                 let _ = outbox.push_urgent(Outgoing {
-                    bytes: Frame::new(frame::PONG, json!({})).encode(),
+                    frame: Frame::new(frame::PONG, json!({})).encode(),
                     request_id: None,
                 });
                 // Local clients follow the host clock as well.
@@ -360,7 +360,7 @@ impl Bridge {
     }
 
     /// Registers the client together with its welcome, so it sees every later change exactly once.
-    fn admit(&self, id: ClientId, stream: &Stream, outbox: &Arc<Outbox<Vec<u8>>>) -> io::Result<Result<(), &'static str>> {
+    fn admit(&self, id: ClientId, stream: &Stream, outbox: &Arc<Outbox<Encoded>>) -> io::Result<Result<(), &'static str>> {
         let stream = stream.try_clone()?;
         let (mut state, _) = self
             .connected
@@ -405,7 +405,7 @@ impl Bridge {
                     Some((code::INVALID_REQUEST, "requestId is already in use"))
                 } else if let Some(upstream) = &state.upstream {
                     let item = Outgoing {
-                        bytes: frame.encode(),
+                        frame: frame.encode(),
                         request_id: Some(request_id.clone()),
                     };
                     let queued = if frame.kind == frame::CANCEL {
@@ -429,7 +429,7 @@ impl Bridge {
                 let owned = subscription_key(&frame.body).filter(|key| state.subscriptions.get(key) == Some(&id));
                 if let (Some(key), Some(upstream)) = (owned, &state.upstream) {
                     let _ = upstream.outbox.push_urgent(Outgoing {
-                        bytes: frame.encode(),
+                        frame: frame.encode(),
                         request_id: None,
                     });
                     if frame.kind == frame::DROP_SUBSCRIPTION {
@@ -466,13 +466,13 @@ fn is_valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:@/-".contains(&b))
 }
 
-fn response_frame(response: Response) -> Vec<u8> {
+fn response_frame(response: Response) -> Encoded {
     Frame::from((frame::RESPONSE, response.body)).encode()
 }
 
 /// Queues without blocking. A client that lets its queue fill up is disconnected.
-fn deliver(client: &LocalClient, bytes: Vec<u8>) {
-    if client.outbox.push(bytes).is_err() {
+fn deliver(client: &LocalClient, frame: Encoded) {
+    if client.outbox.push(frame).is_err() {
         client.outbox.abort();
         client.stream.shutdown();
     }
@@ -482,7 +482,7 @@ fn drop_subscription(outbox: &Outbox<Outgoing>, (service, subscription): &(Strin
     let body = json!({"serviceId": service, "subscriptionId": subscription});
     // When the queue is full the Runtime ends the subscription itself, because nobody acknowledges.
     let _ = outbox.push_urgent(Outgoing {
-        bytes: Frame::new(frame::DROP_SUBSCRIPTION, body).encode(),
+        frame: Frame::new(frame::DROP_SUBSCRIPTION, body).encode(),
         request_id: None,
     });
 }

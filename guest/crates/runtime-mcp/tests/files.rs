@@ -132,7 +132,7 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>) {
                 Some(stored) => {
                     let offset = request.body["offset"].as_u64().unwrap() as usize;
                     let end = stored.len().min(offset + frame::MAX_CONTENT_BYTES);
-                    content = Some(stored[offset..end].to_vec());
+                    content = Some(stored[offset..end].to_vec().into());
                     json!({"status": "ok", "result": {"eof": end == stored.len()}})
                 }
                 None => {
