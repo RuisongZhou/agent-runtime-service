@@ -2,9 +2,9 @@
 
 [Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，能读取屏幕上的控件，并替用户点击、输入、滚动和打开应用。它的 Runtime 版提供 `phone` 服务，接入后，获得授权的智能体可以通过 Runtime 操作前台应用。
 
-本文内容在 Runtime 0.8.0 和 Freehands 的 `phone` 服务 2.0.0 上验证过。1.0 的 Runtime 不支持用 SDK 0.8.0 或更早版本构建的 Freehands，「Runtime 管理」会显示“应用需要更新”，请换成 1.0 的 SDK 从源码重新构建。切换到新版 Runtime 后，智能体需要重新配对和授权。
+本文内容在 Runtime 0.8.0 和 Freehands 的 `phone` 服务 2.0.0 上验证过，测试范围见 [Freehands 验证记录](https://github.com/RuisongZhou/Freehands/blob/main/docs/verification.md)。1.0 的 Runtime 不支持用 SDK 0.8.0 或更早版本构建的 Freehands，「Runtime 管理」会显示“应用需要更新”，请换成 1.0 的 SDK 从源码重新构建。切换到新版 Runtime 后，智能体需要重新配对和授权。
 
-**目录**：[介绍](#介绍) · [接入](#接入) · [使用](#使用) · [停止与安全](#停止与安全) · [排查问题](#排查问题) · [验证情况](#验证情况)
+**目录**：[介绍](#介绍) · [接入](#接入) · [使用](#使用) · [停止与安全](#停止与安全) · [排查问题](#排查问题)
 
 ## 介绍
 
@@ -173,10 +173,6 @@ Android 应用用 `client-sdk` 调用时，可参考 Freehands 的 [`Check.kt`](
 | `SERVICE_BUSY` | Freehands 正在执行其他操作，稍后再试 |
 
 其余错误码见[返回结果与错误码](../reference/results-and-errors.md#错误码)。
-
-## 验证情况
-
-Runtime 0.8.0 调试版在 Android 16 真机和模拟器上均能发现并调用 `phone`。验证了打开应用、点击、输入、双向滚动、返回、关闭、前台独占、拒绝旧快照、用户停止和 90 秒到期。模拟器另以两个独立身份通过 `runtime-mcp` 列出并调用工具。详见 [Freehands 验证记录](https://github.com/RuisongZhou/Freehands/blob/main/docs/verification.md)。
 
 ## 更多资料
 

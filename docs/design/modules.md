@@ -126,4 +126,4 @@ Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟
 
 `contract` 的一部分内容只供 Runtime 和 SDK 使用，标有 `@InternalCapabilityApi`。本仓库的模块在根构建脚本里统一允许使用，外部应用直接使用会编译失败。
 
-Rust 程序不引用 Kotlin 代码，两边按同一份[协议文档](../../contract/wire/README.md)实现。设计上的理由见[设计文档](runtime-service.md)。
+Rust 程序不引用 Kotlin 代码，两边按同一份[协议文档](../../contract/wire/README.md)实现，并共用 `contract/wire/fixtures/` 里的样例做测试，避免协议走样。设计上的理由见[设计文档](runtime-service.md)。

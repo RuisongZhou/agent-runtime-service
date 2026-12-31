@@ -37,6 +37,7 @@
 |---|---|
 | [模块边界](design/modules.md) | 每个模块做什么、不做什么，新增程序放在哪里 |
 | [RuntimeService 设计](design/runtime-service.md) | 需求、架构、运行语义、实现方式和验证方案 |
+| [应用功能方案](design/proposals/app-functions.md) | 规划，尚未实现。让智能体使用第三方应用通过 AppFunctions 提供的功能 |
 
 ## 测试报告
 
