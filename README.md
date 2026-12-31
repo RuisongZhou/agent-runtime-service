@@ -32,7 +32,7 @@ flowchart LR
 |---|---|
 | Runtime | 本仓库的能力调用平台，入口组件为 `RuntimeService` |
 | Service | 提供能力的 Android Service 组件，写在各自的 APK 里 |
-| 能力（capability） | Service 提供的一项功能，用 `serviceId` + `capabilityId` + 版本定位，例如 `demo.greeter` 的 `text.greet` 1.0 |
+| 能力（capability） | Service 提供的一项功能，用 `serviceId` + `capabilityId` + 版本定位，例如 `com.example.notes` 的 `search` 1.0 |
 | 描述符 | APK 里的 `service.json`，说明有哪些能力、参数格式和能否重试 |
 | `runtime-mcp` | 跟 Agent 运行在一起的程序，把能力变成 MCP 工具。每个 Agent 会话一个 |
 | `guest-bridge` | 虚拟机里的常驻程序，维持与宿主的连接，供虚拟机里的程序共用。它不懂 MCP，也不知道有哪些能力 |
@@ -146,10 +146,10 @@ unzip agent-runtime-sdk-1.0.0-alpha.2.zip 'maven/*' -d notes
 val client = RuntimeClient(context, "my-app")
 // 可以马上调用，还没连上时会在 timeout 内自动等待
 val pending = client.call(
-    serviceId = "demo.greeter",
-    capabilityId = "text.greet",
+    serviceId = "com.example.notes",
+    capabilityId = "search",
     version = "1.0",
-    payload = buildJsonObject { put("name", "小明") },
+    payload = buildJsonObject { put("query", "牛奶") },
     context = CallContext(sessionId = "agent-1"),
     timeout = Duration.ofSeconds(5),
 )
@@ -269,7 +269,7 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 }
 ```
 
-工具名由 `serviceId` 和 `capabilityId` 组成，例如 `demo_greeter__text_greet`。工具说明包含 Service 和能力的说明、返回格式及补充说明，见 [Agent 实际看到什么](docs/Service接口参考.md#agent-实际看到什么)。每个 Agent 的 `--session` 必须不同。
+工具名由 `serviceId` 和 `capabilityId` 组成，例如 `com_example_notes__search`。工具说明包含 Service 和能力的说明、返回格式及补充说明，见 [Agent 实际看到什么](docs/Service接口参考.md#agent-实际看到什么)。每个 Agent 的 `--session` 必须不同。
 
 每次工具调用默认最多等 50 秒，用 `--timeout` 指定其他毫秒数。许多 MCP 客户端等 60 秒就会放弃，所以这个值要比客户端的超时短几秒，否则 Agent 只看到客户端超时，收不到 `unknown` 和幂等键。
 
@@ -655,7 +655,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 | `guest/crates/` | 虚拟机和其他应用里的 Agent 使用的 Rust 程序：`guest-bridge`、`runtime-cli`、`runtime-mcp`、`runtime-client`，以及开发用的 `host-gateway` |
 | `testing/` | 测试 Service 和设备测试 |
 | `scripts/` | 设备测试和虚拟机测试脚本 |
-| `docs/` | 模块边界、Service 开发指南和接口参考、设计文档、架构图、验证报告和 Freehands 接入说明 |
+| `docs/` | 模块边界、Service 开发指南和接口参考、设计文档、验证报告和 Freehands 接入说明 |
 
 `runtime-service` 只能依赖 `contract`，不能依赖任何 Service 或 SDK。`./gradlew :runtime-service:checkRuntimeDependencies` 会检查这一点。
 

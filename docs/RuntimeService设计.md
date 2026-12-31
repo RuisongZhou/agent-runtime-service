@@ -892,7 +892,7 @@ Runtime 在本地保存一份小型运行记录，内容为当前占用和设备
 - **Guest Bridge**。随虚拟机镜像部署和启动，统一管理跨虚拟机连接、复用和重连，转发调用、回执、业务事件与目录通知。
 - **虚拟机生命周期**。由系统管理。Runtime 只根据跨虚拟机连接的建立和断开调整自身状态，不启动、停止或保活虚拟机。
 - **目录同步**。Runtime 可向支持通知的连接推送目录变更及 catalogRevision，Bridge 只转发通知，Client 据此失效能力与 Schema 缓存。MCP 支持工具列表变更通知时，适配器转发变更提示，由客户端重新执行 tools/list。链路或客户端不支持推送时，Client 在重连、显式刷新、缓存到期或能力不可用时重新 discover。新增 Service 无需重新编译 Bridge、CLI、Runtime Client、MCP 或 Harness。
-- **控制通道**。Binder RPC over vsock 是待验证的跨 VM 传输候选，指用户空间 Binder RPC 会话，底层可使用 virtio-vsock。Android 本机 Binder/AIDL 使用内核 Binder。独立 Host Gateway 和自研 RPC 为备选。
+- **控制通道**。Guest 与 Runtime 之间使用自定义的分帧 JSON 协议，格式见[协议文档](../contract/wire/README.md)。它只要求可靠的字节流，正式环境使用 vsock，由管理虚拟机的系统组件建立连接，再通过 `IGuestChannels.attach` 交给 Runtime。没有采用 Binder RPC over vsock，因为它只能通过 AVF 或未公开的库使用。Android 本机调用使用内核 Binder 和 AIDL。
 - **数据通道**。大文件按需使用专用通道，调用封装只携带受控引用、大小、访问方式和有效期。virtiofs 的可用性、访问隔离和实际数据路径需目标设备验证。
 - **其他应用里的 Agent**。复用 Guest 的帧协议和本地套接字，不经过虚拟机。Agent 提交自己生成的口令，受信应用按当前证书和包名接入，普通应用首次申请时产生待处理申请和随机配对码。用户在管理界面核对配对码并选择 Service 后，授权绑定到口令和内核给出的 UID，自报名称不参与判断。管理接口是单独的 Binder 组件，使用单独的签名级权限。协议见 `contract/wire/README.md` 的「配对」一节。
 - **本机接入**。Android 本机的 Agent 能力调用和事件统一经 RuntimeService 代理。平台不向调用方分发下层 Service 的 Binder 接口。
@@ -1040,7 +1040,7 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 
 1. **零编译依赖**。检查 Runtime 构建依赖图与 APK 中的接口，确认仅有通用 Contract，未链接任何业务模块。检查 Manifest 按统一 Action 查询。记录 Runtime 和通用客户端构建标识，供后续步骤比对。
 2. **冷发现与允许**。空目录时 `discover` 返回空集合。用另一把测试密钥签名并安装 OCR。核对管理页声明、证书和默认空选，确认待允许时不启动、不绑定，智能体无法发现、查询健康或直接调用。分别验证只允许应用和同时勾选智能体。包内有多个 Service 时，勾选只覆盖其中可用的服务。首次调用才建立业务绑定。
-3. **独立升级**。同包同证书更新 OCR，改变显示名并新增能力。原勾选继续生效，新增能力无需再次确认。移除能力后，用旧缓存调用返回确定性不可用。分别验证目录通知和主动刷新。SPI 主版本不同须说明原因，次版本不同仍可兼容。
+3. **独立升级**。同包同证书更新 OCR，改变显示名并新增能力。原勾选继续生效，新增能力无需再次确认。移除能力后，用旧缓存调用返回确定性不可用。分别验证目录通知和主动刷新。接口版本没有交集时须说明原因，有交集时仍可兼容。
 4. **停用与重启**。分别在有待派发请求、在途调用、订阅和独占资源时停用。核对 §13.1 的请求和事件处理，资源仍按 §14.3 核对。重启后停用仍有效。重新启用保留勾选，不恢复旧请求和订阅。另测系统禁用组件、漏收包变更事件后全量重扫、重启后重建目录与按需绑定。
 5. **归属与重装**。先启用甲，再让乙声明同一标识。确认甲继续可用，乙提示占用。停用或卸载甲不能让乙接替，同证书装回甲恢复原状态。移除甲记录后让乙取得标识，原智能体须重新勾选。另测同包换证书和密钥轮换，须重新允许，可直接接替但不能继承勾选。覆盖普通配对、受信应用、撤销后恢复及自动启用来源。
 6. **确认期间发生变化**。打开确认页后更新、替换或卸载应用，检查过期决定被拒绝并刷新。分别改变包名、UID、证书和 `serviceRevision`，再在绑定前替换组件，确认不会向新应用派发原请求。
@@ -1069,8 +1069,8 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 
 ## 21. 待实机确认的实现事项
 
-- 验证 Binder RPC over vsock 的可部署性，以及跨 VM 接口复用、身份映射、错误、取消和断连语义，再确定宿主是否独立部署接入组件。
-- 在目标 Android 版本和用户范围验证 Action 可见性、签名权限及包事件覆盖。核对 JSON 描述符和 JSON Schema 的 APK 内解析、AIDL 兼容性与现有 Service 改造成本。联调前确定 Schema 方言、Parcelable 定义和完整错误码表。
+- 在支持 AVF 的设备上验证分帧 JSON 协议经 vsock 的连接、身份映射、错误、取消和断连语义。目前只在 QEMU 软件模拟的虚拟机上验证过。
+- 在目标 Android 版本和用户范围验证 Action 可见性、签名权限及包事件覆盖。核对 JSON 描述符和 JSON Schema 的 APK 内解析、AIDL 兼容性与现有 Service 改造成本。
 - 验证幂等任务的原子受理、判重有效期、JobRef 查询与重启恢复。确定各能力的业务保留期和 MCP 工具列表变更支持范围。
 - 测量并发、转发、绑定等待、取消与超时开销，确定在途上限、报文和事件缓冲预算。
 - 确定占用核对时限和重试上限。验证释放通知与快照并发到达时的一致性，以及进程退出后等待 Service 恢复的时限。
@@ -1084,12 +1084,10 @@ agent-memory-service 的 android/README.md 将实现表达为“签名 Android S
 
 核对版本为 agent-memory-service Android main@42912f2458c461a7681765cb0affd31f55e7be77；legacy/linux 为历史分支。项目未提供 PNG、drawio 或 Mermaid 架构图源文件，因此本文采用 README 和代码体现的“Service 壳—核心—存储/索引”上下层表达，在平台图中将其抽象为可插拔 Service 实现。
 
-早期架构图参考文件为 docs/RuntimeService架构图.mmd 和 docs/RuntimeService架构图.svg，以 §2.1 内嵌图为准。Guest 传输与大文件数据通道仍需实机验证，本文未执行设备测试。
-
 ## 附录 B · 编写依据
 
-- [[麒麟100-系统级Agent和记忆库设计]] §2–3：采用宿主常驻、AVF Guest Bridge、控制面与数据面分离、特权留在宿主的边界；未把其 MemoryService 业务协议提升为平台契约。会话管理和虚拟机托管的归属以本文 §1 为准。
-- [[麒麟100-系统级Agent和记忆库设计]] §4.1–4.4：采用单路唤醒、作用域与显式/闲时处理的背景约束；在本文只保留为可选 Service 的例子，不把 AgentMemorySearch/FusionSearch 设为固定依赖。
-- 知识库 AIOS架构设计研究.md §2“最小系统对象与职责边界”、§5“用一个故障场景检验设计”：采用区分委托、任务、执行进程的生命周期思路，并将其转化为平台无业务场景的验收矩阵。
+- 知识库《麒麟100-系统级Agent和记忆库设计》§2–3：采用宿主常驻、AVF Guest Bridge、控制面与数据面分离、特权留在宿主的边界；未把其 MemoryService 业务协议提升为平台契约。会话管理和虚拟机托管的归属以本文 §1 为准。
+- 知识库《麒麟100-系统级Agent和记忆库设计》§4.1–4.4：采用单路唤醒、作用域与显式/闲时处理的背景约束；在本文只保留为可选 Service 的例子，不把 AgentMemorySearch/FusionSearch 设为固定依赖。
+- 知识库《AIOS架构设计研究》§2“最小系统对象与职责边界”、§5“用一个故障场景检验设计”：采用区分委托、任务、执行进程的生命周期思路，并将其转化为平台无业务场景的验收矩阵。
 - agent-memory-service/android/README.md、android/src/lib.rs、Android AIDL/Manifest、android/test/BinderTest.java：采用其上下层服务壳、Binder、Rust 核心、存储/索引和测试的实际表达，不以其接口反推平台接口。
 - arc42 Template Overview：https://arc42.org/overview。采用 Context & Scope、Building Block View、Runtime View、Quality Requirements 的组织启发，本文不声称任何标准认证。
