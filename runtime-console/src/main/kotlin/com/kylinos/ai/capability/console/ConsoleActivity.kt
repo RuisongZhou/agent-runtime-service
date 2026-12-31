@@ -366,7 +366,7 @@ class ConsoleActivity : Activity() {
     private fun renderAgents(access: AgentAccess?) {
         val revision = access?.serviceRevision?.takeIf { access.enabled }
         val waiting = access?.requests.orEmpty().map { request ->
-            val source = "配对码  ${readableCode(request.code)}    ·    来源应用  ${sourceApp(request.uid)}"
+            val source = "配对码  ${readableCode(request.code)}    ·    ${source(request.uid)}"
             Item(Row("${access!!.label(request.id)}  申请接入", source, true, request.id + request.code), if (revision == null) emptyList() else listOf(Action("处理申请", true) {
                 open(Decision(Decision.Kind.ALLOW, request.id, request.code, revision = revision))
             }))
@@ -386,7 +386,7 @@ class ConsoleActivity : Activity() {
             listOf(Action("移出名单", false) { open(Decision(Decision.Kind.REMOVE, id, revision = revision)) })
         } else emptyList()
         fun AgentAccess.source(id: String, uid: Int): String {
-            val app = trusted[id] ?: paired[id] ?: return "来源应用  " + sourceApp(uid)
+            val app = trusted[id] ?: paired[id] ?: return source(uid)
             val origin = if (id in paired) "配对应用  " + app.packageName + "\n" else ""
             val warning = if (id in unverified) "\n当前安装身份不符或无法核实" else ""
             return origin + "签名证书 SHA-256  " + app.fingerprint + warning
@@ -464,8 +464,11 @@ class ConsoleActivity : Activity() {
         dialog = DecisionDialog(this, this.access, decision, access) { dialog = null }
     }
 
+    internal fun source(uid: Int, detailed: Boolean = false) =
+        if (uid == GUEST_UID) "来源  虚拟机" else "来源应用  ${sourceApp(uid, detailed)}"
+
     /** The system knows the UID of the other side. Several apps can share one. */
-    internal fun sourceApp(uid: Int, detailed: Boolean = false): String {
+    private fun sourceApp(uid: Int, detailed: Boolean = false): String {
         val names = packageManager.getPackagesForUid(uid).orEmpty().sorted().mapNotNull { name ->
             try {
                 val label = packageManager.getApplicationLabel(packageManager.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0)))

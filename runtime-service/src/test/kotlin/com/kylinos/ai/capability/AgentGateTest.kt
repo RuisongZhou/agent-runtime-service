@@ -6,11 +6,14 @@ import com.kylinos.ai.capability.contract.Frame
 import com.kylinos.ai.capability.contract.FrameReader
 import com.kylinos.ai.capability.contract.Frames
 import com.kylinos.ai.capability.contract.Operation
+import com.kylinos.ai.capability.contract.sha256
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.observe.Telemetry
 import com.kylinos.ai.capability.policy.AppIdentity
 import com.kylinos.ai.capability.policy.Caller
+import com.kylinos.ai.capability.policy.GUEST_UID
 import com.kylinos.ai.capability.policy.Pairings
+import com.kylinos.ai.capability.policy.Proof
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -104,6 +107,18 @@ class AgentGateTest {
         fun present(n: Int = 1, name: String = "agent", renew: Boolean = false): JsonObject {
             send("pair", """{"secret":"${secret(n)}","name":"$name","renew":$renew}""")
             return expect("pairResult").body
+        }
+
+        /** Like the Bridge of a machine that has paired before. */
+        fun identify(n: Int, name: String = "vm", proves: Int = n): String? {
+            val (digest, nonce) = sha256(secret(n)) to "ab".repeat(32)
+            send("identify", """{"key":"${Proof.keyId(digest)}","nonce":"$nonce","name":"$name"}""")
+            val answer = next() ?: return null
+            if (answer.type == "pairResult") return answer.body.string("status")
+            val theirs = answer.body.string("nonce")!!
+            assertEquals("the Runtime proves itself first", Proof.ofRuntime(digest, nonce, theirs), answer.body.string("proof"))
+            send("proof", """{"proof":"${Proof.ofClient(sha256(secret(proves)), nonce, theirs)}"}""")
+            return next()?.body?.string("status")
         }
 
         fun hello() = apply {
@@ -201,6 +216,82 @@ class AgentGateTest {
         runCatching { agent.send("hello", """{"protocolVersions":["1"],"client":"test"}""") }
         assertTrue(agent.ended())
         assertEquals("it never becomes a connection", 0L, harness.telemetry.counter("connected"))
+    }
+
+    @Test
+    fun aMachineIsAllowedOnceAndThenOnlyProvesThatItKnowsTheSecret() {
+        assertEquals("unknown", Agent(GUEST_UID).identify(7))
+        val request = Agent(GUEST_UID).present(7, "vm")
+        assertEquals("pending", request.string("status"))
+        assertEquals("pending", Agent(GUEST_UID).identify(7))
+        assertEquals("asking again makes no second request", request.string("code"), pairings.requests().single().string("code"))
+        val id = allow("memory")
+
+        val first = Agent(GUEST_UID)
+        assertEquals("allowed", first.identify(7))
+        assertEquals(listOf("memory"), first.hello().services())
+        first.startCall("memory", "read", "c-1")
+        val received = memory.next()
+        assertEquals(id, received.request.callerId)
+        assertEquals("vm", received.request.callerName)
+        assertEquals("CAPABILITY_UNAVAILABLE", first.call("screen", "tap").code())
+
+        val second = Agent(GUEST_UID)
+        assertEquals("allowed", second.identify(7))
+        assertTrue("the Bridge connects again only when it has given up the stream before", first.ended())
+        second.hello().startCall("memory", "read", "c-2")
+        assertEquals("the machine stays the same caller", id, memory.next().request.callerId)
+
+        assertEquals(Pairings.Outcome.DONE, pairings.revoke(id))
+        assertEquals("revoked", Agent(GUEST_UID).identify(7))
+    }
+
+    @Test
+    fun aMachineThatDoesNotKnowTheSecretGetsNoAnswer() {
+        Agent(GUEST_UID).present(7, "vm")
+        allow("memory")
+        assertEquals("the key alone is not enough", null, Agent(GUEST_UID).identify(7, proves = 8))
+        val agent = Agent(GUEST_UID)
+        agent.send("identify", """{"key":"${Proof.keyId(sha256(secret(7)))}","nonce":"short"}""")
+        assertTrue(agent.ended())
+        assertEquals("another app cannot use the access of the machine", "invalid", Agent(10_128).identify(7))
+        assertEquals(0L, harness.telemetry.counter("connected"))
+    }
+
+    @Test
+    fun aSleepingMachineIsOfflineAndTheSameOneComesBack() {
+        gate = AgentGate(harness.core, RuntimeConfig(guestSilenceMillis = 300), harness.telemetry, pairings)
+        Agent(GUEST_UID).present(7, "vm")
+        val id = allow("memory")
+        val machine = Agent(GUEST_UID)
+        assertEquals("allowed", machine.identify(7))
+        machine.hello()
+        repeat(5) {
+            Thread.sleep(100)
+            machine.send("ping", "{}")
+            machine.expect("pong")
+        }
+        assertEquals(1, pairings.streams(id))
+        machine.startCall("memory", "watch", "sub")
+        memory.next().subscribe("s1")
+        machine.expect("response")
+
+        // Nothing is sent from here on, as when the processors of the machine stand still.
+        assertEquals("the Service is told to stop", "s1", memory.cancels.poll(3, TimeUnit.SECONDS)!!.subscriptionId)
+        eventually("it is offline") { pairings.streams(id) == 0 }
+        val awake = Agent(GUEST_UID)
+        assertEquals("allowed", awake.identify(7))
+        assertEquals(listOf("memory"), awake.hello().services())
+    }
+
+    @Test
+    fun bothLanguagesProveTheSame() {
+        val fixture = BoundedJson.parseObject(File("../contract/wire/fixtures/proof.json").readBytes())
+        fun field(name: String) = fixture.string(name)!!
+        val digest = sha256(field("secret"))
+        assertEquals(field("key"), Proof.keyId(digest))
+        assertEquals(field("runtimeProof"), Proof.ofRuntime(digest, field("clientNonce"), field("runtimeNonce")))
+        assertEquals(field("clientProof"), Proof.ofClient(digest, field("clientNonce"), field("runtimeNonce")))
     }
 
     @Test

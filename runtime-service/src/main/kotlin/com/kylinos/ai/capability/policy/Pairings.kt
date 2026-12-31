@@ -30,6 +30,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
+/** Stands for a virtual machine where an agent has the UID of its app. No app has it. */
+internal const val GUEST_UID = -1
+
 /**
  * Access of other apps and of agents that run in them, which have neither the signature nor a permission.
  *
@@ -37,6 +40,9 @@ import kotlinx.serialization.json.put
  * code. The user compares the code on both sides, selects Services and decides. The grant belongs to
  * the secret and to the UID that presented it, so a copied secret is useless in another app. The name
  * is what the agent calls itself and decides nothing.
+ *
+ * A virtual machine is one agent, with [GUEST_UID] in place of the UID. After its first request it does not send
+ * the secret again. Both sides prove that they know the digest instead, see [Proof].
  *
  * An app that connects over Binder needs no secret and no code, because the system vouches for its package
  * and certificate. Its request leads to the same grant that the user can also give to a trusted app.
@@ -85,7 +91,7 @@ internal class Pairings(
     private class Request(val agent: Agent, val code: String, val expires: Long)
 
     /** Wire values of `pairResult`. */
-    enum class Status { ALLOWED, PENDING, DENIED, EXPIRED, REVOKED, INVALID, BUSY }
+    enum class Status { ALLOWED, PENDING, DENIED, EXPIRED, REVOKED, INVALID, BUSY, UNKNOWN }
 
     class Reply(val status: Status, val code: String? = null, val caller: Caller? = null)
 
@@ -170,16 +176,26 @@ internal class Pairings(
     private fun newId() = "${ContractNames.AGENT_CALLER_PREFIX}${UUID.randomUUID()}"
 
     /** [renew] asks again after a request or a grant ended. Without it the agent only learns how it ended. */
+    fun present(uid: Int, secret: String, name: String, renew: Boolean, checkOnly: Boolean = false, stream: Closeable): Reply =
+        if (SECRET.matches(secret)) presentDigest(uid, sha256(secret), name, renew, checkOnly, stream) else Reply(Status.INVALID)
+
+    /** The digest that [keyId] names, or null when nothing is known about it. Says nothing about whether it is allowed. */
     @Synchronized
-    fun present(uid: Int, secret: String, name: String, renew: Boolean, checkOnly: Boolean = false, stream: Closeable): Reply {
-        if (!SECRET.matches(secret)) return Reply(Status.INVALID)
+    fun digestOf(keyId: String): String? {
+        expire()
+        val known = (grants.values + revoked.values).mapNotNull { it.digest } + requests.keys + closed.keys
+        return known.find { SECRET.matches(it) && Proof.keyId(it) == keyId }
+    }
+
+    /** Like [present], for a peer that has proved that it knows the secret behind [digest]. */
+    @Synchronized
+    fun presentDigest(uid: Int, digest: String, name: String, renew: Boolean, checkOnly: Boolean = false, stream: Closeable): Reply {
         expire()
         val owner = resolve(uid)
         if (owner != null) {
             val trusted = trustedApp(owner)
             if (trusted != null) return if (trusted.id in grants) connect(trusted, stream, uid, owner) else Reply(Status.REVOKED)
         }
-        val digest = sha256(secret)
         val pairing = Pairing(digest, owner)
         val grant = pairing.active
         val prior = pairing.prior
@@ -265,6 +281,8 @@ internal class Pairings(
     }
 
     private fun connect(grant: Agent, stream: Closeable, uid: Int, owner: AppIdentity?, kind: Caller.Kind = Caller.Kind.AGENT): Reply {
+        // A machine has one Bridge. When that connects again it has given up the stream before, even if it still looks alive here.
+        if (grant.uid == GUEST_UID) streams.remove(grant.id)?.forEach(Closeable::close)
         val own = streams[grant.id].orEmpty()
         if (own.size >= MAX_STREAMS_PER_AGENT || streams.values.sumOf { it.size } >= MAX_STREAMS) return Reply(Status.BUSY)
         streams.getOrPut(grant.id, ::mutableSetOf).add(stream)

@@ -3,12 +3,15 @@ package com.kylinos.ai.capability.contract
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
 
 /**
  * Bounded JSON helpers. Input from another process is parsed only through this object, which is
@@ -48,6 +51,22 @@ object BoundedJson {
         maxBytes: Int = ContractLimits.MAX_MESSAGE_BYTES,
         maxDepth: Int = ContractLimits.MAX_JSON_DEPTH,
     ): JsonObject = parse(bytes, maxBytes, maxDepth) as? JsonObject ?: throw MalformedJsonException("expected a JSON object")
+
+    /**
+     * For content that is only passed on. It is checked as strictly as by [parse], but keeps its text instead of being
+     * taken apart and written again, which is most of the work of a large call. What the quick check refuses is left
+     * to [parse], which mends it or says what is wrong.
+     */
+    @OptIn(ExperimentalSerializationApi::class)
+    fun raw(
+        bytes: ByteArray,
+        maxBytes: Int = ContractLimits.MAX_MESSAGE_BYTES,
+        maxDepth: Int = ContractLimits.MAX_JSON_DEPTH,
+    ): JsonElement {
+        if (bytes.size > maxBytes || !JsonText(bytes, maxDepth).isValid()) return parse(bytes, maxBytes, maxDepth)
+        val text = bytes.toString(Charsets.UTF_8)
+        return if (text == "null") JsonNull else JsonUnquotedLiteral(text)
+    }
 
     fun depth(element: JsonElement): Int = when (element) {
         is JsonObject -> 1 + (element.values.maxOfOrNull(::depth) ?: 0)

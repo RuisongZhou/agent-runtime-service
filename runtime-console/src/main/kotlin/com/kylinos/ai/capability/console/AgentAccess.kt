@@ -20,6 +20,9 @@ internal data class ServiceChoice(
     val certificate: String? = null,
 )
 
+/** The Runtime reports it for a virtual machine, which has no UID on the host. */
+internal const val GUEST_UID = -1
+
 internal data class Choice(val id: String, val name: String, val detail: String)
 
 /** Names are what agents call themselves. Only the code tells the user which one is asking. */
@@ -94,7 +97,7 @@ internal data class AgentAccess(
             if (!offersAgents(decision)) return emptyList()
             return agents.map { agent ->
                 val owner = trusted[agent.id] ?: paired[agent.id]
-                val source = owner?.packageName ?: "UID ${agent.uid}"
+                val source = owner?.packageName ?: if (agent.uid == GUEST_UID) "虚拟机" else "UID ${agent.uid}"
                 val warning = if (agent.id in unverified) "（当前安装身份不符或无法核实）" else ""
                 Choice(agent.id, label(agent.id), source + warning)
             }.sortedBy { it.id }

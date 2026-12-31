@@ -1,18 +1,12 @@
 package com.kylinos.ai.capability.devicetests
 
-import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
-import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
-import com.kylinos.ai.capability.api.IGuestChannels
 import com.kylinos.ai.capability.contract.BoundedJson
-import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.FrameReader
 import com.kylinos.ai.capability.contract.Frames
@@ -25,7 +19,6 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -33,7 +26,8 @@ import org.junit.Test
 
 /**
  * Design §16 on a device with the Android Virtualization Framework. Starts a Microdroid machine that
- * runs the Guest Bridge and connects it to the Runtime over the vsock AVF provides.
+ * runs the Guest Bridge, which dials the host over vsock. An app may not listen there, so `host-gateway`
+ * stands in for the component that hosts machines. It has to run as root before the test, see CONTRIBUTING.md.
  *
  * Skipped with the missing conditions when the device cannot run virtual machines. The AVF classes are
  * system API, so they are used by reflection.
@@ -51,12 +45,13 @@ class AvfTest {
         if (Device.shell("ls /dev/kvm") != "/dev/kvm") add("no /dev/kvm, so no hardware virtualization for guests")
         if (runCatching { Class.forName("android.system.virtualmachine.VirtualMachineManager") }.isFailure) add("no android.system.virtualmachine API")
         if (!File(context.applicationInfo.nativeLibraryDir, "libavf_payload.so").exists() && !hasPackagedPayload()) add("the test APK was built without the payload")
+        if (Device.shell("pidof host-gateway").isEmpty()) add("no host-gateway for the Bridge to connect to")
     }
 
     private fun hasPackagedPayload() =
         java.util.zip.ZipFile(context.applicationInfo.sourceDir).use { it.getEntry("lib/arm64-v8a/libavf_payload.so") != null }
 
-    /** Not required by AVF, whose connections arrive as open descriptors. Decides who may listen on a vsock. */
+    /** Not required here. Tells whether an app could listen for machines itself. */
     private fun vsockFromAnApp(): String = try {
         Os.close(Os.socket(OsConstants.AF_VSOCK, OsConstants.SOCK_STREAM, 0))
         "an app may create vsock sockets"
@@ -73,50 +68,40 @@ class AvfTest {
             context.checkSelfPermission("android.permission.MANAGE_VIRTUAL_MACHINE") == PackageManager.PERMISSION_GRANTED,
         )
 
-        val channels = guestChannels()
         val machine = Machine(context)
         try {
             machine.start()
-            channels.attach(GUEST, machine.connect(BRIDGE_PORT))
-            Harness(machine.connect(HARNESS_PORT)).use { harness ->
+            val guest = Harness(machine.connect(HARNESS_PORT)).use { harness ->
                 val echo = harness.call("echo", """{"text":"你好"}""")
                 assertOk(echo)
-                assertEquals("guest:$GUEST", echo.field("callerId"))
                 assertOk(harness.call("session.open", session = "A"))
                 assertAnswer("error RESOURCE_BUSY not_started", harness.call("session.act", session = "B", service = "beta"))
+                echo.field("callerId").removePrefix("guest:")
             }
+            // The context ID the kernel of the host reported, not a name the machine chose.
+            assertTrue(guest, guest.matches(Regex("cid-\\d+")))
 
-            // The Bridge accepts the next connection after losing one.
-            channels.attach(GUEST, machine.connect(BRIDGE_PORT))
-            eventually("the Bridge is connected again") { Harness(machine.connect(HARNESS_PORT)).use { it.call("echo").summary() == "ok" } }
+            // The Runtime keeps two streams per guest. These two push out the stream of the machine, and
+            // only a Bridge that dials again by itself can push out the first of them.
+            TestGuest(guest).use { first ->
+                TestGuest(guest).use { first.notice("ended", seconds = 30) }
+            }
+            eventually("calls pass over the new connection") { Harness(machine.connect(HARNESS_PORT)).use { it.call("echo").summary() == "ok" } }
 
             observeDiagnostics { future ->
                 val reader = future.get(5, TimeUnit.SECONDS)
                 fun guests() = json(checkNotNull(reader.getSnapshot(1))).getValue("guests").jsonArray
-                assertTrue(guests().any { it.jsonObject.text("id") == GUEST })
+                assertTrue(guests().any { it.jsonObject.text("id") == guest })
                 machine.stop()
                 eventually("the Runtime noticed that the machine stopped") { guests().isEmpty() }
             }
-            TestGuest(GUEST).use {
+            TestGuest(guest).use {
                 assertAnswer("error RESOURCE_BUSY not_started", it.call("beta", "session.act", session = "B"))
                 assertOk(it.call("alpha", "session.act", session = "A"))
             }
         } finally {
             machine.delete()
         }
-    }
-
-    private fun guestChannels(): IGuestChannels {
-        val channels = CompletableFuture<IGuestChannels>()
-        val connection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName, service: IBinder) {
-                channels.complete(IGuestChannels.Stub.asInterface(service))
-            }
-
-            override fun onServiceDisconnected(name: ComponentName) = Unit
-        }
-        context.bindService(Intent(ContractNames.ACTION_GUEST_CHANNELS).setPackage(RUNTIME), connection, Context.BIND_AUTO_CREATE)
-        return channels.get(10, TimeUnit.SECONDS)
     }
 
     /** Sends calls to the stand-in for the Harness inside the machine. */
@@ -198,8 +183,6 @@ class AvfTest {
     private companion object {
         const val API = "android.system.virtualmachine"
         const val NAME = "agent-runtime-test"
-        const val GUEST = "avf-test"
-        const val BRIDGE_PORT = 7100L
         const val HARNESS_PORT = 7200L
     }
 }

@@ -3,6 +3,8 @@ package com.kylinos.ai.capability.android
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.os.ParcelFileDescriptor
+import android.os.ParcelFileDescriptor.AutoCloseInputStream
+import android.os.ParcelFileDescriptor.AutoCloseOutputStream
 import android.os.Process
 import android.system.ErrnoException
 import android.system.Os
@@ -17,16 +19,18 @@ import com.kylinos.ai.capability.contract.FrameReader
 import com.kylinos.ai.capability.contract.Frames
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.observe.Telemetry
+import com.kylinos.ai.capability.policy.GUEST_UID
 import com.kylinos.ai.capability.policy.Pairings
 import java.io.Closeable
 import java.io.FileDescriptor
 import java.io.IOException
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Accepts connected guest streams from host components that manage virtual machines. The Runtime
- * neither starts nor stops a machine. It only notices when a stream opens or ends.
+ * Accepts streams of virtual machines, from the network between them and the host or from host components
+ * that manage them. The Runtime neither starts nor stops a machine. It only notices when a stream opens or ends.
  */
 class GuestEndpoint internal constructor(
     private val core: RuntimeCore,
@@ -44,8 +48,8 @@ class GuestEndpoint internal constructor(
     override fun attach(guestId: String?, channel: ParcelFileDescriptor?) {
         requireNotNull(channel) { "channel is required" }
         require(guestId != null && EnvelopeCodec.isValidId(guestId)) { "guestId is invalid" }
-        val input = ParcelFileDescriptor.AutoCloseInputStream(channel)
-        val output = ParcelFileDescriptor.AutoCloseOutputStream(channel)
+        val input = AutoCloseInputStream(channel)
+        val output = AutoCloseOutputStream(channel)
         val stream = closing(channel.fileDescriptor, channel)
         start("guest-$guestId", stream) { serve(guestId, FrameReader(input.buffered()), output, stream) }
     }
@@ -76,6 +80,16 @@ class GuestEndpoint internal constructor(
         }, "guest-listener").apply { isDaemon = true }.start()
         telemetry.event("guest_endpoint_ready", "socket" to name)
     }
+
+    /**
+     * For machines with a network. Their Bridge connects by itself, and the user has to allow each machine. Any app
+     * can reach the port as well, so only streams from the network of the machines get to the point where they say
+     * who they are.
+     */
+    fun listen(address: InetSocketAddress) = GuestPort(address, telemetry) { channel ->
+        val stream = closing(channel.fileDescriptor, channel)
+        agents.accept(GUEST_UID, AutoCloseInputStream(channel), AutoCloseOutputStream(channel), stream)
+    }.start()
 
     private fun accept(socket: LocalSocket) {
         val uid = socket.peerCredentials.uid

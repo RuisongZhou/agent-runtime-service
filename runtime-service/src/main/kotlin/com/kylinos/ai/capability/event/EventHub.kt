@@ -242,7 +242,7 @@ class EventHub(
         if (event.encoding != ContractNames.ENCODING_JSON) return null
         if (event.cursor.orEmpty().length > ContractLimits.MAX_CURSOR_LENGTH) return null
         val content = try {
-            if (data.isEmpty()) JsonNull else BoundedJson.parse(data, ContractLimits.MAX_EVENT_BYTES)
+            if (data.isEmpty()) JsonNull else BoundedJson.raw(data, ContractLimits.MAX_EVENT_BYTES)
         } catch (e: MalformedJsonException) {
             return null
         }

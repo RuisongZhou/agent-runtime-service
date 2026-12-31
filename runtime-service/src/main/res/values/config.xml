@@ -12,6 +12,11 @@
          not run, and agents cannot tell the difference yet. Release builds leave it off. -->
     <bool name="guest_gateway_socket">false</bool>
 
+    <!-- Where the Guest Bridge of a virtual machine connects over TCP: the address of the host on the network
+         that AVF sets up for machines, and a port. A machine can do nothing before the user allows it. Empty
+         turns it off. -->
+    <string name="guest_address" translatable="false">11.99.3.2:7100</string>
+
     <!-- Whether apps with another signature can ask the user for access over Binder. Nothing is allowed
          before the user decides. Binder tells the app and the Runtime who the other side is. -->
     <bool name="app_access">true</bool>

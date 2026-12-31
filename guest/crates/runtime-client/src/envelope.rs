@@ -5,9 +5,12 @@ use serde_json::{Map, Value, json};
 pub const PROTOCOL_VERSION: &str = "1";
 
 pub mod code {
+    /// The user has not decided yet whether this machine may use the Runtime.
+    pub const ACCESS_PENDING: &str = "ACCESS_PENDING";
     pub const CONNECTION_LOST: &str = "CONNECTION_LOST";
     pub const DEADLINE_EXCEEDED: &str = "DEADLINE_EXCEEDED";
     pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
+    pub const PERMISSION_DENIED: &str = "PERMISSION_DENIED";
     pub const RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
     /// The other side only speaks versions this one does not know yet.
     pub const RUNTIME_OUTDATED: &str = "RUNTIME_OUTDATED";

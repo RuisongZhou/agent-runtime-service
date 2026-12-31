@@ -9,5 +9,7 @@ description = "Runtime Client SDK for Linux guests"
 workspace = true
 
 [dependencies]
+hmac.workspace = true
 libc.workspace = true
 serde_json.workspace = true
+sha2.workspace = true

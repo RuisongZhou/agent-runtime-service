@@ -388,7 +388,7 @@ impl Gate {
             State::Answered(Access::Expired) => {
                 format!("接入申请没有及时处理，已经失效。再次调用 {TOOL} 会重新申请并得到新的配对码。")
             }
-            State::Answered(Access::Invalid) => format!(
+            State::Answered(Access::Invalid | Access::Unknown) => format!(
                 "Runtime 不接受这里的口令，它可能是从另一个应用复制来的。请用户删除口令文件 {file}，再调用 {TOOL} 重新申请。"
             ),
             State::Answered(Access::Busy) => "Runtime 收到的申请或连接太多，暂时不能接入，稍后会自动重试。".to_owned(),

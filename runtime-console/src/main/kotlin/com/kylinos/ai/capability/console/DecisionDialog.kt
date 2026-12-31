@@ -134,12 +134,16 @@ internal class DecisionDialog(
             app.packageName + "\n签名证书 SHA-256\n" + app.fingerprint + "\n该应用内的任何程序都能免配对使用以下服务。\n" + services
         }
         Decision.Kind.REMOVE -> "$label\n将断开连接，删除这项受信记录和授权。原配对授权不会恢复，之后需重新配对。"
-        Decision.Kind.ALLOW -> listOf(
-            "请先确认配对码与智能体里显示的一致，不一致就不要允许。",
-            "自报名称  $label",
-            "来源应用  ${access.requests.find { it.id == open.decision.id }?.let { page.sourceApp(it.uid, detailed = true) } ?: "未知"}",
-            "名称由对方填写，来源应用由系统识别，都仅供参考。",
-        ).joinToString("\n")
+        Decision.Kind.ALLOW -> {
+            val uid = access.requests.find { it.id == open.decision.id }?.uid
+            val guest = uid == GUEST_UID
+            listOf(
+                "请先确认配对码与${if (guest) "虚拟机" else "智能体"}里显示的一致，不一致就不要允许。",
+                "自报名称  $label",
+                if (uid == null) "来源应用  未知" else page.source(uid, detailed = true),
+                if (guest) "名称由对方填写，仅供参考。允许后，这台虚拟机里的所有程序都能使用所选服务。" else "名称由对方填写，来源应用由系统识别，都仅供参考。",
+            ).joinToString("\n")
+        }
         Decision.Kind.CHANGE -> "取消勾选的服务会立即停止提供。"
         Decision.Kind.REVOKE -> "它会立即失去所有服务，正在执行的调用可以完成。" +
             if (access.revoked != null) "以后可以在「智能体接入」里点「恢复接入」，恢复原来勾选的服务。"

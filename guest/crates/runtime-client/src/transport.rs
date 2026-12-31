@@ -6,7 +6,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::str::FromStr;
@@ -49,8 +49,12 @@ impl Read for Stream {
 }
 
 impl Write for Stream {
+    /// A peer that left is an error here. A plain write would raise SIGPIPE, which ends a process that
+    /// loads this crate as a library and keeps the default action.
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.0.write(buffer)
+        // SAFETY: `buffer` is valid for reads of its length.
+        let written = unsafe { libc::send(self.0.as_raw_fd(), buffer.as_ptr().cast(), buffer.len(), libc::MSG_NOSIGNAL) };
+        usize::try_from(written).map_err(|_| io::Error::last_os_error())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -91,13 +95,18 @@ pub enum Endpoint {
     Unix(String),
     /// `unix-abstract:name`, Linux only.
     UnixAbstract(String),
-    /// `tcp:host:port`
+    /// `tcp:host:port`. The host [`GATEWAY`] is the default gateway, where a virtual machine finds its host.
     Tcp(String),
     /// `vsock:cid:port`, where cid may be `any` for listeners. Linux only.
     Vsock { cid: u32, port: u32 },
 }
 
 const VMADDR_CID_ANY: u32 = u32::MAX;
+
+pub const GATEWAY: &str = "gateway";
+
+/// A host on the local network answers at once. The default of the system is minutes.
+const TCP_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl FromStr for Endpoint {
     type Err = String;
@@ -150,7 +159,7 @@ impl Endpoint {
             Self::Unix(path) => UnixStream::connect(path).map(Stream::from_fd),
             Self::UnixAbstract(name) => linux::connect_abstract(name),
             Self::Tcp(address) => {
-                let stream = TcpStream::connect(address)?;
+                let stream = connect_tcp(address)?;
                 stream.set_nodelay(true)?;
                 Ok(Stream::from_fd(stream))
             }
@@ -172,6 +181,47 @@ impl Endpoint {
             Self::Vsock { cid, port } => linux::listen_vsock(*cid, *port).map(Listener::Vsock),
         }
     }
+}
+
+fn connect_tcp(address: &str) -> io::Result<TcpStream> {
+    // Looked up for every attempt, because the network of a machine can come up later or change.
+    let addresses = match address.strip_prefix(GATEWAY).and_then(|rest| rest.strip_prefix(':')) {
+        Some(port) => {
+            let port = port
+                .parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?;
+            vec![SocketAddr::from((default_gateway()?, port))]
+        }
+        None => address.to_socket_addrs()?.collect(),
+    };
+    let mut result = Err(io::Error::new(io::ErrorKind::NotFound, "the host has no address"));
+    for address in addresses {
+        result = TcpStream::connect_timeout(&address, TCP_TIMEOUT);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+fn default_gateway() -> io::Result<Ipv4Addr> {
+    gateway_in(&std::fs::read_to_string("/proc/net/route")?)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NetworkUnreachable, "there is no default gateway yet"))
+}
+
+/// The gateway with the lowest metric in a table like `/proc/net/route`.
+fn gateway_in(routes: &str) -> Option<Ipv4Addr> {
+    const RTF_GATEWAY: u32 = 2;
+    let default = |line: &str| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let hex = |index: usize| u32::from_str_radix(fields.get(index)?, 16).ok();
+        let (destination, gateway, flags, mask) = (hex(1)?, hex(2)?, hex(3)?, hex(7)?);
+        let metric: u32 = fields[6].parse().ok()?;
+        // The kernel prints addresses as numbers of the machine, whose bytes are in network order.
+        (destination == 0 && mask == 0 && flags & RTF_GATEWAY != 0).then(|| (metric, Ipv4Addr::from(gateway.to_ne_bytes())))
+    };
+    let best = routes.lines().skip(1).filter_map(default).min_by_key(|(metric, _)| *metric);
+    best.map(|(_, gateway)| gateway)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -200,8 +250,8 @@ impl Listener {
     }
 }
 
-/// Source of connections to the Runtime. Which side dials depends on the transport: with AVF the
-/// host connects to a port the guest listens on.
+/// Source of connections to the Runtime. The guest dials the host through an [`Endpoint`]. Where the
+/// host cannot listen, a [`Listener`] waits for it to dial instead.
 pub trait Link: Send {
     /// Blocks until a new stream is available.
     fn open(&mut self) -> io::Result<Stream>;
@@ -332,11 +382,24 @@ mod tests {
     }
 
     #[test]
+    fn the_default_gateway_is_read_from_the_routes() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            eth0\t0003630B\t00000000\t0001\t0\t0\t0\tF0FFFFFF\t0\t0\t0\n\
+            wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+            eth0\t00000000\t0203630B\t0003\t0\t0\t202\t00000000\t0\t0\t0\n";
+        assert_eq!(gateway_in(table), Some(Ipv4Addr::new(11, 99, 3, 2)));
+        let without: String = table.lines().take(2).map(|line| format!("{line}\n")).collect();
+        assert_eq!(gateway_in(&without), None);
+        assert_eq!(gateway_in(""), None);
+    }
+
+    #[test]
     fn endpoints_have_one_textual_form() {
         for text in [
             "unix:/run/a.sock",
             "unix-abstract:name",
             "tcp:127.0.0.1:80",
+            "tcp:gateway:7100",
             "vsock:2:7100",
             "vsock:any:7100",
         ] {

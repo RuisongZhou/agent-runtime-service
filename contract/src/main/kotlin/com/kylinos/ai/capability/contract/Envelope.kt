@@ -203,7 +203,7 @@ object EnvelopeCodec {
                     encoding = payload.string("encoding") ?: fail("payload.encoding is missing"),
                     data = payload["data"]?.also {
                         if (BoundedJson.depth(it) > ContractLimits.MAX_JSON_DEPTH) fail("payload.data is nested too deeply")
-                    } ?: fail("payload.data is missing"),
+                    } ?: fail("payload.data is missing, not valid JSON or nested too deeply"),
                 ),
             )
         }

@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
 import android.util.Log
+import androidx.test.platform.app.InstrumentationRegistry
 import com.kylinos.ai.capability.api.IAgentAccess
 import com.kylinos.ai.capability.contract.BoundedJson
 import com.kylinos.ai.capability.contract.ContractNames
@@ -33,6 +34,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 internal fun manage(block: (IAgentAccess) -> Unit) {
@@ -301,6 +303,22 @@ class AgentAccessTest {
                     Device.forgetRevoked(current)
                 }
             }
+        }
+    }
+}
+
+/** Stands in for the user when scripts/guest_tests.py connects a virtual machine over TCP. Skipped in other runs. */
+class MachineAccess {
+    @Test
+    fun allowTheMachineWithThisCode() {
+        val code = InstrumentationRegistry.getArguments().getString("machineCode")
+        assumeTrue("only for scripts/guest_tests.py", code != null)
+        manage { access ->
+            val snapshot = json(access.snapshot)
+            val request = snapshot.getValue("requests").jsonArray.map { it.jsonObject }.single { it.text("code") == code }
+            assertEquals("a virtual machine", "-1", request.getValue("uid").toString())
+            val services = snapshot.getValue("services").jsonArray.map { it.jsonObject.text("id") }
+            assertEquals("done", access.editAgent(access.revision(), "allow", request.text("id"), code, -1, "", services.toTypedArray()))
         }
     }
 }
