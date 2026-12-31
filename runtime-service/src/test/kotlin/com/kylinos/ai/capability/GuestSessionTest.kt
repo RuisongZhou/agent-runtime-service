@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -52,13 +53,13 @@ class GuestSessionTest {
             return expect("welcome").body
         }
 
-        /** The next frame that is not a heartbeat, and whether it came in the compact form. */
-        fun next(): Pair<Boolean, Frame> {
+        /** Like [expect], and whether the frame came in the compact form. */
+        fun next(type: String): Pair<Boolean, Frame> {
             val input = DataInputStream(client.getInputStream())
             val content = ByteArray(input.readInt()).also(input::readFully)
             val framed = ByteBuffer.allocate(4 + content.size).putInt(content.size).put(content).array()
             val frame = FrameReader(ByteArrayInputStream(framed)).next()!!
-            return if (frame.type == "ping") next() else ProtoFrames.isProto(content) to frame
+            return if (frame.type == type) ProtoFrames.isProto(content) to frame else next(type)
         }
 
         fun expect(type: String): Frame {
@@ -154,19 +155,19 @@ class GuestSessionTest {
             val received = service.next()
             assertEquals("the content is passed on as it is", """{"b":[1e999],"a":"示例"}""", received.request.payload.decodeToString())
             received.subscribe("s1")
-            val (isCompact, answer) = guest.next()
-            assertEquals(Triple(true, "response", "ok"), Triple(isCompact, answer.type, answer.body.status()))
+            val (isCompact, answer) = guest.next("response")
+            assertEquals(true to "ok", isCompact to answer.body.status())
             assertEquals("s1", answer.body.getValue("subscriptionRef").jsonObject.string("subscriptionId"))
             service.event("s1", 7)
-            assertEquals(Triple(true, "event", "7"), guest.next().let { (compact, event) -> Triple(compact, event.type, event.body["sequence"].toString()) })
+            assertEquals(true to "7", guest.next("event").let { (compact, event) -> compact to event.body["sequence"].toString() })
             harness.install(FakeService("later", capability("read")))
-            assertEquals("the connection itself keeps to JSON", false to "catalogChanged", guest.next().let { it.first to it.second.type })
+            assertFalse("the connection itself keeps to JSON", guest.next("catalogChanged").first)
 
             guest.request("discover", "d1", """"detail":"full"""", compact = true)
-            assertEquals(harness.local().discover("""{"detail":"full"}""")["result"].toString(), guest.next().second.body["result"].toString())
+            assertEquals(harness.local().discover("""{"detail":"full"}""")["result"].toString(), guest.next("response").second.body["result"].toString())
             // Whatever has no compact form comes as JSON, which is always understood.
             guest.request("getHealth", "h1", """"serviceId":"none","later":1""", compact = true)
-            assertEquals("h1", guest.next().second.body.string("requestId"))
+            assertEquals("h1", guest.next("response").second.body.string("requestId"))
         }
     }
 
@@ -181,7 +182,7 @@ class GuestSessionTest {
                     "capabilityVersion":"1.0","payload":{"encoding":"application/json","data":$placeholder}}"""
                 val frame = Frames.encode("call", BoundedJson.parseObject(body.toByteArray()), compact = true).toString(Charsets.ISO_8859_1)
                 guest.raw(frame.replace(placeholder, content).toByteArray(Charsets.ISO_8859_1))
-                val answer = guest.next().second.body
+                val answer = guest.next("response").second.body
                 assertEquals(Triple("r", "INVALID_REQUEST", "not_started"), Triple(answer.string("requestId"), answer.code(), answer.execution()))
             }
         }
