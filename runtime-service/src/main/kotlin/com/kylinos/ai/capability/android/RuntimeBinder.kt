@@ -47,6 +47,8 @@ abstract class RuntimeBinder(private val core: RuntimeCore) : IRuntime.Stub() {
         } catch (e: MalformedJsonException) {
             return refused(ErrorCodes.INVALID_REQUEST, e.message!!)
         }
+        // Before the admission, because the user should not decide about an app that cannot connect anyway.
+        core.protocolProblem(parsed)?.let { return refused(it.code, it.message) }
         val uid = Binder.getCallingUid()
         val admission = when (val answer = admit(uid, parsed)) {
             is Admission.Refused -> return refused(answer.code, answer.message)

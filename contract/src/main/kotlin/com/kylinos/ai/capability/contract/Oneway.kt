@@ -4,6 +4,7 @@ import android.os.IInterface
 import android.os.RemoteException
 
 /** What became of a oneway transaction. Nothing arrives unless it is [SENT]. */
+@InternalCapabilityApi
 enum class Delivery { SENT, BUSY, GONE }
 
 /**
@@ -11,6 +12,7 @@ enum class Delivery { SENT, BUSY, GONE }
  * DeadObjectException as for an ended process, at least for small messages, so the exception alone
  * does not tell whether trying again makes sense.
  */
+@InternalCapabilityApi
 inline fun sendOneway(target: IInterface, send: () -> Unit): Delivery = try {
     send()
     Delivery.SENT

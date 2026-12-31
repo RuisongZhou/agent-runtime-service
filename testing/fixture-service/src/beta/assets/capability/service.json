@@ -1,8 +1,6 @@
 {
-    "descriptorVersion": "1.0",
     "serviceId": "fixture.beta",
     "serviceVersion": "1.0.0",
-    "spiVersion": "2.0",
     "name": "Fixture fixture.beta",
     "description": "Test Service without business meaning",
     "capabilities": [
@@ -219,6 +217,18 @@
             "cancellable": false,
             "interaction": "none",
             "exclusiveResource": "system.audio"
+        },
+        {
+            "id": "relay",
+            "version": "1.0",
+            "name": "Relay",
+            "encoding": "application/json",
+            "inputSchema": "schemas/any.json",
+            "mode": "unary",
+            "session": "none",
+            "retryPolicy": "unsafe",
+            "cancellable": true,
+            "interaction": "none"
         }
     ]
 }

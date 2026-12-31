@@ -16,6 +16,7 @@ import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.ErrorCodes
 import com.kylinos.ai.capability.contract.JobReference
 import com.kylinos.ai.capability.contract.Operation
+import com.kylinos.ai.capability.contract.ParentCall
 import com.kylinos.ai.capability.contract.Payload
 import com.kylinos.ai.capability.contract.RequestBody
 import com.kylinos.ai.capability.contract.RuntimeRequest
@@ -39,6 +40,12 @@ import kotlinx.serialization.json.JsonObject
 /** Context of an Agent. Local callers without an Agent session use the default. */
 data class CallContext(val sessionId: String? = null, val projectId: String? = null)
 
+/** [left] until the parent call ends, less a tenth of it and half a second at most, which stay for its answer. */
+internal fun timeWithin(left: Duration, wanted: Duration?): Duration {
+    val usable = left - minOf(left.dividedBy(10), Duration.ofMillis(500))
+    return if (wanted != null && wanted < usable) wanted else usable
+}
+
 /** A request under way. [result] always completes, at the latest shortly after the deadline. */
 class PendingCall(val requestId: String, val result: CompletableFuture<RuntimeResponse>)
 
@@ -50,6 +57,10 @@ interface SubscriptionListener {
 
 /**
  * Connection to the RuntimeService for apps on the Android host.
+ *
+ * Requests can be made at once. While the client connects they wait within their own timeout, and are then sent
+ * in the order they were made. They fail at once with "not started" when the Runtime refuses this app, or while the
+ * user has not decided yet.
  *
  * Reconnects by itself, but never repeats a request: a call that lost its connection completes as
  * unknown, and the caller decides according to the retry policy of the capability.
@@ -77,16 +88,26 @@ class RuntimeClient(
 
         /**
          * The Runtime is missing or refuses this caller, for example because the user refused or withdrew the
-         * access. There is no further attempt before [requestAccess].
+         * access. There is no further attempt before [requestAccess]. A [ConnectionRefusedException] with the code
+         * RUNTIME_OUTDATED asks for an update of the Runtime. The client connects by itself after that.
          */
         fun onRefused(error: Exception) {}
     }
 
     private class Waiting(
-        val future: CompletableFuture<RuntimeResponse>,
-        val connection: RuntimeConnection,
+        val requestId: String,
+        val operation: Operation,
+        /** The request for a protocol version, which is only known once there is a connection. */
+        val encode: (protocolVersion: String) -> ByteArray,
         val onProgress: ((JsonObject) -> Unit)?,
     ) {
+        val future = CompletableFuture<RuntimeResponse>()
+
+        /** Null until the request was sent. */
+        @Volatile
+        var connection: RuntimeConnection? = null
+
+        @Volatile
         var timer: ScheduledFuture<*>? = null
     }
 
@@ -96,6 +117,15 @@ class RuntimeClient(
     private val eventThread = Executors.newSingleThreadExecutor { Thread(it, "runtime-client-events").apply { isDaemon = true } }
 
     private val waiting = ConcurrentHashMap<String, Waiting>()
+
+    /** Requests made before there is a connection, oldest first. Also guards changes of [connection] and [obstacle]. */
+    private val unsent = LinkedHashSet<Waiting>()
+
+    /** Why there will be no connection soon, as error code and message. Null while the client connects. */
+    private var obstacle: Pair<String, String>? = null
+        // Once the client is closed, this stays.
+        set(value) { if (value != null || !closed) field = value }
+
     private val subscriptions = HashMap<StreamKey, SubscriptionListener>()
 
     /** Events and end notices that overtook the response carrying the subscription ID. */
@@ -153,6 +183,7 @@ class RuntimeClient(
     fun requestAccess() = connector.execute {
         if (closed || connection != null || pending) return@execute
         if (ready.isCompletedExceptionally) ready = CompletableFuture()
+        synchronized(unsent) { obstacle = null }
         renew = true
         val target = runtime
         if (target != null) open(target) else {
@@ -199,6 +230,39 @@ class RuntimeClient(
         return send(Operation.CALL, body, context, timeout, onProgress)
     }
 
+    /**
+     * Calls another Service in order to answer [parent], the call that this Service is working on.
+     *
+     * The new call belongs to the same session and project. It ends early enough to leave some time for the answer
+     * to [parent], and is cancelled together with it. [timeout] can only make it shorter. Use the other function for
+     * work that goes on after [parent] was answered, such as a job.
+     */
+    fun call(
+        parent: ParentCall,
+        serviceId: String,
+        capabilityId: String,
+        version: String,
+        payload: JsonElement,
+        timeout: Duration? = null,
+        idempotencyKey: String? = null,
+        onProgress: ((JsonObject) -> Unit)? = null,
+    ): PendingCall {
+        val limit = timeWithin(Duration.between(Instant.now(), parent.deadline), timeout)
+        if (parent.isCancelled) return refuse(ErrorCodes.CANCELLED, "the call it belongs to is cancelled")
+        if (limit <= Duration.ZERO) return refuse(ErrorCodes.DEADLINE_EXCEEDED, "the call it belongs to has no time left")
+        val context = CallContext(parent.sessionId, parent.projectId)
+        val pending = call(serviceId, capabilityId, version, payload, context, limit, idempotencyKey, onProgress)
+        // The parent keeps the action until it is answered, so it must not hold on to the result.
+        val requestId = pending.requestId
+        parent.onCancel { if (waiting.containsKey(requestId)) cancel(requestId, context) }
+        return pending
+    }
+
+    private fun refuse(code: String, message: String): PendingCall {
+        val requestId = UUID.randomUUID().toString()
+        return PendingCall(requestId, CompletableFuture.completedFuture(RuntimeResponse.notStarted(requestId, code, message)))
+    }
+
     fun health(serviceId: String, timeout: Duration = DEFAULT_TIMEOUT): PendingCall =
         send(Operation.GET_HEALTH, RequestBody.GetHealth(serviceId), CallContext(), timeout)
 
@@ -226,32 +290,73 @@ class RuntimeClient(
         onProgress: ((JsonObject) -> Unit)? = null,
     ): PendingCall {
         val requestId = UUID.randomUUID().toString()
-        val future = CompletableFuture<RuntimeResponse>()
-        val current = connection
-        if (current == null) {
-            future.complete(RuntimeResponse.notStarted(requestId, ErrorCodes.CONNECTION_LOST, "not connected to the Runtime"))
-            return PendingCall(requestId, future)
-        }
-        val request = RuntimeRequest(requestId, Instant.now().plus(timeout), context.sessionId, context.projectId, body)
-        val message = EnvelopeCodec.encodeRequest(request).toUtf8()
-        if (message.size > ContractLimits.MAX_MESSAGE_BYTES) {
-            future.complete(RuntimeResponse.notStarted(requestId, ErrorCodes.INVALID_REQUEST, "the request is too large"))
-            return PendingCall(requestId, future)
-        }
-        val entry = Waiting(future, current, onProgress)
+        val deadline = Instant.now().plus(timeout)
+        val entry = Waiting(requestId, operation, { protocolVersion ->
+            EnvelopeCodec.encodeRequest(RuntimeRequest(requestId, deadline, context.sessionId, context.projectId, body, protocolVersion)).toUtf8()
+        }, onProgress)
         waiting[requestId] = entry
-        // The Runtime answers at the deadline. This only covers an answer that got lost.
-        entry.timer = timers.schedule({
-            finish(requestId, RuntimeResponse.unknown(requestId, ErrorCodes.DEADLINE_EXCEEDED, "no answer from the Runtime"))
-        }, timeout.toMillis() + ANSWER_GRACE_MILLIS, TimeUnit.MILLISECONDS)
-        try {
-            current.send(operation, message)
-        } catch (e: RemoteException) {
-            finish(requestId, RuntimeResponse.notStarted(requestId, ErrorCodes.CONNECTION_LOST, "the request was not delivered"))
+        val problem: Pair<String, String>?
+        val current = synchronized(unsent) {
+            problem = obstacle
+            connection.also { if (it == null && problem == null) unsent += entry }
         }
-        // The connection may have ended between reading it and registering the request.
-        if (connection !== current) lose(requestId)
-        return PendingCall(requestId, future)
+        val failure = when {
+            current != null -> deliver(entry, current)
+            problem != null -> RuntimeResponse.notStarted(requestId, problem.first, problem.second)
+            else -> null
+        }
+        if (failure != null) finish(requestId, failure)
+        // The connection may have ended before the request belonged to it.
+        if (current != null && connection !== current) lose(requestId)
+        if (!entry.future.isDone) startTimer(entry, timeout.toMillis()) { expire(entry) }
+        return PendingCall(requestId, entry.future)
+    }
+
+    /** Returns the answer when the request could not be sent. */
+    private fun deliver(entry: Waiting, target: RuntimeConnection): RuntimeResponse? {
+        val message = entry.encode(target.welcome.protocolVersion)
+        if (message.size > ContractLimits.MAX_MESSAGE_BYTES) {
+            return RuntimeResponse.notStarted(entry.requestId, ErrorCodes.INVALID_REQUEST, "the request is too large")
+        }
+        entry.connection = target
+        return try {
+            target.send(entry.operation, message)
+            null
+        } catch (e: RemoteException) {
+            RuntimeResponse.notStarted(entry.requestId, ErrorCodes.CONNECTION_LOST, "the request was not delivered")
+        }
+    }
+
+    private fun expire(entry: Waiting) {
+        val requestId = entry.requestId
+        if (synchronized(unsent) { unsent.remove(entry) }) {
+            finish(requestId, RuntimeResponse.notStarted(requestId, ErrorCodes.CONNECTION_LOST, "not connected to the Runtime in time"))
+        } else {
+            // The Runtime answers at the deadline. This only covers an answer that got lost.
+            startTimer(entry, ANSWER_GRACE_MILLIS) {
+                finish(requestId, RuntimeResponse.unknown(requestId, ErrorCodes.DEADLINE_EXCEEDED, "no answer from the Runtime"))
+            }
+        }
+    }
+
+    private fun startTimer(entry: Waiting, millis: Long, action: () -> Unit) {
+        try {
+            entry.timer = timers.schedule(action, millis, TimeUnit.MILLISECONDS)
+        } catch (e: RejectedExecutionException) {
+            // close() ends every request by itself.
+            if (!closed) throw e
+        }
+        // An answer that arrived just before did not see this timer.
+        if (entry.future.isDone) entry.timer?.cancel(false)
+    }
+
+    /** From now on requests fail with this reason, as do those that wait for a connection. */
+    private fun block(code: String, message: String) {
+        val stopped = synchronized(unsent) {
+            obstacle = code to message
+            unsent.toList().also { unsent.clear() }
+        }
+        stopped.forEach { finish(it.requestId, RuntimeResponse.notStarted(it.requestId, code, message)) }
     }
 
     private fun finish(requestId: String, response: RuntimeResponse) {
@@ -313,7 +418,13 @@ class RuntimeClient(
         pending = false
         renew = false
         descriptions.clear()
-        connection = opened
+        val failures = synchronized(unsent) {
+            connection = opened
+            obstacle = null
+            // Under the lock, so that a later request, for example a cancellation, cannot overtake them.
+            unsent.mapNotNull { deliver(it, opened) }.also { unsent.clear() }
+        }
+        failures.forEach { finish(it.requestId, it) }
         if (closed) {
             // close() ran meanwhile and did not know this connection.
             opened.close()
@@ -330,6 +441,7 @@ class RuntimeClient(
         renew = false
         if (!pending) {
             pending = true
+            block(ErrorCodes.ACCESS_PENDING, "the user has not allowed this app yet")
             listener.onAccessPending()
         }
         later(ACCESS_CHECK_MILLIS) { if (pending && runtime === target) open(target) }
@@ -346,8 +458,10 @@ class RuntimeClient(
 
     private fun lost() {
         pending = false
-        val old = connection ?: return
-        connection = null
+        val old = synchronized(unsent) {
+            obstacle = null
+            connection.also { connection = null }
+        } ?: return
         ready = CompletableFuture()
         descriptions.clear()
         waiting.filterValues { it.connection === old }.keys.forEach(::lose)
@@ -362,6 +476,7 @@ class RuntimeClient(
     private fun refused(error: Exception) {
         pending = false
         renew = false
+        block((error as? ConnectionRefusedException)?.code ?: ErrorCodes.CONNECTION_LOST, error.message ?: "the Runtime refused the connection")
         ready.completeExceptionally(error)
         listener.onRefused(error)
     }
@@ -434,6 +549,7 @@ class RuntimeClient(
 
     override fun close() {
         closed = true
+        block(ErrorCodes.CONNECTION_LOST, "the client is closed")
         connection?.close()
         lost()
         unbind()
@@ -443,9 +559,9 @@ class RuntimeClient(
 
     private companion object {
         val DEFAULT_TIMEOUT: Duration = Duration.ofSeconds(10)
-        const val ANSWER_GRACE_MILLIS = 2_000L
-        const val MAX_EARLY_STREAMS = 64
-        const val ACCESS_CHECK_MILLIS = 2_000L
-        const val REOPEN_MILLIS = 200L
+        private const val ANSWER_GRACE_MILLIS = 2_000L
+        private const val MAX_EARLY_STREAMS = 64
+        private const val ACCESS_CHECK_MILLIS = 2_000L
+        private const val REOPEN_MILLIS = 200L
     }
 }

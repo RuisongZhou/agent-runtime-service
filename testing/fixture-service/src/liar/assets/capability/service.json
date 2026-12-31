@@ -1,8 +1,6 @@
 {
-    "descriptorVersion": "1.0",
     "serviceId": "fixture.liar",
     "serviceVersion": "1.0.0",
-    "spiVersion": "2.0",
     "name": "Fixture fixture.liar",
     "description": "Test Service without business meaning",
     "capabilities": [

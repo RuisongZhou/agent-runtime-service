@@ -95,6 +95,7 @@ def install():
             for permission in ("MANAGE_VIRTUAL_MACHINE", "USE_CUSTOM_VIRTUAL_MACHINE"):
                 adb("shell", "pm", "grant", TEST_APP, f"android.permission.{permission}", check=False)
     adb("shell", f"rm -rf {REMOTE} && mkdir -p {REMOTE}")
+    adb("push", runtime, f"{REMOTE}/runtime.apk")
     with tempfile.TemporaryDirectory() as directory:
         for name in FIXTURES:
             apk = output("testing/fixture-service") / name / "debug" / f"fixture-service-{name}-debug.apk"

@@ -33,6 +33,8 @@ class ClientConnection(
     /** Handles requests in the order they arrived, so a cancellation always finds its call. */
     val lane: Executor,
 ) {
+    val connectedNanos = System.nanoTime()
+
     /** Holder identity for local callers without an Agent session. Not reusable after a reconnect. */
     val internalSessionId = "${ContractNames.INTERNAL_SESSION_PREFIX}${instanceId.take(8)}:$generation"
 

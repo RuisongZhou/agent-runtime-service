@@ -5,7 +5,6 @@ parcelable InvokeRequest {
     String invocationId;
     /** The caller's request ID, for diagnostics only. */
     String requestId;
-    String spiVersion;
     /** Confirmed by the host. Never copied from the request. */
     String callerId;
     @nullable String sessionId;

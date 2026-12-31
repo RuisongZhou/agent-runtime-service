@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonPrimitive
  * stricter than the library: whatever it accepts is valid for every other JSON parser as well, and
  * does not grow when it is written again.
  */
+@InternalCapabilityApi
 object BoundedJson {
     private val NUMBER = Regex("""-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?""")
 
@@ -102,9 +103,12 @@ object BoundedJson {
     }
 }
 
+@InternalCapabilityApi
 class MalformedJsonException(message: String) : Exception(message)
 
+@InternalCapabilityApi
 fun JsonElement.toUtf8(): ByteArray = toString().toByteArray(Charsets.UTF_8)
 
 /** Null when the key is absent or not a string. */
+@InternalCapabilityApi
 fun JsonObject.string(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content

@@ -41,7 +41,7 @@ open class RuntimeApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         val telemetry = Telemetry { line, error -> if (error == null) Log.i(TAG, line) else Log.e(TAG, line, error) }
-        val config = RuntimeConfig()
+        val config = config()
         val dynamic = if (resources.getBoolean(R.bool.dynamic_service_signers)) observeSigners(telemetry) else null
         val trust = SignerTrust(resources.getStringArray(R.array.trusted_service_signers).asList(), dynamic, telemetry)
         val bindCallbacks = Executors.newSingleThreadExecutor { Thread(it, "runtime-bind").apply { isDaemon = true } }
@@ -73,6 +73,8 @@ open class RuntimeApplication : Application() {
             bindService(Intent(this, component), selfConnection, BIND_AUTO_CREATE)
         }
     }
+
+    protected open fun config() = RuntimeConfig()
 
     protected open fun onPackageChanged(packageName: String) = core.catalog.refreshPackage(packageName)
 

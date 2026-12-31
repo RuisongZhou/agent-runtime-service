@@ -1,0 +1,336 @@
+public final class com/kylinos/ai/capability/contract/CallStatus : java/lang/Enum, com/kylinos/ai/capability/contract/WireEnum {
+	public static final field ACCEPTED Lcom/kylinos/ai/capability/contract/CallStatus;
+	public static final field ERROR Lcom/kylinos/ai/capability/contract/CallStatus;
+	public static final field OK Lcom/kylinos/ai/capability/contract/CallStatus;
+	public static final field UNKNOWN Lcom/kylinos/ai/capability/contract/CallStatus;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public fun getWire ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/CallStatus;
+	public static fun values ()[Lcom/kylinos/ai/capability/contract/CallStatus;
+}
+
+public final class com/kylinos/ai/capability/contract/CapabilityDeclaration {
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component10 ()Lcom/kylinos/ai/capability/contract/SessionRequirement;
+	public final fun component11 ()Lcom/kylinos/ai/capability/contract/RetryPolicy;
+	public final fun component12 ()Z
+	public final fun component13 ()Lcom/kylinos/ai/capability/contract/UserInteraction;
+	public final fun component14 ()Ljava/lang/String;
+	public final fun component15 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun component16 ()Ljava/lang/String;
+	public final fun component2 ()Lcom/kylinos/ai/capability/contract/ContractVersion;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun component7 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun component8 ()Lcom/kylinos/ai/capability/contract/InteractionMode;
+	public final fun component9 ()Ljava/util/List;
+	public final fun copy (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/ContractVersion;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/InteractionMode;Ljava/util/List;Lcom/kylinos/ai/capability/contract/SessionRequirement;Lcom/kylinos/ai/capability/contract/RetryPolicy;ZLcom/kylinos/ai/capability/contract/UserInteraction;Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/CapabilityDeclaration;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/CapabilityDeclaration;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/ContractVersion;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/InteractionMode;Ljava/util/List;Lcom/kylinos/ai/capability/contract/SessionRequirement;Lcom/kylinos/ai/capability/contract/RetryPolicy;ZLcom/kylinos/ai/capability/contract/UserInteraction;Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;Ljava/lang/String;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/CapabilityDeclaration;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCancellable ()Z
+	public final fun getCombines ()Ljava/util/List;
+	public final fun getContractDigest ()Ljava/lang/String;
+	public final fun getDescription ()Ljava/lang/String;
+	public final fun getDetails ()Lkotlinx/serialization/json/JsonObject;
+	public final fun getEncoding ()Ljava/lang/String;
+	public final fun getExclusiveResource ()Ljava/lang/String;
+	public final fun getId ()Ljava/lang/String;
+	public final fun getInputSchema ()Lkotlinx/serialization/json/JsonObject;
+	public final fun getInteraction ()Lcom/kylinos/ai/capability/contract/UserInteraction;
+	public final fun getMode ()Lcom/kylinos/ai/capability/contract/InteractionMode;
+	public final fun getName ()Ljava/lang/String;
+	public final fun getOutputSchema ()Lkotlinx/serialization/json/JsonObject;
+	public final fun getRetryPolicy ()Lcom/kylinos/ai/capability/contract/RetryPolicy;
+	public final fun getSession ()Lcom/kylinos/ai/capability/contract/SessionRequirement;
+	public final fun getVersion ()Lcom/kylinos/ai/capability/contract/ContractVersion;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kylinos/ai/capability/contract/ContractLimits {
+	public static final field INSTANCE Lcom/kylinos/ai/capability/contract/ContractLimits;
+	public static final field MAX_CAPABILITIES I
+	public static final field MAX_CURSOR_LENGTH I
+	public static final field MAX_DESCRIPTOR_BYTES I
+	public static final field MAX_ENVELOPE_DEPTH I
+	public static final field MAX_EVENT_BYTES I
+	public static final field MAX_ID_LENGTH I
+	public static final field MAX_JSON_DEPTH I
+	public static final field MAX_MESSAGE_BYTES I
+	public static final field MAX_PAYLOAD_BYTES I
+	public static final field MAX_PROGRESS_BYTES I
+	public static final field MAX_SCHEMA_BYTES I
+	public static final field MAX_SCHEMA_NODES I
+}
+
+public final class com/kylinos/ai/capability/contract/ContractNames {
+	public static final field ACTION_APP_RUNTIME Ljava/lang/String;
+	public static final field ACTION_CAPABILITY_SERVICE Ljava/lang/String;
+	public static final field ACTION_GUEST_CHANNELS Ljava/lang/String;
+	public static final field ACTION_RUNTIME Ljava/lang/String;
+	public static final field AGENT_ACCESS_COMPONENT Ljava/lang/String;
+	public static final field AGENT_ACCESS_SCHEMA I
+	public static final field AGENT_CALLER_PREFIX Ljava/lang/String;
+	public static final field DIAGNOSTICS_COMPONENT Ljava/lang/String;
+	public static final field DIAGNOSTICS_SCHEMA I
+	public static final field ENCODING_JSON Ljava/lang/String;
+	public static final field INSTANCE Lcom/kylinos/ai/capability/contract/ContractNames;
+	public static final field INTERNAL_SESSION_PREFIX Ljava/lang/String;
+	public static final field META_DESCRIPTOR Ljava/lang/String;
+	public static final field META_INTERFACE_MAX Ljava/lang/String;
+	public static final field META_INTERFACE_MIN Ljava/lang/String;
+	public static final field PERMISSION_ACCESS_RUNTIME Ljava/lang/String;
+	public static final field PERMISSION_BIND_CAPABILITY_SERVICE Ljava/lang/String;
+	public static final field PERMISSION_DIAGNOSTICS Ljava/lang/String;
+	public static final field PERMISSION_MANAGE_AGENTS Ljava/lang/String;
+	public static final field PERMISSION_MANAGE_GUESTS Ljava/lang/String;
+	public static final field RESOURCE_SYSTEM_UI Ljava/lang/String;
+	public static final field RUNTIME_PACKAGE Ljava/lang/String;
+	public final fun getKNOWN_RESOURCES ()Ljava/util/Set;
+}
+
+public final class com/kylinos/ai/capability/contract/ContractVersion : java/lang/Comparable {
+	public static final field Companion Lcom/kylinos/ai/capability/contract/ContractVersion$Companion;
+	public fun <init> (II)V
+	public fun compareTo (Lcom/kylinos/ai/capability/contract/ContractVersion;)I
+	public synthetic fun compareTo (Ljava/lang/Object;)I
+	public final fun component1 ()I
+	public final fun component2 ()I
+	public final fun copy (II)Lcom/kylinos/ai/capability/contract/ContractVersion;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/ContractVersion;IIILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/ContractVersion;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMajor ()I
+	public final fun getMinor ()I
+	public fun hashCode ()I
+	public final fun serves (Lcom/kylinos/ai/capability/contract/ContractVersion;)Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kylinos/ai/capability/contract/ContractVersion$Companion {
+	public final fun getDESCRIPTOR ()Lcom/kylinos/ai/capability/contract/ContractVersion;
+	public final fun parse (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/ContractVersion;
+}
+
+public final class com/kylinos/ai/capability/contract/DescriptorException : java/lang/Exception {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class com/kylinos/ai/capability/contract/ErrorCodes {
+	public static final field ACCESS_PENDING Ljava/lang/String;
+	public static final field CANCELLED Ljava/lang/String;
+	public static final field CAPABILITY_UNAVAILABLE Ljava/lang/String;
+	public static final field CONNECTION_LOST Ljava/lang/String;
+	public static final field DEADLINE_EXCEEDED Ljava/lang/String;
+	public static final field IDEMPOTENCY_CONFLICT Ljava/lang/String;
+	public static final field INSTANCE Lcom/kylinos/ai/capability/contract/ErrorCodes;
+	public static final field INTERNAL Ljava/lang/String;
+	public static final field INVALID_REQUEST Ljava/lang/String;
+	public static final field INVALID_SERVICE_RESPONSE Ljava/lang/String;
+	public static final field PERMISSION_DENIED Ljava/lang/String;
+	public static final field RESOURCE_BUSY Ljava/lang/String;
+	public static final field RESOURCE_EXHAUSTED Ljava/lang/String;
+	public static final field RESOURCE_UNCONFIRMED Ljava/lang/String;
+	public static final field RESPONSE_TOO_LARGE Ljava/lang/String;
+	public static final field RUNTIME_OUTDATED Ljava/lang/String;
+	public static final field SERVICE_BUSY Ljava/lang/String;
+	public static final field SERVICE_DISCONNECTED Ljava/lang/String;
+	public static final field SERVICE_UNAVAILABLE Ljava/lang/String;
+	public static final field UNSUPPORTED_CAPABILITY_VERSION Ljava/lang/String;
+	public static final field UNSUPPORTED_PROTOCOL Ljava/lang/String;
+}
+
+public final class com/kylinos/ai/capability/contract/Execution : java/lang/Enum, com/kylinos/ai/capability/contract/WireEnum {
+	public static final field EXECUTED Lcom/kylinos/ai/capability/contract/Execution;
+	public static final field NOT_STARTED Lcom/kylinos/ai/capability/contract/Execution;
+	public static final field PARTIAL Lcom/kylinos/ai/capability/contract/Execution;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public fun getWire ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/Execution;
+	public static fun values ()[Lcom/kylinos/ai/capability/contract/Execution;
+}
+
+public final class com/kylinos/ai/capability/contract/HealthStatus : java/lang/Enum, com/kylinos/ai/capability/contract/WireEnum {
+	public static final field BUSY Lcom/kylinos/ai/capability/contract/HealthStatus;
+	public static final field FAILED Lcom/kylinos/ai/capability/contract/HealthStatus;
+	public static final field NOT_READY Lcom/kylinos/ai/capability/contract/HealthStatus;
+	public static final field READY Lcom/kylinos/ai/capability/contract/HealthStatus;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public fun getWire ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/HealthStatus;
+	public static fun values ()[Lcom/kylinos/ai/capability/contract/HealthStatus;
+}
+
+public final class com/kylinos/ai/capability/contract/HoldState : java/lang/Enum, com/kylinos/ai/capability/contract/WireEnum {
+	public static final field ACTIVE Lcom/kylinos/ai/capability/contract/HoldState;
+	public static final field RELEASED Lcom/kylinos/ai/capability/contract/HoldState;
+	public static final field RESERVED Lcom/kylinos/ai/capability/contract/HoldState;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public fun getWire ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/HoldState;
+	public static fun values ()[Lcom/kylinos/ai/capability/contract/HoldState;
+}
+
+public final class com/kylinos/ai/capability/contract/InteractionMode : java/lang/Enum, com/kylinos/ai/capability/contract/WireEnum {
+	public static final field BATCH Lcom/kylinos/ai/capability/contract/InteractionMode;
+	public static final field JOB Lcom/kylinos/ai/capability/contract/InteractionMode;
+	public static final field SESSION Lcom/kylinos/ai/capability/contract/InteractionMode;
+	public static final field SUBSCRIPTION Lcom/kylinos/ai/capability/contract/InteractionMode;
+	public static final field UNARY Lcom/kylinos/ai/capability/contract/InteractionMode;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public fun getWire ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/InteractionMode;
+	public static fun values ()[Lcom/kylinos/ai/capability/contract/InteractionMode;
+}
+
+public abstract interface annotation class com/kylinos/ai/capability/contract/InternalCapabilityApi : java/lang/annotation/Annotation {
+}
+
+public final class com/kylinos/ai/capability/contract/IsolatedCapability {
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/IsolatedCapability;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/IsolatedCapability;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/IsolatedCapability;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Ljava/lang/String;
+	public final fun getReason ()Ljava/lang/String;
+	public final fun getVersion ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class com/kylinos/ai/capability/contract/ParentCall {
+	public abstract fun getDeadline ()Ljava/time/Instant;
+	public abstract fun getProjectId ()Ljava/lang/String;
+	public abstract fun getSessionId ()Ljava/lang/String;
+	public abstract fun isCancelled ()Z
+	public abstract fun onCancel (Lkotlin/jvm/functions/Function0;)V
+}
+
+public final class com/kylinos/ai/capability/contract/RetryPolicy : java/lang/Enum, com/kylinos/ai/capability/contract/WireEnum {
+	public static final field READ_ONLY Lcom/kylinos/ai/capability/contract/RetryPolicy;
+	public static final field SAFE Lcom/kylinos/ai/capability/contract/RetryPolicy;
+	public static final field UNSAFE Lcom/kylinos/ai/capability/contract/RetryPolicy;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public fun getWire ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/RetryPolicy;
+	public static fun values ()[Lcom/kylinos/ai/capability/contract/RetryPolicy;
+}
+
+public final class com/kylinos/ai/capability/contract/RuntimeError {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/Execution;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/Execution;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Lcom/kylinos/ai/capability/contract/Execution;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/Execution;)Lcom/kylinos/ai/capability/contract/RuntimeError;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/RuntimeError;Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/Execution;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/RuntimeError;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCode ()Ljava/lang/String;
+	public final fun getExecution ()Lcom/kylinos/ai/capability/contract/Execution;
+	public final fun getMessage ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kylinos/ai/capability/contract/RuntimeResponse {
+	public static final field Companion Lcom/kylinos/ai/capability/contract/RuntimeResponse$Companion;
+	public fun <init> (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;)V
+	public synthetic fun <init> (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Lcom/kylinos/ai/capability/contract/CallStatus;
+	public final fun component3 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun component4 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun component5 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun component6 ()Lkotlinx/serialization/json/JsonObject;
+	public final fun component7 ()Lcom/kylinos/ai/capability/contract/RuntimeError;
+	public final fun copy (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/RuntimeResponse;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getError ()Lcom/kylinos/ai/capability/contract/RuntimeError;
+	public final fun getJobRef ()Lkotlinx/serialization/json/JsonObject;
+	public final fun getRequestId ()Ljava/lang/String;
+	public final fun getResult ()Lkotlinx/serialization/json/JsonObject;
+	public final fun getSessionRef ()Lkotlinx/serialization/json/JsonObject;
+	public final fun getStatus ()Lcom/kylinos/ai/capability/contract/CallStatus;
+	public final fun getSubscriptionRef ()Lkotlinx/serialization/json/JsonObject;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kylinos/ai/capability/contract/RuntimeResponse$Companion {
+	public final fun notStarted (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
+	public final fun ok (Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
+	public final fun unknown (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
+}
+
+public final class com/kylinos/ai/capability/contract/ServiceDeclaration {
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()Ljava/util/List;
+	public final fun component6 ()Ljava/util/List;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/util/List;)Lcom/kylinos/ai/capability/contract/ServiceDeclaration;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/ServiceDeclaration;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Ljava/util/List;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/ServiceDeclaration;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun find (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/ContractVersion;)Lcom/kylinos/ai/capability/contract/CapabilityDeclaration;
+	public final fun getCapabilities ()Ljava/util/List;
+	public final fun getDescription ()Ljava/lang/String;
+	public final fun getIsolated ()Ljava/util/List;
+	public final fun getName ()Ljava/lang/String;
+	public final fun getServiceId ()Ljava/lang/String;
+	public final fun getServiceVersion ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kylinos/ai/capability/contract/SessionRequirement : java/lang/Enum, com/kylinos/ai/capability/contract/WireEnum {
+	public static final field NONE Lcom/kylinos/ai/capability/contract/SessionRequirement;
+	public static final field OPTIONAL Lcom/kylinos/ai/capability/contract/SessionRequirement;
+	public static final field REQUIRED Lcom/kylinos/ai/capability/contract/SessionRequirement;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public fun getWire ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/SessionRequirement;
+	public static fun values ()[Lcom/kylinos/ai/capability/contract/SessionRequirement;
+}
+
+public final class com/kylinos/ai/capability/contract/UserInteraction : java/lang/Enum, com/kylinos/ai/capability/contract/WireEnum {
+	public static final field NONE Lcom/kylinos/ai/capability/contract/UserInteraction;
+	public static final field USER Lcom/kylinos/ai/capability/contract/UserInteraction;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public fun getWire ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/UserInteraction;
+	public static fun values ()[Lcom/kylinos/ai/capability/contract/UserInteraction;
+}
+
+public final class com/kylinos/ai/capability/contract/Welcome {
+	public static final field Companion Lcom/kylinos/ai/capability/contract/Welcome$Companion;
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()Ljava/lang/String;
+	public final fun component4 ()Ljava/lang/String;
+	public final fun component5 ()I
+	public final fun component6 ()Ljava/time/Instant;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/time/Instant;)Lcom/kylinos/ai/capability/contract/Welcome;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/Welcome;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/time/Instant;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/Welcome;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getBuildId ()Ljava/lang/String;
+	public final fun getCatalogRevision ()Ljava/lang/String;
+	public final fun getInstanceId ()Ljava/lang/String;
+	public final fun getMaxInFlight ()I
+	public final fun getProtocolVersion ()Ljava/lang/String;
+	public final fun getTime ()Ljava/time/Instant;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/kylinos/ai/capability/contract/Welcome$Companion {
+}
+
+public abstract interface class com/kylinos/ai/capability/contract/WireEnum {
+	public abstract fun getWire ()Ljava/lang/String;
+}
+

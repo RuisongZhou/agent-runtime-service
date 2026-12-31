@@ -1,8 +1,6 @@
 {
-    "descriptorVersion": "1.0",
     "serviceId": "fixture.raw",
     "serviceVersion": "1.0.0",
-    "spiVersion": "2.0",
     "name": "Raw fixture",
     "capabilities": [
         {

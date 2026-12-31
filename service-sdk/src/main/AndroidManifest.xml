@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- The interface versions this SDK supports. The Runtime reads them before it starts the Service. -->
+        <meta-data
+            android:name="com.kylinos.ai.capability.interface.min"
+            android:value="1" />
+        <meta-data
+            android:name="com.kylinos.ai.capability.interface.max"
+            android:value="1" />
+    </application>
+</manifest>

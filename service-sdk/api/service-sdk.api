@@ -1,0 +1,101 @@
+public final class com/kylinos/ai/capability/service/CapabilityCall : com/kylinos/ai/capability/contract/ParentCall {
+	public final fun accept (Ljava/lang/String;Ljava/lang/String;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/contract/HoldState;Ljava/time/Duration;)V
+	public static synthetic fun accept$default (Lcom/kylinos/ai/capability/service/CapabilityCall;Ljava/lang/String;Ljava/lang/String;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/contract/HoldState;Ljava/time/Duration;ILjava/lang/Object;)V
+	public final fun complete (Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/spi/SessionRef;Lcom/kylinos/ai/capability/spi/SubscriptionRef;Lcom/kylinos/ai/capability/contract/HoldState;)V
+	public static synthetic fun complete$default (Lcom/kylinos/ai/capability/service/CapabilityCall;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/spi/SessionRef;Lcom/kylinos/ai/capability/spi/SubscriptionRef;Lcom/kylinos/ai/capability/contract/HoldState;ILjava/lang/Object;)V
+	public final fun fail (Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/Execution;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/contract/HoldState;)V
+	public static synthetic fun fail$default (Lcom/kylinos/ai/capability/service/CapabilityCall;Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/Execution;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/contract/HoldState;ILjava/lang/Object;)V
+	public final fun getCallerId ()Ljava/lang/String;
+	public final fun getCallerName ()Ljava/lang/String;
+	public final fun getCallerNameSelfReported ()Z
+	public final fun getCallerPackageName ()Ljava/lang/String;
+	public final fun getCapability ()Lcom/kylinos/ai/capability/contract/CapabilityDeclaration;
+	public fun getDeadline ()Ljava/time/Instant;
+	public final fun getIdempotencyKey ()Ljava/lang/String;
+	public final fun getInvocationId ()Ljava/lang/String;
+	public final fun getLease ()Lcom/kylinos/ai/capability/service/HoldLease;
+	public final fun getPayload ()Lkotlinx/serialization/json/JsonElement;
+	public fun getProjectId ()Ljava/lang/String;
+	public fun getSessionId ()Ljava/lang/String;
+	public fun isCancelled ()Z
+	public fun onCancel (Lkotlin/jvm/functions/Function0;)V
+	public final fun progress (Lkotlinx/serialization/json/JsonElement;)V
+}
+
+public abstract class com/kylinos/ai/capability/service/CapabilityService : android/app/Service {
+	public static final field Companion Lcom/kylinos/ai/capability/service/CapabilityService$Companion;
+	public fun <init> ()V
+	protected final fun closeStream (Ljava/lang/String;Ljava/lang/String;)V
+	protected fun currentHealth ()Lcom/kylinos/ai/capability/contract/HealthStatus;
+	public static final fun finishJob (Ljava/lang/Class;Ljava/lang/String;)V
+	protected final fun finishJob (Ljava/lang/String;)V
+	public static final fun finishSession (Ljava/lang/Class;Ljava/lang/String;)V
+	protected final fun finishSession (Ljava/lang/String;)V
+	protected final fun getDeclaration ()Lcom/kylinos/ai/capability/contract/ServiceDeclaration;
+	protected final fun getHolds ()Lcom/kylinos/ai/capability/service/HoldTable;
+	protected fun holdsRecovered ()Z
+	protected fun liveDescriptor ()Lcom/kylinos/ai/capability/spi/ServiceDescriptor;
+	public final fun onBind (Landroid/content/Intent;)Landroid/os/IBinder;
+	protected fun onCancelJob (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z
+	protected abstract fun onInvoke (Lcom/kylinos/ai/capability/service/CapabilityCall;)V
+	protected final fun openStream (Lcom/kylinos/ai/capability/service/CapabilityCall;Ljava/lang/String;)Lcom/kylinos/ai/capability/service/EventStream;
+	protected final fun reference (Lcom/kylinos/ai/capability/service/EventStream;Ljava/lang/String;)Lcom/kylinos/ai/capability/spi/SubscriptionRef;
+	protected final fun resumeJob (Ljava/lang/String;Ljava/time/Duration;)V
+	public static synthetic fun resumeJob$default (Lcom/kylinos/ai/capability/service/CapabilityService;Ljava/lang/String;Ljava/time/Duration;ILjava/lang/Object;)V
+	protected final fun streamOf (Ljava/lang/String;)Lcom/kylinos/ai/capability/service/EventStream;
+}
+
+public final class com/kylinos/ai/capability/service/CapabilityService$Companion {
+	public final fun finishJob (Ljava/lang/Class;Ljava/lang/String;)V
+	public final fun finishSession (Ljava/lang/Class;Ljava/lang/String;)V
+}
+
+public final class com/kylinos/ai/capability/service/DescriptorBuilder {
+	public static final field Companion Lcom/kylinos/ai/capability/service/DescriptorBuilder$Companion;
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun build ()Lkotlinx/serialization/json/JsonObject;
+	public final fun capability (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/InteractionMode;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Lcom/kylinos/ai/capability/contract/SessionRequirement;Lcom/kylinos/ai/capability/contract/RetryPolicy;ZLcom/kylinos/ai/capability/contract/UserInteraction;Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;)Lcom/kylinos/ai/capability/service/DescriptorBuilder;
+	public static synthetic fun capability$default (Lcom/kylinos/ai/capability/service/DescriptorBuilder;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/InteractionMode;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Lcom/kylinos/ai/capability/contract/SessionRequirement;Lcom/kylinos/ai/capability/contract/RetryPolicy;ZLcom/kylinos/ai/capability/contract/UserInteraction;Ljava/lang/String;Lkotlinx/serialization/json/JsonObject;ILjava/lang/Object;)Lcom/kylinos/ai/capability/service/DescriptorBuilder;
+	public final fun writeTo (Ljava/io/File;)V
+}
+
+public final class com/kylinos/ai/capability/service/DescriptorBuilder$Companion {
+	public final fun validate (Ljava/io/File;Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/ServiceDeclaration;
+}
+
+public final class com/kylinos/ai/capability/service/EventStream {
+	public final fun end (Ljava/lang/String;)V
+	public final fun getCallerId ()Ljava/lang/String;
+	public final fun getOnEnded ()Lkotlin/jvm/functions/Function1;
+	public final fun getSubscriptionId ()Ljava/lang/String;
+	public final fun publish (Lkotlinx/serialization/json/JsonElement;Ljava/lang/String;)Z
+	public static synthetic fun publish$default (Lcom/kylinos/ai/capability/service/EventStream;Lkotlinx/serialization/json/JsonElement;Ljava/lang/String;ILjava/lang/Object;)Z
+	public final fun setOnEnded (Lkotlin/jvm/functions/Function1;)V
+}
+
+public final class com/kylinos/ai/capability/service/HoldLease {
+	public final fun getCallerId ()Ljava/lang/String;
+	public final fun getHoldId ()Ljava/lang/String;
+	public final fun getResourceId ()Ljava/lang/String;
+	public final fun getSessionId ()Ljava/lang/String;
+	public final fun isReleased ()Z
+	public final fun release ()V
+	public final fun use (Lkotlin/jvm/functions/Function0;)Ljava/lang/Object;
+}
+
+public final class com/kylinos/ai/capability/service/HoldReleasedException : java/lang/IllegalStateException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class com/kylinos/ai/capability/service/HoldTable {
+	public final fun all ()Ljava/util/List;
+	public final fun find (Ljava/lang/String;)Lcom/kylinos/ai/capability/service/HoldLease;
+	public final fun restore (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Lcom/kylinos/ai/capability/service/HoldLease;
+}
+
+public final class com/kylinos/ai/capability/service/JsonSchema {
+	public fun <init> (Lkotlinx/serialization/json/JsonObject;)V
+	public final fun firstProblem (Lkotlinx/serialization/json/JsonElement;)Ljava/lang/String;
+}
+

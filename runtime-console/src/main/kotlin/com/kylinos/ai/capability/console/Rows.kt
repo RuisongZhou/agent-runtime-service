@@ -17,9 +17,9 @@ internal data class Row(val title: String, val detail: String = "", val warning:
 internal fun JsonObject.value(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
 internal fun JsonObject.number(key: String) = (get(key) as? JsonPrimitive)?.longOrNull
 private fun JsonObject.flag(key: String) = (get(key) as? JsonPrimitive)?.booleanOrNull
-private fun JsonObject.rows(key: String) = (get(key) as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
+internal fun JsonObject.rows(key: String) = (get(key) as? JsonArray)?.filterIsInstance<JsonObject>().orEmpty()
 private val clock = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
-private fun localTime(value: String) = runCatching { clock.format(Instant.parse(value)) }.getOrDefault(value)
+internal fun localTime(value: String) = runCatching { clock.format(Instant.parse(value)) }.getOrDefault(value)
 
 private val pretty = Json { prettyPrint = true }
 
@@ -47,8 +47,36 @@ private fun MutableList<Row>.omitted(snapshot: JsonObject, key: String, label: S
 private val issueTitles = mapOf(
     "RESERVED_SERVICE_ID" to "短标识仅限可信签名的应用，第三方请使用域名倒写，如 com.example.books",
     "UNTRUSTED" to "服务未启用", "PERMISSION_MISMATCH" to "绑定权限不符", "INVALID_DESCRIPTOR" to "描述文件无效",
-    "UNSUPPORTED_SPI" to "接口版本不兼容", "DUPLICATE_SERVICE_ID" to "标识已被占用", "UNKNOWN_RESOURCE" to "资源未注册",
+    "RUNTIME_OUTDATED" to "更新 Runtime 后可用", "SERVICE_OUTDATED" to "应用需要更新", "DUPLICATE_SERVICE_ID" to "标识已被占用",
     "CONTRACT_CONFLICT" to "实际能力与声明不符",
+)
+
+/** Longer than most jobs take. Services report the end of their work, and this is what a missing report looks like. */
+private const val LONG_WORK_MILLIS = 30 * 60_000L
+private const val MANY_PROCESS_ENDS = 3L
+
+private fun activityOf(entry: JsonObject) = listOfNotNull(
+    entry.value("lastUsedAt")?.let { "最近使用  ${localTime(it)}" },
+    // While it is connected, the process is there.
+    if (entry.value("binding") != "unbound") null else when (entry.value("process")) {
+        "running" -> "进程仍在"
+        "ended" -> "进程已退出"
+        else -> null
+    },
+).joinToString("    ·    ")
+
+private fun workOf(entry: JsonObject): String? {
+    val count = entry.number("activeWork")?.takeIf { it > 0 } ?: return null
+    val checked = entry.value("activeWorkCheckedAt")?.let { "（${localTime(it)} 查询）" }.orEmpty()
+    // The first answer does not tell how long the work has been going on.
+    val time = entry.number("activeWorkMillis")?.takeIf { it >= 1000 }?.let { "，至少持续了 ${duration(it)}" }.orEmpty()
+    return "未做完的工作  $count 项$time$checked"
+}
+
+private fun hintsOf(entry: JsonObject) = listOfNotNull(
+    "有工作长时间没有结束。如果实际已经做完，请检查这个 Service 是否漏报了任务或会话的结束"
+        .takeIf { (entry.number("activeWork") ?: 0) > 0 && (entry.number("activeWorkMillis") ?: 0) >= LONG_WORK_MILLIS },
+    entry.number("processEnds")?.let { "最近 1 小时内，进程在使用中退出 $it 次" + if (it >= MANY_PROCESS_ENDS) "，请检查应用是否反复崩溃" else "" },
 )
 
 internal fun catalogRows(snapshot: JsonObject) = buildList {
@@ -56,7 +84,11 @@ internal fun catalogRows(snapshot: JsonObject) = buildList {
         val binding = when (entry.value("binding")) {
             "bound" -> "已连接"
             "binding" -> "连接中"
-            "unbound" -> if (entry.value("reason") != null) "连接失败" else "已发现，按需连接"
+            "unbound" -> when {
+                entry.value("reason") != null -> "连接失败"
+                entry.value("lastUsedAt") != null -> "已断开，按需连接"
+                else -> "已发现，按需连接"
+            }
             else -> "连接状态未知"
         }
         val health = when (entry.value("health")) {
@@ -72,6 +104,9 @@ internal fun catalogRows(snapshot: JsonObject) = buildList {
         val details = buildList {
             add("$binding    ·    健康状态  $health$checked")
             entry.value("reason")?.let { add(it) }
+            activityOf(entry).takeIf { it.isNotEmpty() }?.let { add(it) }
+            workOf(entry)?.let { add(it) }
+            addAll(hintsOf(entry))
             add("${capabilities.size} 项能力")
             for (group in capabilities.chunked(3)) {
                 add(group.joinToString("     ·     ") { "${it.value("id")} ${it.value("version")}" })
@@ -81,7 +116,9 @@ internal fun catalogRows(snapshot: JsonObject) = buildList {
             }
         }
         add(Row("${entry.value("serviceId")}   ${entry.value("version").orEmpty()}", details.joinToString(System.lineSeparator()),
-            entry.value("reason") != null || health == "故障" || capabilities.any { "reason" in it }, "service:${entry.value("serviceId")}"))
+            entry.value("reason") != null || health == "故障" || capabilities.any { "reason" in it } ||
+                (entry.number("processEnds") ?: 0) >= MANY_PROCESS_ENDS || (entry.number("activeWorkMillis") ?: 0) >= LONG_WORK_MILLIS,
+            "service:${entry.value("serviceId")}"))
     }
     for (issue in snapshot.rows("issues")) {
         val code = issue.value("code")
@@ -97,23 +134,29 @@ internal fun catalogRows(snapshot: JsonObject) = buildList {
     if (isEmpty()) add(Row(if (snapshot.flag("catalogReady") == true) "目录中暂无 Service" else "正在扫描 Service"))
 }
 
-/** [caller] turns the ID of a caller into what the user knows it by. */
-internal fun activityRows(snapshot: JsonObject, caller: (String) -> String = { it }) = buildList {
-    for (call in snapshot.rows("calls")) {
-        val phase = if (call.value("phase") == "pending") "等待派发" else "执行中"
-        val elapsed = duration(call.number("elapsedMillis") ?: 0)
-        add(Row("$phase    ${call.value("serviceId")} / ${call.value("capabilityId")}", "${call.value("callerId")?.let(caller)} · $elapsed",
-            key = "call:${call.value("invocationId")}"))
+/** The state in a few rows. The pages have the details, and rows that lead to one have its name as their key. */
+internal fun overviewRows(snapshot: JsonObject, access: AgentAccess?, log: List<StreamItem>) = buildList {
+    val naming = Naming(snapshot, access)
+    val services = snapshot.rows("services")
+    val issues = snapshot.rows("issues").size + (snapshot.number("issuesOmitted") ?: 0)
+    add(Row("Service", listOfNotNull(
+        "${services.size + (snapshot.number("servicesOmitted") ?: 0)} 个可用", "${services.count { it.value("binding") == "bound" }} 个已连接",
+        if (issues > 0) "$issues 个未接入" else null,
+    ).joinToString(" · "), key = Page.SERVICES.name))
+    val calls = snapshot.rows("calls").size + (snapshot.number("callsOmitted") ?: 0)
+    val callers = snapshot.rows("connections").map { it.value("callerId") }.distinct().size
+    add(Row("调用", "$calls 项进行中 · $callers 个调用方已连接", key = Page.CONNECTIONS.name))
+    val problems = log.filter { it.level > Level.INFO }
+    problems.lastOrNull()?.let {
+        add(Row("日志里有 ${problems.size} 条警告或错误", "最近一条  ${it.meta}  ${it.body}", true, Page.LOG.name))
     }
-    omitted(snapshot, "calls", "调用")
-    if (isEmpty()) add(Row("当前无调用"))
     val ui = snapshot["systemUi"] as? JsonObject
     if (ui == null) add(Row("system.ui    状态未知", key = "system.ui")) else {
         val holds = ui.rows("holds")
         val pending = ui.rows("awaitingReports").mapNotNull { it.value("serviceId") }
         for (hold in holds) {
             val title = if (hold.flag("confirmed") == true) "已占用" else "占用待核对"
-            add(Row("system.ui    $title", listOfNotNull(hold.value("serviceId"), hold.value("callerId")?.let(caller)).joinToString(" · "),
+            add(Row("system.ui    $title", listOfNotNull(hold.value("serviceId"), naming.caller(hold.value("callerId"), null)).joinToString(" · "),
                 key = "hold:${hold.value("serviceId")}:${hold.value("callerId")}"))
         }
         if (ui.flag("recovering") == true || pending.isNotEmpty()) {
@@ -122,40 +165,6 @@ internal fun activityRows(snapshot: JsonObject, caller: (String) -> String = { i
         omitted(ui, "holds", "占用记录")
         omitted(ui, "awaitingReports", "待核对服务")
     }
-    val guests = snapshot.rows("guests")
-    if (guests.isEmpty()) add(Row("虚拟机    无连接"))
-    for (guest in guests) add(Row("虚拟机    ${guest.value("id")}    ${guest.number("streams")} 路连接", key = "guest:${guest.value("id")}"))
-    omitted(snapshot, "guests", "虚拟机连接")
-}
-
-private val eventTitles = mapOf(
-    "internal_error" to "Runtime 内部错误", "disconnected" to "连接断开", "binding_lost" to "Service 连接中断",
-    "guest_stream_failed" to "虚拟机通道故障", "guest_refused" to "虚拟机连接被拒绝", "contract_conflict" to "服务契约冲突",
-    "call_refused" to "调用被拒绝", "cancel_not_delivered" to "取消发送失败", "hold_state_missing" to "占用状态缺失",
-    "hold_acquired" to "取得占用", "hold_released" to "释放占用", "hold_check_finished" to "占用核对结束",
-    "agent_requested" to "智能体申请接入", "agent_allowed" to "已允许智能体接入", "agent_denied" to "已拒绝智能体接入",
-    "agent_removed" to "已移出受信名单", "agent_changed" to "已修改智能体的服务", "agent_revoked" to "已撤销智能体接入", "agent_restored" to "已恢复智能体接入",
-)
-private val routineEvents = setOf(
-    "hold_acquired", "hold_released", "hold_check_finished", "disconnected",
-    "agent_requested", "agent_allowed", "agent_denied", "agent_changed", "agent_revoked", "agent_restored", "agent_removed",
-)
-
-internal fun eventRows(snapshot: JsonObject, caller: (String) -> String = { it }) = buildList {
-    for (event in snapshot.rows("events")) {
-        val fields = event["fields"] as? JsonObject
-        val kind = event.value("kind")
-        val code = fields?.value("code")
-        val title = when {
-            code == "DEADLINE_EXCEEDED" -> "调用超时"
-            kind == "call_settled" -> "调用错误"
-            else -> eventTitles[kind] ?: kind ?: "诊断事件"
-        }
-        val detail = listOfNotNull(code, fields?.value("service"), fields?.value("capability"), fields?.value("caller")?.let(caller),
-            fields?.value("reason"), fields?.value("where"), fields?.value("suspended")).joinToString(" · ")
-        add(Row("$title     ${event.value("time")?.let(::localTime).orEmpty()}", detail,
-            kind !in routineEvents, "event:${event.value("time")}:$kind:$fields"))
-    }
-    omitted(snapshot, "events", "事件")
-    if (isEmpty()) add(Row("暂无诊断事件"))
+    val guests = snapshot.rows("guests").size + (snapshot.number("guestsOmitted") ?: 0)
+    add(Row("虚拟机    ${if (guests == 0L) "无连接" else "$guests 台已连接"}", key = "guests"))
 }

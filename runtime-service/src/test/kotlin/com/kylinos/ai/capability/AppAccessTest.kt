@@ -6,10 +6,10 @@ import com.kylinos.ai.capability.api.ConnectResult
 import com.kylinos.ai.capability.api.IRuntimeClientCallback
 import com.kylinos.ai.capability.api.IRuntimeEventReceiver
 import com.kylinos.ai.capability.contract.BoundedJson
-import com.kylinos.ai.capability.contract.ContractVersion
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.ErrorCodes
 import com.kylinos.ai.capability.contract.Hello
+import com.kylinos.ai.capability.contract.InterfaceVersions
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.contract.toUtf8
 import com.kylinos.ai.capability.observe.Telemetry
@@ -69,7 +69,7 @@ class AppAccessTest {
     @After
     fun stop() = harness.close()
 
-    private inner class App(renew: Boolean = false) {
+    private inner class App(renew: Boolean = false, versions: List<String> = InterfaceVersions.CLIENT.names()) {
         val responses = LinkedBlockingQueue<JsonObject>()
         val ended = LinkedBlockingQueue<String>()
         private val alive = object : Binder() {
@@ -81,7 +81,7 @@ class AppAccessTest {
             override fun onDisconnected(reason: String) { ended += reason }
         }
         val result: ConnectResult = entrance.connect(
-            Hello(listOf(ContractVersion.PROTOCOL), "test", renew).toJson().toUtf8(), callback, IRuntimeEventReceiver.Default(),
+            Hello(versions, "test", renew).toJson().toUtf8(), callback, IRuntimeEventReceiver.Default(),
         )
         val refusal: String? get() = if (result.connection == null) EnvelopeCodec.decodeResponse(result.message).error!!.code else null
 
@@ -96,6 +96,15 @@ class AppAccessTest {
 
     private fun waiting() = pairings.snapshot().getValue("appRequests").jsonArray.map { it.jsonObject }
     private fun allow(vararg services: String) = pairings.trust(notes, uid, services.toSet(), installed)
+
+    @Test
+    fun anAppThatNeedsANewerRuntimeIsToldSoWithoutAskingTheUser() {
+        assertEquals(ErrorCodes.RUNTIME_OUTDATED, App(versions = listOf("2", "3")).refusal)
+        assertEquals(ErrorCodes.UNSUPPORTED_PROTOCOL, App(versions = listOf("0", "x")).refusal)
+        assertEquals(ErrorCodes.UNSUPPORTED_PROTOCOL, App(versions = emptyList()).refusal)
+        assertTrue(waiting().isEmpty())
+        assertEquals("a newer SDK that still knows version 1", ErrorCodes.ACCESS_PENDING, App(versions = listOf("1", "2")).refusal)
+    }
 
     @Test
     fun anAppUsesWhatTheUserSelectedAndLearnsThatTheAccessEnded() {

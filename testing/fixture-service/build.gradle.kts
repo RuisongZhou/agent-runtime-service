@@ -25,7 +25,8 @@ android {
         flavor("alpha")
         // Compatible update of alpha with one more capability.
         flavor("alphaNext", id = "alpha", version = 2)
-        flavor("beta")
+        // Also calls other Services.
+        flavor("beta", component = "RelayService")
         // Implements the AIDL without the SDK, so tests control every callback.
         flavor("raw", component = "RawService")
         // Declares the service ID of alpha.
@@ -44,5 +45,6 @@ dependencies {
     implementation(project(":service-sdk"))
     // The app with another key also calls the Runtime.
     "untrustedImplementation"(project(":client-sdk"))
+    "betaImplementation"(project(":client-sdk"))
     testImplementation(libs.junit)
 }

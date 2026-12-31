@@ -51,6 +51,7 @@ class AppAccessTest {
         )
         Device.client("open")
         becomes("pending")
+        assertEquals("a call does not wait for the user", "ACCESS_PENDING", echo("fixture.alpha"))
         manage { access ->
             val request = access.request()
             assertEquals("com.example.fixture.untrusted", request.text("packageName"))
@@ -65,7 +66,7 @@ class AppAccessTest {
 
             assertEquals("done", access.revoke(id))
             becomes("refused")
-            assertEquals("CONNECTION_LOST", echo("fixture.alpha"))
+            assertEquals("PERMISSION_DENIED", echo("fixture.alpha"))
             Device.client("requestAccess")
             Thread.sleep(1_000)
             assertEquals("only the user can restore it", "refused", state())

@@ -34,6 +34,8 @@ import com.kylinos.ai.capability.spi.ServiceDescriptor
 import com.kylinos.ai.capability.spi.ServiceHealth
 import com.kylinos.ai.capability.spi.SubscriptionRef
 import java.io.FileNotFoundException
+import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
@@ -48,6 +50,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * It loads the packaged descriptor, checks that calls come from the Runtime, validates arguments
  * against the capability's schema, keeps the entry points quick and tracks holds. State that must
  * outlive the component, such as jobs and holds, lives in the process rather than in the instance.
+ *
+ * The Runtime binds the Service when it is called and releases it after some minutes without use. The system may
+ * freeze or end the process then, so report with [finishJob] and [finishSession] when long work is over.
  */
 abstract class CapabilityService : Service() {
     /** Handles one invocation on a worker thread. An exception fails the call with unknown impact. */
@@ -67,10 +72,23 @@ abstract class CapabilityService : Service() {
 
     protected val holds: HoldTable get() = state.holds
 
+    /**
+     * The accepted job is over, whether it succeeded, failed or was cancelled. Call it from any thread, also when
+     * the job ended before [CapabilityCall.accept]. Without it the Service stays bound until the limit of the job.
+     * Outside of the Service, for example in an Activity, use the function of the companion object.
+     */
+    protected fun finishJob(jobId: String) = state.work.jobFinished(jobId)
+
+    /** A stored job of an earlier process goes on. Like an accepted one it needs [finishJob] at its end. */
+    protected fun resumeJob(jobId: String, maxRunTime: Duration = ActiveWork.LIMIT) = state.work.jobResumed(jobId, maxRunTime)
+
+    /** The session returned by a call was closed or has expired. */
+    protected fun finishSession(sessionId: String) = state.work.sessionFinished(sessionId)
+
     /** The declaration packaged with this component. */
     protected val declaration: ServiceDeclaration by lazy(::loadDeclaration)
 
-    private val state: ProcessState by lazy { STATES.getOrPut(javaClass.name, ::ProcessState) }
+    private val state: ProcessState by lazy { stateOf(javaClass) }
 
     final override fun onBind(intent: Intent): IBinder = binder
 
@@ -101,10 +119,14 @@ abstract class CapabilityService : Service() {
 
         override fun getHealth(): ServiceHealth {
             requireRuntime()
-            return ServiceHealth().also { it.status = currentHealth().wire }
+            return ServiceHealth().also {
+                it.status = currentHealth().wire
+                it.activeWork = state.activeWork()
+            }
         }
 
-        override fun setRuntimeCallbacks(control: IRuntimeControlCallback?, events: IRuntimeEventCallback?) {
+        /** This SDK only knows version 1. A later one keeps [interfaceVersion] and checks it before it uses anything newer. */
+        override fun setRuntimeCallbacks(interfaceVersion: Int, control: IRuntimeControlCallback?, events: IRuntimeEventCallback?) {
             requireRuntime()
             // Subscriptions belong to the previous binding. Clients subscribe again and read current state.
             val old = state.streams.values.toList().also { state.streams.clear() }
@@ -145,7 +167,7 @@ abstract class CapabilityService : Service() {
             val lease = request.holdId?.let {
                 state.holds.open(it, capability!!.exclusiveResource ?: ContractNames.RESOURCE_SYSTEM_UI, request.callerId, request.sessionId.orEmpty())
             }
-            val call = CapabilityCall(request, callback, capability!!, payload!!, lease) { state.calls.remove(it.invocationId, it) }
+            val call = CapabilityCall(request, callback, capability!!, payload!!, lease, state.work) { state.calls.remove(it.invocationId, it) }
             state.calls[call.invocationId] = call
             try {
                 state.workers.execute { run(call) }
@@ -246,6 +268,13 @@ abstract class CapabilityService : Service() {
         val events = EventSender()
         val calls = ConcurrentHashMap<String, CapabilityCall>()
         val streams = ConcurrentHashMap<String, EventStream>()
+        val work = ActiveWork()
+
+        /** The Runtime forgets a call at its deadline, but it may still be running. One that is never answered must not count for good. */
+        fun activeWork(): Int {
+            val oldest = Instant.now().minus(ActiveWork.LIMIT)
+            return work.count() + calls.values.count { it.deadline.isAfter(oldest) }
+        }
 
         /** Without a Runtime the release is found through the next snapshot. */
         val holds = HoldTable { holdId ->
@@ -264,8 +293,18 @@ abstract class CapabilityService : Service() {
         }
     }
 
-    private companion object {
-        const val TAG = "CapabilityService"
-        val STATES = ConcurrentHashMap<String, ProcessState>()
+    companion object {
+        private const val TAG = "CapabilityService"
+        private val STATES = ConcurrentHashMap<String, ProcessState>()
+
+        private fun stateOf(service: Class<out CapabilityService>) = STATES.getOrPut(service.name, ::ProcessState)
+
+        /** Like the function of the Service, for code of the same process that has no instance of [service]. */
+        @JvmStatic
+        fun finishJob(service: Class<out CapabilityService>, jobId: String) = stateOf(service).work.jobFinished(jobId)
+
+        /** Like the function of the Service, for code of the same process that has no instance of [service]. */
+        @JvmStatic
+        fun finishSession(service: Class<out CapabilityService>, sessionId: String) = stateOf(service).work.sessionFinished(sessionId)
     }
 }

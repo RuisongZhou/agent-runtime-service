@@ -1,6 +1,12 @@
 package com.kylinos.ai.capability.service
 
+import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.HoldState
+import com.kylinos.ai.capability.contract.InterfaceVersions
+import com.kylinos.ai.capability.contract.VersionRange
+import java.io.File
+import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -60,6 +66,57 @@ class ServiceSdkTest {
         assertThrows("the Runtime may have given it to someone else", HoldReleasedException::class.java) { lease.use { } }
         lease.release()
         assertEquals(listOf("h9"), notified)
+    }
+
+    private var now = 0L
+    private val work = ActiveWork { now }
+    private fun pass(time: Duration) { now += time.toNanos() }
+
+    @Test
+    fun aJobCountsFromItsReceiptUntilItIsFinished() {
+        work.jobAccepted("j1", Duration.ofHours(3))
+        pass(Duration.ofHours(2))
+        work.jobAccepted("j1", Duration.ofHours(3))
+        assertEquals("a repeated request does not start another job", 1, work.count())
+        work.jobFinished("j1")
+        assertEquals(0, work.count())
+        work.jobAccepted("j1", Duration.ofHours(3))
+        assertEquals("the receipt of a finished job", 0, work.count())
+
+        work.jobFinished("j2")
+        work.jobAccepted("j2", Duration.ofHours(3))
+        assertEquals("finished before its receipt was sent", 0, work.count())
+
+        work.jobResumed("j1", Duration.ofHours(1))
+        assertEquals("taken up again on purpose", 1, work.count())
+    }
+
+    @Test
+    fun workThatIsNeverFinishedStopsCounting() {
+        work.jobAccepted("j1", Duration.ofHours(1))
+        work.jobAccepted("j2", Duration.ofHours(3))
+        work.sessionReturned("s1", 0)
+        work.sessionReturned("s2", Instant.now().plus(Duration.ofDays(7)).toEpochMilli())
+        work.sessionReturned("s3", Instant.now().minusSeconds(1).toEpochMilli())
+        assertEquals("s3 has expired", 4, work.count())
+        pass(Duration.ofMinutes(30))
+        work.sessionReturned("s1", 0)
+        pass(Duration.ofMinutes(31))
+        assertEquals("the long job and the session that was used again", 2, work.count())
+        work.sessionFinished("s1")
+        assertEquals(1, work.count())
+        pass(Duration.ofHours(2))
+        assertEquals(0, work.count())
+    }
+
+    @Test
+    fun theManifestDeclaresTheInterfaceVersionsOfThisSdk() {
+        val manifest = File("src/main/AndroidManifest.xml").readText()
+        fun declared(name: String) =
+            Regex("android:name=\"${Regex.escape(name)}\"\\s+android:value=\"(\\d+)\"").find(manifest)!!.groupValues[1].toInt()
+        val declared = VersionRange(declared(ContractNames.META_INTERFACE_MIN), declared(ContractNames.META_INTERFACE_MAX))
+        assertEquals("SDK 1.x works with every Runtime since 1.0", 1, declared.min)
+        assertEquals(InterfaceVersions.SERVICE.max, declared.max)
     }
 
     private fun problem(schema: String, value: String) = JsonSchema(Json.parseToJsonElement(schema).jsonObject).firstProblem(Json.parseToJsonElement(value))

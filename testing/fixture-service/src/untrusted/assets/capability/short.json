@@ -1,8 +1,6 @@
 {
-  "descriptorVersion": "1.0",
   "serviceId": "books",
   "serviceVersion": "1.0.0",
-  "spiVersion": "2.0",
   "name": "Short name fixture",
   "capabilities": [{
     "id": "echo", "version": "1.0", "name": "Echo",

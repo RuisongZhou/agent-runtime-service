@@ -17,6 +17,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -47,8 +48,9 @@ class DescriptorsTest {
     private val descriptors = mapOf(
         "alpha" to fixture("fixture.alpha", "1.0.0"),
         "alphaNext" to fixture("fixture.alpha", "2.0.0").capability("reverse", "1.0", "Reverse", UNARY, "schemas/text.json", retryPolicy = READ_ONLY),
-        // One capability needs a resource this platform version does not know.
-        "beta" to fixture("fixture.beta", "1.0.0").capability("audio.play", "1.0", "Play", UNARY, "schemas/any.json", exclusiveResource = "system.audio"),
+        // Built with a newer SDK, see its manifest. One capability needs a resource this Runtime does not know.
+        "beta" to fixture("fixture.beta", "1.0.0").capability("audio.play", "1.0", "Play", UNARY, "schemas/any.json", exclusiveResource = "system.audio")
+            .capability("relay", "1.0", "Relay", UNARY, "schemas/any.json", cancellable = true),
         "raw" to DescriptorBuilder("fixture.raw", "1.0.0", "Raw fixture")
             .capability("act", "1.0", "Act", UNARY, "schemas/any.json", retryPolicy = UNSAFE, cancellable = true, exclusiveResource = ui)
             .capability("read", "1.0", "Read", UNARY, "schemas/any.json", retryPolicy = READ_ONLY),
@@ -64,8 +66,6 @@ class DescriptorsTest {
         for ((flavor, builder) in descriptors) {
             val assets = File("src/$flavor/assets")
             val generated = File.createTempFile("descriptor", ".json").also(builder::writeTo)
-            // The builder always writes the current SPI, so an incompatible one is patched in.
-            if (flavor == "futureSpi") generated.writeText(generated.readText().replace("\"spiVersion\": \"2.0\"", "\"spiVersion\": \"3.0\""))
             val packaged = File(assets, "capability/service.json")
             if (System.getenv("UPDATE_DESCRIPTORS") != null) {
                 packaged.parentFile!!.mkdirs()
@@ -76,8 +76,12 @@ class DescriptorsTest {
             val merged = File.createTempFile("assets", "").also { it.delete(); it.mkdirs() }
             File("src/main/assets").copyRecursively(merged, overwrite = true)
             assets.copyRecursively(merged, overwrite = true)
-            val declaration = DescriptorBuilder.validate(merged, "capability/service.json")
-            assertEquals(flavor, if (flavor == "beta") listOf("audio.play") else emptyList<String>(), declaration.isolated.map { it.id })
+            if (flavor == "beta") {
+                val problem = assertThrows(DescriptorException::class.java) { DescriptorBuilder.validate(merged, "capability/service.json") }
+                assertTrue(problem.message!!, problem.message!!.contains("audio.play"))
+            } else {
+                DescriptorBuilder.validate(merged, "capability/service.json")
+            }
         }
     }
 

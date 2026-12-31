@@ -198,6 +198,8 @@ class EventHub(
 
     fun size(): Int = synchronized(lock) { subscriptions.size }
 
+    fun hasAny(serviceId: String): Boolean = synchronized(lock) { subscriptions.keys.any { it.serviceId == serviceId } }
+
     private fun drain(subscription: Subscription) {
         if (!subscription.active) return
         while (subscription.unacknowledged < config.eventWindow) {

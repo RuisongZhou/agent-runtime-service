@@ -141,6 +141,19 @@ class ExtensionTest {
     }
 
     @Test
+    fun s20_2_4_clientsReturnByThemselvesAfterTheRuntimeWasUpdated() {
+        Device.install("alpha")
+        TestApp().use { app ->
+            assertOk(app.call("alpha", "echo"))
+            app.connections.clear()
+            Device.install("runtime")
+            val welcome = checkNotNull(app.connections.poll(30, TimeUnit.SECONDS)) { "no connection after the update" }
+            assertNotEquals(app.welcome.instanceId, welcome.instanceId)
+            assertOk(app.call("alpha", "echo"))
+        }
+    }
+
+    @Test
     fun s20_2_5_packagesThatBreakTheRulesStayOutOfRoutingWithAReason() {
         Device.install("alpha")
         TestApp().use { app ->
@@ -151,15 +164,15 @@ class ExtensionTest {
             assertEquals(Execution.NOT_STARTED, app.call("liar", "echo").error?.execution)
             eventually("the liar is isolated") { app.services().keys == setOf("fixture.alpha", "fixture.beta") }
 
-            val issues = app.sdk.discover(diagnostics = true).await().result!!.getValue("diagnostics").jsonArray.map { it.jsonObject }
+            val issues = app.sdk.discover(diagnostics = true).await().result!!.getValue("diagnostics").fixtureIssues("package")
             val reserved = issues.single { it.text("code") == "RESERVED_SERVICE_ID" }
             assertEquals("com.example.fixture.untrusted", reserved.text("package"))
             val byPackage = (issues - reserved).groupBy({ it.text("package").removePrefix("com.example.fixture.") }, { it.text("code") })
             assertEquals(
                 mapOf(
                     "duplicate" to "DUPLICATE_SERVICE_ID", "broken" to "INVALID_DESCRIPTOR",
-                    "futureSpi" to "UNSUPPORTED_SPI", "untrusted" to "UNTRUSTED", "exposed" to "PERMISSION_MISMATCH",
-                    "liar" to "CONTRACT_CONFLICT", "beta" to "UNKNOWN_RESOURCE",
+                    "futureSpi" to "RUNTIME_OUTDATED", "untrusted" to "UNTRUSTED", "exposed" to "PERMISSION_MISMATCH",
+                    "liar" to "CONTRACT_CONFLICT", "beta" to "RUNTIME_OUTDATED",
                 ),
                 byPackage.mapValues { it.value.single() },
             )

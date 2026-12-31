@@ -23,6 +23,10 @@ class Telemetry(private val sink: EventSink) {
 
     private val recent = ArrayDeque<String>()
     private val recentDiagnostics = ArrayDeque<DiagnosticEvent>()
+
+    /** Everything worth showing in order. Problems are also in [recentDiagnostics], where many calls cannot displace them. */
+    private val log = ArrayDeque<LogEntry>()
+    private var logged = 0L
     private val counters = TreeMap<String, Long>()
     private val timings = TreeMap<String, Timing>()
 
@@ -33,14 +37,19 @@ class Telemetry(private val sink: EventSink) {
             val time = Instant.now()
             if (recent.size == MAX_RECENT) recent.removeFirst()
             recent.addLast("$time $line")
-            if (kind in DIAGNOSTIC_KINDS || (kind == "call_settled" && fields.any { it.first == "code" && it.second != null })) {
+            if (kind !in STEPS) {
                 val details = fields.mapNotNull { (key, value) ->
                     if (value == null || key !in DIAGNOSTIC_FIELDS) null
                     else if (key == "reason" && value.toString().startsWith("protocol error:")) key to "protocol error"
                     else key to value.toString().take(200)
                 }.toMap()
-                if (recentDiagnostics.size == MAX_DIAGNOSTIC_EVENTS) recentDiagnostics.removeFirst()
-                recentDiagnostics.addLast(DiagnosticEvent(time, kind, details))
+                val event = DiagnosticEvent(time, kind, details)
+                if (log.size == MAX_LOG) log.removeFirst()
+                log.addLast(LogEntry(++logged, event))
+                if (kind in DIAGNOSTIC_KINDS || kind == "call_settled" && "code" in details) {
+                    if (recentDiagnostics.size == MAX_DIAGNOSTIC_EVENTS) recentDiagnostics.removeFirst()
+                    recentDiagnostics.addLast(event)
+                }
             }
             increment(kind)
         }
@@ -71,7 +80,13 @@ class Telemetry(private val sink: EventSink) {
 
     data class DiagnosticEvent(val time: Instant, val kind: String, val fields: Map<String, String>)
 
+    /** [sequence] grows by one with every entry, so a reader notices what it has missed. */
+    class LogEntry(val sequence: Long, val event: DiagnosticEvent)
+
     fun diagnostics(): List<DiagnosticEvent> = synchronized(this) { recentDiagnostics.reversed() }
+
+    /** What was logged after the entry with this sequence, the oldest first. */
+    fun log(after: Long): List<LogEntry> = synchronized(this) { log.filter { it.sequence > after } }
 
     fun dump(): String = synchronized(this) {
         buildString {
@@ -90,8 +105,13 @@ class Telemetry(private val sink: EventSink) {
     private companion object {
         const val MAX_RECENT = 256
         const val MAX_DIAGNOSTIC_EVENTS = 64
+        const val MAX_LOG = 1_000
         const val MAX_COUNTERS = 2_000
-        val DIAGNOSTIC_FIELDS = setOf("where", "code", "service", "capability", "reason", "caller", "status", "execution", "suspended", "cause")
+        val DIAGNOSTIC_FIELDS = setOf("where", "code", "service", "capability", "reason", "caller", "status", "execution", "suspended", "cause",
+            "package", "elapsed", "services", "issues", "added", "changed", "removed")
+
+        /** Steps on the way to something that gets an entry of its own. */
+        val STEPS = setOf("call_dispatched", "binding_started", "hold_check_started", "cancel_answered")
         val DIAGNOSTIC_KINDS = setOf(
             "agent_requested", "agent_allowed", "agent_denied", "agent_changed", "agent_revoked", "agent_restored",
             "internal_error", "disconnected", "guest_stream_failed", "guest_refused", "binding_lost", "contract_conflict",

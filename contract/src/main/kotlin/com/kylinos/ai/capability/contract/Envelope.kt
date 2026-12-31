@@ -12,6 +12,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** The four operations of the client interface. */
+@InternalCapabilityApi
 enum class Operation(override val wire: String) : WireEnum {
     DISCOVER("discover"),
     CALL("call"),
@@ -19,6 +20,7 @@ enum class Operation(override val wire: String) : WireEnum {
     CANCEL("cancel"),
 }
 
+@InternalCapabilityApi
 data class Payload(val encoding: String, val data: JsonElement) {
     fun toJson(): JsonObject = buildJsonObject {
         put("encoding", encoding)
@@ -26,6 +28,7 @@ data class Payload(val encoding: String, val data: JsonElement) {
     }
 }
 
+@InternalCapabilityApi
 data class JobReference(val serviceId: String, val jobId: String, val queryCapability: String? = null) {
     fun toJson(): JsonObject = buildJsonObject {
         put("serviceId", serviceId)
@@ -34,7 +37,9 @@ data class JobReference(val serviceId: String, val jobId: String, val queryCapab
     }
 }
 
+@InternalCapabilityApi
 sealed interface RequestBody {
+    @InternalCapabilityApi
     data class Discover(
         val serviceId: String? = null,
         val capabilityId: String? = null,
@@ -43,6 +48,7 @@ sealed interface RequestBody {
         val diagnostics: Boolean = false,
     ) : RequestBody
 
+    @InternalCapabilityApi
     data class Call(
         val serviceId: String,
         val capabilityId: String,
@@ -51,23 +57,29 @@ sealed interface RequestBody {
         val payload: Payload,
     ) : RequestBody
 
+    @InternalCapabilityApi
     data class GetHealth(val serviceId: String) : RequestBody
 
+    @InternalCapabilityApi
     data class Cancel(val target: CancelTarget) : RequestBody
 }
 
+@InternalCapabilityApi
 sealed interface CancelTarget {
+    @InternalCapabilityApi
     data class Request(val requestId: String) : CancelTarget
+    @InternalCapabilityApi
     data class Job(val job: JobReference) : CancelTarget
 }
 
+@InternalCapabilityApi
 data class RuntimeRequest(
     val requestId: String,
     val deadline: Instant,
     val sessionId: String?,
     val projectId: String?,
     val body: RequestBody,
-    val protocolVersion: String = ContractVersion.PROTOCOL,
+    val protocolVersion: String,
 )
 
 data class RuntimeError(
@@ -105,8 +117,10 @@ data class RuntimeResponse(
 }
 
 /** A request that failed the common checks. requestId is empty when it could not be read. */
+@InternalCapabilityApi
 class InvalidEnvelopeException(val requestId: String, val code: String, message: String) : Exception(message)
 
+@InternalCapabilityApi
 object EnvelopeCodec {
     private val ID = Regex("[A-Za-z0-9_.:@/-]{1,${ContractLimits.MAX_ID_LENGTH}}")
 
@@ -140,7 +154,7 @@ object EnvelopeCodec {
 
         fun read(operation: Operation): RuntimeRequest {
             val protocol = json.string("protocolVersion") ?: fail("protocolVersion is missing")
-            if (protocol != ContractVersion.PROTOCOL) {
+            if (protocol !in InterfaceVersions.CLIENT.names()) {
                 fail("protocolVersion $protocol is not supported", ErrorCodes.UNSUPPORTED_PROTOCOL)
             }
             val deadlineText = json.string("deadline") ?: fail("deadline is missing")

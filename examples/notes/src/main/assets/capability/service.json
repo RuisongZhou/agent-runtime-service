@@ -1,8 +1,6 @@
 {
-  "descriptorVersion": "1.0",
   "serviceId": "com.example.notes",
   "serviceVersion": "1.0.0",
-  "spiVersion": "2.0",
   "name": "记事",
   "description": "本机记事本。新增前先搜索，避免重复记录。",
   "capabilities": [

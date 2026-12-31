@@ -40,7 +40,6 @@ class BoundService(
     val entry: CatalogEntry,
     val generation: Long,
     val service: ICapabilityService,
-    val spi: ContractVersion,
     /** Declared capabilities the running Service does not provide as declared. */
     val missing: Map<Pair<String, ContractVersion>, String>,
     /** Keeps progress and events of the Service in order. */
@@ -59,6 +58,9 @@ enum class BindingState(val wire: String) { UNBOUND("unbound"), BINDING("binding
 /**
  * Binding of one catalog entry: unbound, binding or bound. A new generation starts with every bind
  * attempt, and results of older generations are ignored.
+ *
+ * A Service that nobody uses is unbound again, because only the Runtime can end its own binding, and the system
+ * keeps the process for as long as there is one. That is no failure, and the next request binds as usual.
  */
 class ServiceBinding(
     val entry: CatalogEntry,
@@ -81,6 +83,9 @@ class ServiceBinding(
 
         fun onProcessEnded(serviceId: String)
 
+        /** Whether the Runtime has a call, a subscription or a hold of the Service. */
+        fun isUsed(entry: CatalogEntry): Boolean
+
         /** The installed package is not the validated one. */
         fun onOutdated(entry: CatalogEntry)
         fun onConflict(entry: CatalogEntry, conflict: DescriptorCheck.Conflict)
@@ -102,6 +107,20 @@ class ServiceBinding(
     private var lastHealth: String? = null
     private var healthCheckedAt: Instant? = null
 
+    /** Counts the requests for the binding, so that an idle check notices one that arrives in the meantime. */
+    private var uses = 0L
+    private var usedNanos = 0L
+    private var idleTimer: ScheduledFuture<*>? = null
+
+    // Only for the diagnostics.
+    private var usedAt: Instant? = null
+    private var work: Work? = null
+    private var workSinceNanos = 0L
+
+    /** The latest generation that the system ended, not the Runtime. */
+    private var lostGeneration = 0L
+    private val processEndsNanos = ArrayDeque<Long>()
+
     private class Waiter(val wanted: () -> Boolean, val callback: (BindOutcome) -> Unit)
 
     data class Status(
@@ -110,11 +129,24 @@ class ServiceBinding(
         val health: String?,
         val healthCheckedAt: Instant?,
         val missing: Map<Pair<String, ContractVersion>, String>,
+        val usedAt: Instant?,
+        val work: Work?,
+        /** How often the process ended in the last hour while it was in use. */
+        val processEnds: Int,
     )
 
+    /**
+     * What the Service said about its unfinished work when it was last asked. [millis] is the time between the first
+     * and the latest of the answers in a row that named any. What happened before and after them is not known.
+     */
+    data class Work(val count: Int, val checkedAt: Instant, val millis: Long)
+
     fun status(): Status = synchronized(lock) {
+        val now = System.nanoTime()
+        processEndsNanos.removeAll { now - it >= PROCESS_ENDS_NANOS }
         Status(state, if (lane.stuck) "the Service does not answer" else lastFailure,
-            lastHealth, healthCheckedAt, bound?.missing.orEmpty())
+            lastHealth, healthCheckedAt, bound?.missing.orEmpty(),
+            usedAt, work, processEndsNanos.size)
     }
 
     fun state(): BindingState = synchronized(lock) { state }
@@ -140,7 +172,10 @@ class ServiceBinding(
             when {
                 closed -> unavailable("the Service was removed or replaced")
                 lane.stuck -> unavailable("the Service does not answer")
-                current != null -> BindOutcome.Ready(current)
+                current != null -> {
+                    markUsed()
+                    BindOutcome.Ready(current)
+                }
                 !evenAfterFailure && state == BindingState.UNBOUND && System.nanoTime() < retryAtNanos -> unavailable("the Service failed to bind recently")
                 waiters.size >= config.maxBindWaiters ->
                     BindOutcome.Failed(ErrorCodes.RESOURCE_EXHAUSTED, "too many calls are waiting for the Service to bind")
@@ -176,8 +211,15 @@ class ServiceBinding(
                 verify(current, service, started)
             }
 
-            override fun onLost(reason: String) = fail(current, reason)
-            override fun onProcessEnded() = events.onProcessEnded(entry.serviceId)
+            override fun onLost(reason: String) {
+                noteLost(current)
+                fail(current, reason)
+            }
+
+            override fun onProcessEnded() {
+                noteProcessEnd(current)
+                events.onProcessEnded(entry.serviceId)
+            }
         })
         if (opened == null) {
             fail(current, "the system refused to bind the component")
@@ -200,7 +242,7 @@ class ServiceBinding(
                 null
             } else {
                 val check = entry.declaration.compareWith(service.describe())
-                if (check is DescriptorCheck.Match && isCurrent(current)) service.setRuntimeCallbacks(control, eventCallback)
+                if (check is DescriptorCheck.Match && isCurrent(current)) service.setRuntimeCallbacks(entry.interfaceVersion, control, eventCallback)
                 check
             }
         }) { outcome ->
@@ -217,7 +259,7 @@ class ServiceBinding(
                         fail(current, check.reason)
                         events.onConflict(entry, check)
                     }
-                    is DescriptorCheck.Match -> complete(BoundService(entry, current, service, check.spi, check.missing, eventLane), startedNanos)
+                    is DescriptorCheck.Match -> complete(BoundService(entry, current, service, check.missing, eventLane), startedNanos)
                 }
             }
         }
@@ -232,10 +274,12 @@ class ServiceBinding(
             failures = 0
             retryAtNanos = 0
             bindTimer?.cancel(false)
+            markUsed()
             waiters.toList().also { waiters.clear() }
         }
+        checkIdleAfter(config.idleReleaseMillis, result)
         telemetry.time("bind_wait", System.nanoTime() - startedNanos)
-        telemetry.event("binding_ready", "service" to entry.serviceId, "generation" to result.generation, "spi" to result.spi)
+        telemetry.event("binding_ready", "service" to entry.serviceId, "generation" to result.generation, "interface" to entry.interfaceVersion)
         // Holds of an earlier generation are checked before new calls are dispatched.
         events.onBound(result)
         ready.forEach { it.callback(BindOutcome.Ready(result)) }
@@ -253,9 +297,9 @@ class ServiceBinding(
             state = BindingState.UNBOUND
             bound = null
             lastFailure = reason
-            lastHealth = null
-            healthCheckedAt = null
+            forgetHealth()
             bindTimer?.cancel(false)
+            idleTimer?.cancel(false)
             toClose = connection
             connection = null
             dropped = waiters.toList()
@@ -272,6 +316,83 @@ class ServiceBinding(
         events.onLost(entry, current, wasBound)
         // Whoever waited for a replaced component has not tried the new one.
         dropped.forEach { it.callback(BindOutcome.Failed(ErrorCodes.SERVICE_UNAVAILABLE, reason, attempted = !replaced)) }
+    }
+
+    /** Call it with [lock]. */
+    private fun markUsed() {
+        uses++
+        usedNanos = System.nanoTime()
+        usedAt = Instant.now()
+    }
+
+    /** Call it with [lock]. What was known belongs to the binding that just ended. */
+    private fun forgetHealth() {
+        lastHealth = null
+        healthCheckedAt = null
+        work = null
+    }
+
+    private fun noteWork(current: BoundService, count: Int) = synchronized(lock) {
+        if (bound !== current) return@synchronized
+        val now = System.nanoTime()
+        if ((work?.count ?: 0) <= 0) workSinceNanos = now
+        work = Work(count.coerceAtLeast(0), Instant.now(), (now - workSinceNanos) / 1_000_000)
+    }
+
+    private fun noteLost(current: Long) = synchronized(lock) {
+        if (generation == current && state != BindingState.UNBOUND) lostGeneration = current
+    }
+
+    /**
+     * The loss of the connection and the end of the process are reported in any order. Once the Runtime has unbound
+     * the Service, the system may end the process at any time, and that is not counted.
+     */
+    private fun noteProcessEnd(ended: Long) = synchronized(lock) {
+        val inUse = generation == ended && state != BindingState.UNBOUND
+        if (!inUse && lostGeneration != ended) return@synchronized
+        if (processEndsNanos.size == MAX_PROCESS_ENDS) processEndsNanos.removeFirst()
+        processEndsNanos.addLast(System.nanoTime())
+    }
+
+    private fun checkIdleAfter(millis: Long, current: BoundService) = synchronized(lock) {
+        if (bound === current) idleTimer = threads.after(millis) { checkIdle(current) }
+    }
+
+    /**
+     * A call is listed before it asks for the binding, so it either shows in [Events.isUsed] or changes [uses].
+     * The Service is asked last. Only it knows about its jobs and about calls that go on after their deadline.
+     */
+    private fun checkIdle(current: BoundService) {
+        val seen: Long
+        val left: Long
+        synchronized(lock) {
+            if (bound !== current) return
+            seen = uses
+            left = config.idleReleaseMillis - (System.nanoTime() - usedNanos) / 1_000_000
+        }
+        if (left > 0) return checkIdleAfter(left, current)
+        if (events.isUsed(entry)) return checkIdleAfter(config.idleReleaseMillis, current)
+        lane.submit({ current.service.health?.activeWork }) { outcome ->
+            // Without an answer there may still be work.
+            val work = (outcome as? SyncLane.Outcome.Done)?.value
+            if (work != null) noteWork(current, work)
+            val idle = work == 0
+            if (!idle || !release(current, seen)) checkIdleAfter(config.idleReleaseMillis, current)
+        }
+    }
+
+    /** Returns false when the binding was used after [seen]. */
+    private fun release(current: BoundService, seen: Long): Boolean {
+        val toClose = synchronized(lock) {
+            if (bound !== current || uses != seen) return false
+            state = BindingState.UNBOUND
+            bound = null
+            forgetHealth()
+            connection.also { connection = null }
+        }
+        toClose?.close()
+        telemetry.event("binding_released", "service" to entry.serviceId, "generation" to current.generation)
+        return true
     }
 
     /** Ends the binding for good because the entry left the catalog. */
@@ -295,16 +416,22 @@ class ServiceBinding(
             check(isCurrent(current.generation) && allowed())
             current.service.health
         }) { outcome ->
+            val health = (outcome as? SyncLane.Outcome.Done)?.value
             synchronized(lock) {
                 if (bound === current) {
-                    lastHealth = (outcome as? SyncLane.Outcome.Done)?.value
-                        ?.let { wireValueOrNull<HealthStatus>(it.status)?.wire } ?: "unknown"
+                    lastHealth = health?.let { wireValueOrNull<HealthStatus>(it.status)?.wire } ?: "unknown"
                     healthCheckedAt = Instant.now()
                 }
             }
+            if (health != null) noteWork(current, health.activeWork)
             callback(outcome)
         }
     }
 
     private fun unavailable(message: String) = BindOutcome.Failed(ErrorCodes.SERVICE_UNAVAILABLE, message)
+
+    private companion object {
+        const val PROCESS_ENDS_NANOS = 3_600_000_000_000L
+        const val MAX_PROCESS_ENDS = 100
+    }
 }

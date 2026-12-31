@@ -14,5 +14,10 @@ class RuntimeDiagnosticsService : Service() {
             val runtime = application as RuntimeApplication
             return runtime.core.diagnostics(runtime.guests.connectedGuests(), runtime.foreground)
         }
+
+        override fun getLog(after: Long): String {
+            enforceCallingPermission(ContractNames.PERMISSION_DIAGNOSTICS, "Runtime diagnostics")
+            return (application as RuntimeApplication).core.diagnosticLog(after)
+        }
     }
 }

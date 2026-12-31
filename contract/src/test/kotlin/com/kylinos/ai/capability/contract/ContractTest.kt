@@ -1,6 +1,7 @@
 package com.kylinos.ai.capability.contract
 
 import java.io.ByteArrayInputStream
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -11,16 +12,16 @@ import org.junit.Test
 class ContractTest {
     private val schema = """{"type":"object"}"""
 
-    private fun descriptor(capabilities: String, spi: String = "2.0") =
-        """{"descriptorVersion":"1.0","serviceId":"sample","serviceVersion":"1.0.0","spiVersion":"$spi","name":"Sample","capabilities":[$capabilities]}"""
+    private fun descriptor(capabilities: String, extra: String = "") =
+        """{"serviceId":"sample","serviceVersion":"1.0.0","name":"Sample","capabilities":[$capabilities]$extra}"""
 
     private fun capability(id: String = "a.read", version: String = "1.0", extra: String = "") =
         """{"id":"$id","version":"$version","name":"A","encoding":"application/json","inputSchema":"schemas/in.json","mode":"unary"$extra}"""
 
-    private fun parse(descriptor: String, vararg files: Pair<String, String>): ServiceDeclaration {
+    private fun parse(descriptor: String, vararg files: Pair<String, String>, strict: Boolean = false): ServiceDeclaration {
         val content = mapOf("capability/service.json" to descriptor, "capability/schemas/in.json" to schema) + files
-        return DescriptorParser { path, max -> content[path]?.toByteArray()?.also { if (it.size > max) throw DescriptorException("too large") } }
-            .parse("capability/service.json")
+        val packaged = PackageFiles { path, max -> content[path]?.toByteArray()?.also { if (it.size > max) throw DescriptorException("too large") } }
+        return DescriptorParser(strict, packaged).parse("capability/service.json")
     }
 
     private fun rejected(descriptor: String, vararg files: Pair<String, String>): String =
@@ -32,9 +33,40 @@ class ContractTest {
         assertTrue(offered.serves(ContractVersion(1, 0)))
         assertFalse(offered.serves(ContractVersion(1, 3)))
         assertFalse(offered.serves(ContractVersion(2, 0)))
-        assertEquals(ContractVersion(2, 0), ContractVersion.negotiateSpi(ContractVersion(2, 7)))
-        assertNull(ContractVersion.negotiateSpi(ContractVersion(1, 0)))
         listOf("", "1.", "01.0", "1.0.0", "-1", "1.x").forEach { assertNull(it, ContractVersion.parse(it)) }
+    }
+
+    @Test
+    fun bothSidesUseTheHighestInterfaceVersionTheyShare() {
+        val cases = listOf(
+            Triple(VersionRange(1, 3), VersionRange(1, 1), 1),
+            Triple(VersionRange(1, 3), VersionRange(1, 3), 3),
+            Triple(VersionRange(2, 4), VersionRange(1, 3), 3),
+            Triple(VersionRange(3, 4), VersionRange(1, 2), null),
+        )
+        for ((sdk, runtime, expected) in cases) {
+            assertEquals("$sdk with $runtime", expected, sdk.highestCommon(runtime))
+            assertEquals("$runtime with $sdk", expected, runtime.highestCommon(sdk))
+        }
+        assertThrows(IllegalArgumentException::class.java) { VersionRange(0, 1) }
+        assertThrows(IllegalArgumentException::class.java) { VersionRange(2, 1) }
+        assertEquals("the first released version is supported for good", listOf(1, 1), listOf(InterfaceVersions.SERVICE.min, InterfaceVersions.CLIENT.min))
+    }
+
+    /** The API snapshot has the names of constants, not their values. Other versions depend on the values. */
+    @Test
+    fun namesOnTheWireMatchTheSnapshot() {
+        val constants = listOf(ContractNames::class.java, ErrorCodes::class.java, ContractLimits::class.java).flatMap { owner ->
+            owner.fields.filter { it.name != "INSTANCE" }.map { "${owner.simpleName}.${it.name} = ${it.get(null)}" }
+        }
+        val values = listOf(
+            CallStatus.entries, Execution.entries, RetryPolicy.entries, InteractionMode.entries, SessionRequirement.entries,
+            UserInteraction.entries, HoldState.entries, HealthStatus.entries, Operation.entries,
+        ).flatten().map { "${it.javaClass.simpleName}.${it.name} = ${(it as WireEnum).wire}" }
+        val current = (constants + values).sorted()
+        val snapshot = File("api/names.txt")
+        if (System.getenv("UPDATE_NAMES") != null) snapshot.writeText(current.joinToString("\n", postfix = "\n"))
+        assertEquals("run with UPDATE_NAMES=1 after an intended change", snapshot.readLines().joinToString("\n"), current.joinToString("\n"))
     }
 
     @Test
@@ -56,21 +88,47 @@ class ContractTest {
     }
 
     @Test
-    fun unknownResourceIsolatesOnlyThatCapability() {
-        val declaration = parse(descriptor(capability() + "," + capability(id = "b.act", extra = ""","exclusiveResource":"system.audio"""")))
-        assertEquals(listOf("a.read"), declaration.capabilities.map { it.id })
-        assertEquals("b.act", declaration.isolated.single().id)
+    fun anUnknownValueIsolatesOnlyThatCapability() {
+        val fields = listOf("exclusiveResource", "session", "retryPolicy", "interaction")
+        val newer = fields.associateWith { capability(id = "b.act", extra = ""","$it":"later"""") } + mapOf(
+            "mode" to capability(id = "b.act").replace("\"unary\"", "\"later\""),
+            "encoding" to capability(id = "b.act").replace("application/json", "later"),
+            "combines" to capability(id = "b.act", extra = ""","combines":["job","later"]"""),
+        )
+        for ((field, capability) in newer) {
+            val declaration = parse(descriptor(capability() + "," + capability))
+            assertEquals(field, listOf("a.read"), declaration.capabilities.map { it.id })
+            assertEquals(IsolatedCapability("b.act", "1.0", "$field has the unknown value later"), declaration.isolated.single())
+            assertTrue(assertThrows(DescriptorException::class.java) { parse(descriptor(capability), strict = true) }.message!!.contains(field))
+        }
+    }
+
+    @Test
+    fun unknownFieldsAreIgnoredOnTheDeviceAndRefusedAtBuildTime() {
+        val typo = descriptor(capability(extra = ""","cancelable":true"""))
+        assertFalse(parse(typo).capabilities.single().cancellable)
+        assertTrue(assertThrows(DescriptorException::class.java) { parse(typo, strict = true) }.message!!.contains("cancelable"))
+        val later = descriptor(capability(), extra = ""","later":{"a":1}""")
+        assertEquals(1, parse(later).capabilities.size)
+        assertTrue(assertThrows(DescriptorException::class.java) { parse(later, strict = true) }.message!!.contains("later"))
+        parse(descriptor(capability(), extra = ""","descriptorVersion":"1.0""""), strict = true)
+    }
+
+    /** The Service computes the digest with its own SDK, the Runtime with another version of the same code. */
+    @Test
+    fun theContractDigestNeverChanges() {
+        val capability = parse(descriptor(capability(extra = ""","details":{"b":1,"a":[1.0,"\u00e9"]},"later":true"""))).capabilities.single()
+        assertEquals("8798ea0ebc21cf0df4abfa011cf249e43bee941e1ebce4a1bc74d39a61309085", capability.contractDigest)
     }
 
     @Test
     fun invalidDescriptorsAreRejectedWithTheReason() {
         assertTrue(rejected("{").contains("JSON"))
         assertTrue(rejected(descriptor(capability() + "," + capability(version = "1.4"))).contains("twice"))
-        assertTrue(rejected(descriptor(capability(extra = ""","retryPolicy":"maybe""""))).contains("retryPolicy"))
+        assertTrue(rejected(descriptor(capability(extra = ""","retryPolicy":1"""))).contains("retryPolicy"))
         assertTrue(rejected(descriptor(capability(extra = ""","cancellable":"yes""""))).contains("cancellable"))
         assertTrue(rejected(descriptor("")).contains("empty"))
-        assertTrue(rejected(descriptor(capability()).replace("application/json", "text/plain")).contains("encoding"))
-        assertTrue(rejected(descriptor(capability()).replace("\"descriptorVersion\":\"1.0\"", "\"descriptorVersion\":\"2.0\"")).contains("descriptorVersion"))
+        assertTrue(rejected(descriptor(capability(), extra = ""","descriptorVersion":"2.0"""")).contains("descriptorVersion"))
     }
 
     @Test
@@ -101,7 +159,6 @@ class ContractTest {
         val fewer = declaration.toSpi().also { it.capabilities = it.capabilities.copyOf(1).requireNoNulls() }
         assertEquals(1, (declaration.compareWith(fewer) as DescriptorCheck.Match).missing.size)
         assertTrue(declaration.compareWith(declaration.toSpi().also { it.serviceId = "other" }) is DescriptorCheck.Conflict)
-        assertTrue(declaration.compareWith(declaration.toSpi().also { it.spiVersion = "2.1" }) is DescriptorCheck.Conflict)
     }
 
     @Test

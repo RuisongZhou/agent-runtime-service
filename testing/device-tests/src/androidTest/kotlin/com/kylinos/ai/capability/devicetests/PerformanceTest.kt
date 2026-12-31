@@ -67,7 +67,37 @@ class PerformanceTest {
                 put("pssKiB", pss.substringAfter("TOTAL PSS:").trim().substringBefore(' ').toLong())
             }
         }
+        idle()
         save()
+    }
+
+    /** What the idle time is weighed against: the time of the next call and the memory of a Service that stays. */
+    private fun idle() {
+        Device.setIdleMillis(500)
+        try {
+            CleanDevice.prepare("alpha")
+            TestApp().use { app ->
+                fun released() = eventually("released") { Device.bindingState("alpha") == "unbound" }
+                fun pss() = Device.shell("dumpsys meminfo com.example.fixture.alpha").lines().first { "TOTAL PSS:" in it }
+                    .substringAfter("TOTAL PSS:").trim().substringBefore(' ').toLong()
+                assertOk(app.call("alpha", "echo"))
+                val bound = pss()
+                record("call.firstAfterReleaseProcessAlive", List(15) {
+                    released()
+                    micros { assertOk(app.call("alpha", "echo")) }
+                }) { put("pssKiBBound", bound) }
+                record("call.firstAfterReleaseProcessEnded", List(15) {
+                    released()
+                    Device.crash("alpha")
+                    micros { assertOk(app.call("alpha", "echo")) }
+                })
+                released()
+                report["idle"] = buildJsonObject { put("pssKiBReleased", pss()) }
+            }
+        } finally {
+            Device.setIdleMillis(0)
+            Device.shell("am force-stop $RUNTIME")
+        }
     }
 
     private fun catalog() {

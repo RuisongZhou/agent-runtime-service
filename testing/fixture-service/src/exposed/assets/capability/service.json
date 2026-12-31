@@ -1,8 +1,6 @@
 {
-    "descriptorVersion": "1.0",
     "serviceId": "fixture.exposed",
     "serviceVersion": "1.0.0",
-    "spiVersion": "2.0",
     "name": "Fixture fixture.exposed",
     "description": "Test Service without business meaning",
     "capabilities": [
