@@ -30,8 +30,6 @@ Service 是提供能力的 Android 组件，写在你自己的 APK 里。装到�
   - [安装和试调](#安装和试调)
   - [找个 Agent 试一试](#找个-agent-试一试)
 - [五、调用能力](#五调用能力)
-  - [应用怎么调用](#应用怎么调用)
-  - [应用怎么获得授权](#应用怎么获得授权)
   - [兼顾两类调用方](#兼顾两类调用方)
   - [在 Service 里调用其他 Service](#在-service-里调用其他-service)
 - [六、上线和升级](#六上线和升级)
@@ -72,11 +70,9 @@ flowchart LR
 
 ### 选择标识和参数名
 
-- 自有服务用 `memory`、`phone`、`personal` 这样的短词作 `serviceId`。不带点的标识只接受与 Runtime 同签名或已配置可信证书的应用。第三方用域名倒写，例如 `com.example.notes`。用户点击「允许」不会授予短名资格。
-- 能力名用动词，如 `search`、`add`。要区分对象时用「对象.动词」，如 `tag.list`，不要把服务名再写一遍。
-- 参数用完整单词和小驼峰，编号以 `Id` 结尾，如 `noteId`。固定选项用有含义的词，如 `summary` 和 `detail`，不用数字代号。协议字段 `serviceId`、`capabilityId`、`sessionId` 等保持原名。
+第三方的 `serviceId` 用域名倒写，例如 `com.example.notes`。发布后不要再改，否则 Runtime 会把它当成另一个 Service，用户得重新授权。
 
-`serviceId` 发布后不要再改，否则 Runtime 会把它当成另一个 Service，用户得重新授权。
+能力名用动词，如 `search`、`add`。参数用完整单词和小驼峰，如 `noteId`。自有服务的短标识、能力名怎么区分对象等完整规则见[命名规则](../reference/service-api.md#命名规则)。
 
 ### 写好说明
 
@@ -109,15 +105,11 @@ call.fail("CONFLICT", "这条记事已被修改，请重新搜索后再试", Exe
 
 ### 重试和确认
 
-调用方收不到结果时，会按 `retryPolicy` 决定怎么办。表里的幂等键是调用方给一次操作的唯一编号，重试时沿用同一个。
+调用方收不到结果时，会按你声明的 `retryPolicy` 决定能不能再试一次，完整规则见[重试规则](../reference/results-and-errors.md#重试规则)。这样选择：
 
-| 取值 | 适合 | 调用方会怎么做 |
-|---|---|---|
-| `read_only` | 查询 | 直接再调用一次 |
-| `safe` | 能按幂等键去重的写入 | 用同一个键重试 |
-| `unsafe` | 点击、发送等无法去重的操作 | 先查询当前状态，再决定 |
-
-写入尽量做成 `safe`，做不到就如实写 `unsafe`，并提供查询状态的能力。
+- 查询写 `read_only`。
+- 写入尽量做成 `safe`：调用方每次都会带上幂等键，也就是一次操作的唯一编号，你按它去重。
+- 点击、发送等无法去重的操作如实写 `unsafe`，并提供查询状态的能力。
 
 支付、发送、删除这类操作要让用户在屏幕上确认，由你的 Service 弹出界面。不要用 `confirmed: true` 这样的参数代替，Agent 自己就能填上。会弹出界面的能力还要声明 `exclusiveResource`，写法见[需要用户确认的操作](#需要用户确认的操作)。
 
@@ -505,41 +497,7 @@ runtime-cli call com.example.notes search 1.0 '{"query":"牛奶"}'
 
 ## 五、调用能力
 
-应用使用同一套能力，你不用再写接口。
-
-### 应用怎么调用
-
-应用引入 `client-sdk` 后（见[添加依赖](#添加依赖)），可以这样调用：
-
-```kotlin
-val client = RuntimeClient(context, "记事本", object : RuntimeClient.Listener {
-    override fun onConnected(welcome: Welcome) = show("可以使用")
-    override fun onAccessPending() = show("请打开「Runtime 管理」，允许本应用使用记事")
-    override fun onRefused(error: Exception) = show("无法使用：${error.message}")
-})
-
-fun add(text: String, key: String) = client.call(
-    serviceId = "com.example.notes",
-    capabilityId = "add",
-    version = "1.0",
-    payload = buildJsonObject { put("text", text) },
-    idempotencyKey = key,
-).result.thenAccept { response ->
-    when (response.status) {
-        CallStatus.OK -> show("已保存")
-        CallStatus.UNKNOWN -> show("不确定是否已保存，请用同一个键重试")
-        else -> show("没有保存：${response.error?.message}")
-    }
-}
-```
-
-`call` 不会阻塞当前线程，默认等 10 秒，可以用 `timeout` 参数修改。创建客户端后可以马上调用，还没连上 Runtime 时，SDK 会在这段时间内自动等待。用户还没有允许时，调用立即失败，错误码是 `ACCESS_PENDING`。这些回调不一定在主线程上，更新界面前要切换线程。整个进程共用一个客户端就够了。
-
-### 应用怎么获得授权
-
-与 Runtime 同签名的应用和系统特权应用可以直接使用，其他应用要经用户允许。第一次连接时，SDK 会自动提交申请并回调 `onAccessPending`，这时应提示用户去「Runtime 管理」处理。用户允许后 SDK 会自动连上，不用重启应用。
-
-用户拒绝或撤销后，应用会收到 `onRefused`。此时不要自动重新申请，放一个按钮，等用户点击后再调用 `requestAccess()`。如果是撤销，用户还要先在「Runtime 管理」里恢复接入。其他情况见[应用的授权状态](../reference/service-api.md#应用的授权状态)。
+应用使用同一套能力，你不用再写接口。应用怎么引入 SDK、获得授权和发起调用，见[在 Android 应用里调用能力](call-from-android.md)。本节说明你的 Service 要注意什么。
 
 ### 兼顾两类调用方
 
@@ -639,7 +597,7 @@ val key = UUID.nameUUIDFromBytes("${call.callerId}\n${call.idempotencyKey}".toBy
 
 ### 升级 SDK
 
-只需要看 SDK 版本，不用考虑设备上的 Runtime 是哪个版本。用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用：
+只需要看 SDK 版本，不用考虑设备上的 Runtime 是哪个版本。用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用。对开发者的影响如下，完整规则见[版本规则](../design/runtime-service.md#44-版本规则)：
 
 - **Runtime 更新后**，已发布的应用不用重新构建。
 - **SDK 比 Runtime 新时**，原有功能照常使用。只有用到新功能的地方受影响：调用返回 `RUNTIME_OUTDATED` 且没有执行，Service 的那一项能力停用，「Runtime 管理」显示“更新 Runtime 后可用”。

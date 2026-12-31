@@ -4,9 +4,10 @@
 
 ## 命名规则
 
-自有服务的 `serviceId` 用短词，如 `memory`、`phone`、`personal`；第三方用域名倒写，如 `com.example.notes`。不含点的短名要求与 Runtime 同签名或证书已配置为可信。手动允许应用不改变签名信任。
-
-能力 `id` 用动词，需要区分对象时用「对象.动词」，如 `tag.list`，不重复服务名。业务参数用完整单词和小驼峰，编号以 `Id` 结尾，如 `noteId`；固定选项使用有含义的词，不使用数字代号。协议字段名不变。
+- **`serviceId`**：第三方用域名倒写，如 `com.example.notes`。自有服务用短词，如 `memory`、`phone`、`personal`。不含点的短标识只接受与 Runtime 同签名或证书已配置为可信的应用，用户点「允许」不能解除这个限制。发布后不要再改，否则 Runtime 会把它当成另一个 Service，用户得重新授权。
+- **能力 `id`**：用动词，如 `search`、`add`。需要区分对象时用「对象.动词」，如 `tag.list`。不重复服务名。
+- **业务参数**：用完整单词和小驼峰，编号以 `Id` 结尾，如 `noteId`。固定选项用有含义的词，如 `summary` 和 `detail`，不用数字代号。
+- **协议字段**：`serviceId`、`capabilityId`、`sessionId` 等保持原名。
 
 ## 描述符字段
 
@@ -16,7 +17,7 @@
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `serviceId` | 是 | 全局标识，第三方用域名倒写。发布后不要改 |
+| `serviceId` | 是 | 全局标识，见[命名规则](#命名规则)。发布后不要改 |
 | `serviceVersion` | 是 | 你的发布版本，只用于显示和诊断 |
 | `name` | 是 | 用户和 Agent 都会看到 |
 | `description` | 否 | 会附在这个 Service 的每个工具说明里，只写各项能力都需要知道的内容 |
@@ -142,18 +143,3 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 | 虚拟机 | `guest:虚拟机标识` | 由管理虚拟机的组件决定 |
 
 `callerName` 可能重名，也可能由对方自报，只用于显示。`sessionId` 和 `projectId` 由调用方填写，不能作为权限依据。
-
-## 应用的授权状态
-
-与 Runtime 同签名的应用和系统特权应用自动获得 `ACCESS_RUNTIME` 权限，可以使用全部已启用的服务。其他应用由用户允许，之后可能遇到：
-
-| 发生的事 | 应用收到 | 怎么恢复 |
-|---|---|---|
-| 用户拒绝，或 5 分钟内没有处理 | `onRefused` | 用户要求时调用 `requestAccess()` |
-| 用户撤销接入 | 正在执行的调用完成后断开，然后 `onRefused` | 用户先在「Runtime 管理」点「恢复接入」，应用再调用 `requestAccess()` 或重新创建客户端 |
-| 用户移出名单 | 同上 | 调用 `requestAccess()` |
-| 用户改了勾选的服务 | `onCatalogChanged`，取消的服务返回 `CAPABILITY_UNAVAILABLE` | 由用户重新勾选 |
-| 用同一证书更新，或重启 | 自动重连 | 不需要处理 |
-| 换了签名证书 | 视为另一个应用，重新申请 | 用户先移出旧记录，再允许 |
-
-每个应用 10 分钟内最多申请 6 次。授权属于整个应用，应用里运行的 Agent 与它共用一条授权和 4 个连接名额。使用共享 UID 或多个签名证书的应用无法接入，Runtime 只接受与它在同一 Android 用户下的应用。

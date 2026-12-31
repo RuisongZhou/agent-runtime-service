@@ -46,13 +46,13 @@ Guest Bridge 内置在虚拟机镜像中，是 Guest 访问宿主的唯一出口
 | 组件 | 职责 | 持有的状态 |
 |---|---|---|
 | Harness | 管理 Agent 会话，规划和决策，选择能力与参数，编排跨 Service 流程，根据结果决定继续、修复或停止 | 会话、任务计划和检查点 |
-| Guest Bridge | 为虚拟机内的 CLI、SDK 和 MCP 统一连接宿主，复用连接，转发请求和通知 | 可重建的连接，以及在途请求和订阅的归属 |
-| RuntimeService | 准入、发现、路由、转发、限流、超时、取消、共享资源协调和运行观测 | 可重建的目录、连接和在途调用，以及 Service 准入、标识归属、智能体授权和资源占用记录 |
+| Guest Bridge | 见[模块边界](modules.md) | 可重建的连接，以及在途请求和订阅的归属 |
+| RuntimeService | 见[模块边界](modules.md) | 可重建的目录、连接和在途调用，以及 Service 准入、标识归属、智能体授权和资源占用记录 |
 | MemoryService | 对话记忆的记录、检索和恢复 | 记忆记录与索引 |
 | FusionSearch | 设备多源搜索和内容同步 | 同步进度与业务索引 |
 | PhoneUseService | 提供界面操作能力，声明资源需求并报告占用状态 | 业务会话与实际执行状态 |
 
-代码中各模块的输入、输出和不负责的事项见[模块边界](modules.md)。
+本仓库各模块的职责、输入、输出和不负责的事项都写在[模块边界](modules.md)里，上表只补充仓库之外的组件和状态归属。
 
 ### 2.3 边界原则
 
@@ -261,24 +261,13 @@ Runtime 从宿主确认调用主体并向 Service 注入 `callerId`。Harness �
 
 ### 5.4 调用结果
 
-| 状态 | 含义 | 调用方的处理 |
-|---|---|---|
-| ok | 本次调用已完成 | 使用结果或返回的引用 |
-| accepted | Service 已受理长任务 | 凭 JobRef 查询或取消，受理回执不代表任务完成 |
-| error | 未派发或 Service 明确报告失败 | 结合错误码与可选的 error.execution 判断已产生的影响 |
-| unknown | 请求已派发，但没有收到确定结果 | 按能力声明的重试规则处理 |
+每次调用得到 `ok`、`accepted`、`error` 或 `unknown` 四种状态之一。各状态的含义、执行影响和重试规则见[返回结果与错误码](../reference/results-and-errors.md)，设计上有三点：
 
-仅 `error` 状态可带 `error.execution`。`not_started` 表示确认未执行，`partial` 表示部分执行，`executed` 表示已执行并产生影响。省略时执行影响未知。`unknown` 表示缺少权威回执。即使失败已确认，也不能推断操作没有发生。
+- **失败和未知分开。** `error` 表示未派发或 Service 明确报告失败，可用 `error.execution` 说明执行影响。`unknown` 表示请求已派发但缺少权威回执。即使失败已确认，也不能推断操作没有发生。
+- **受理和完成分开。** `accepted` 只表示 Service 已受理长任务，凭 JobRef 查询或取消。
+- **能否重试由能力声明。** 分为只读、可安全重试和不可重试，未声明时按不可重试处理。Harness 据此处理结果或执行影响未知的情况，重试时新建 requestId。
 
-每项能力声明重试规则，Harness 按下表处理结果或执行影响未知的情况。
-
-| 重试规则 | 适用能力 | 结果未知时的处理 |
-|---|---|---|
-| 只读 | 查询、搜索、读取快照 | 直接重试 |
-| 可安全重试 | Service 按公共字段 idempotencyKey 判重的操作 | 新建 requestId，复用原键及原业务参数 |
-| 不可重试 | 点击、输入、发送等重复执行会产生新影响的操作 | 先查询任务或现场，确认未执行后再发起，无法确认时交给用户 |
-
-未声明重试规则的能力按不可重试处理。平台不自动重放请求。能力要求用户确认时，Harness 按该能力的契约处理。取消受理与任务最终状态分别报告，取消前已完成的动作可能保留。对支持幂等受理的任务，即使首次回执丢失，也能按 §12.1 取回原任务。
+平台不自动重放请求。能力要求用户确认时，Harness 按该能力的契约处理。取消受理与任务最终状态分别报告，取消前已完成的动作可能保留。对支持幂等受理的任务，即使首次回执丢失，也能按 §12.1 取回原任务。
 
 ## 6. 交互模式与消息传递
 
@@ -561,11 +550,7 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 
 ## 10. 模块与依赖
 
-- **Contract** 发布对上调用接口、统一 Service 接口 ICapabilityService（AIDL，下文简称 SPI）、回调、封套、版本规则和描述符约定。Contract 独立发布，无 Runtime 或业务依赖。
-- **Service SDK → Contract**。SDK 提供描述符生成与校验、SPI 桩及回调封装，供 Service 开发者选用。
-- **各 Service → Contract**。Service 在自己的 APK 中实现 ICapabilityService，业务源码留在 APK 内部。
-- **Runtime Client SDK → Contract 的对上接口与通用数据约定**。通用 CLI、MCP 和 Bridge 通过该 SDK 接入。客户端通过发现结果理解能力与 Schema，可独立更新业务包装。
-- **RuntimeService → Contract**。RuntimeService 的编译依赖中没有任何 Service 的业务模块、AIDL、SDK 或数据结构，目录无需硬编码包名。
+各模块的依赖关系见[模块边界](modules.md#依赖关系)。核心约束是 RuntimeService 只依赖 Contract：编译依赖中没有任何 Service 的业务模块、AIDL、SDK 或数据结构，目录无需硬编码包名。Contract 独立发布，包含对上调用接口、统一 Service 接口 ICapabilityService（AIDL，下文简称 SPI）、回调、封套、版本规则和描述符约定，不依赖 Runtime 或业务代码。
 
 新 Service 直接实现 ICapabilityService。MemoryService、FusionSearch 等已有业务接口的 Service，可以在自己的 APK 内增加一层适配代码，把 ICapabilityService 请求转换为原有调用，原接口保持不变。适配代码属于该 Service，不单独部署。
 
@@ -588,7 +573,7 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 | protocolVersion | 对上调用封套版本，按 §4.4 协商，与服务接口版本相互独立 |
 | descriptorVersion | 描述符格式版本，可省略，省略时为 `1.0`。主版本不是 1 时拒绝 |
 
-- `serviceId` 归第一个符合命名要求并启用它的 Service。Runtime 以系统提供的包名和当前签名证书确定归属。后来声明同一标识的其他应用即使已获允许，也不能启用这项 Service，管理页显示“标识已被占用”。原服务继续工作。第三方使用域名倒写，如 `com.example.ocr`。不含点的短名仅供与 Runtime 同签名或证书已配置为可信的应用使用，检查在分配标识前完成。用户允许不能跳过检查；撤销签名信任时释放相应短名。
+- `serviceId` 归第一个符合命名要求并启用它的 Service。Runtime 以系统提供的包名和当前签名证书确定归属。后来声明同一标识的其他应用即使已获允许，也不能启用这项 Service，管理页显示“标识已被占用”。原服务继续工作。命名要求见[命名规则](../reference/service-api.md#命名规则)，检查在分配标识前完成。用户允许不能跳过检查；撤销签名信任时释放相应短名。
 - 停用或卸载不释放标识。不同包名的应用须等原记录移除后才能取得标识。同包换证书按 §4.3 处理。两种情况下均须重新勾选，不能按相同的 `serviceId` 继承智能体授权。
 - 单个描述符内的能力重复 ID 与版本、非法字段或 Schema 引用按描述符校验失败处理。
 - 描述符缺失、超限、解析异常、权限失配及没有共同的接口版本时隔离相应 Service。先核对接口版本，再读取描述符。

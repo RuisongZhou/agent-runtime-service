@@ -122,7 +122,7 @@ Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟
 
 外部 Service 可用[离线 Maven 包或源码组合构建](../guides/develop-service.md#添加依赖)。两个 SDK 都通过 `api` 传递同一份 `contract`。构建 APK 不需要平台实现或其他 Service；运行时调用能力仍需要设备上有 Runtime、提供该能力的 Service 和相应授权。
 
-三个构件共用根构建脚本的 `sdkVersion`（当前为 `1.0.0-alpha.2`）。按 SDK 的公开 API 变更发版：不兼容改动升主版本，兼容新增升次版本，修复升补丁版本。Runtime APK 单独发版，不要求与 SDK 同版。双方能否通信由 `InterfaceVersions` 里的接口版本决定，不比较构件版本，规则见[设计文档 §4.4](runtime-service.md#44-版本规则)。
+三个构件共用根构建脚本的 `sdkVersion`。按 SDK 的公开 API 变更发版：不兼容改动升主版本，兼容新增升次版本，修复升补丁版本。Runtime APK 单独发版，不要求与 SDK 同版。双方能否通信由 `InterfaceVersions` 里的接口版本决定，不比较构件版本，规则见[设计文档 §4.4](runtime-service.md#44-版本规则)。
 
 `contract` 的一部分内容只供 Runtime 和 SDK 使用，标有 `@InternalCapabilityApi`。本仓库的模块在根构建脚本里统一允许使用，外部应用直接使用会编译失败。
 
