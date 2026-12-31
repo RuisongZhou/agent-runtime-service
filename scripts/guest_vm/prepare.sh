@@ -29,5 +29,5 @@ mountpoint -q $root/dev || mount -o bind /dev $root/dev
 mountpoint -q $root/proc || mount -t proc proc $root/proc
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR=/tmp
 chroot $root /sbin/apk update
-chroot $root /sbin/apk add --no-progress qemu-system-aarch64 linux-virt
+chroot $root /sbin/apk add --no-progress qemu-system-aarch64 linux-virt virtiofsd
 chroot $root /usr/bin/qemu-system-aarch64 --version"

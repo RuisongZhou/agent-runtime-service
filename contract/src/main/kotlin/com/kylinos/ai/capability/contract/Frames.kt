@@ -5,6 +5,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -12,7 +13,8 @@ import kotlinx.serialization.json.put
 
 /**
  * Framing for stream transports: a big-endian uint32 length followed by a UTF-8 JSON object
- * {"type": ..., "body": {...}}. See contract/wire/README.md.
+ * {"type": ..., "body": {...}}. With the highest bit of the length set, another uint32 length and that many bytes
+ * of file content follow the JSON. See contract/wire/README.md.
  */
 @InternalCapabilityApi
 object Frames {
@@ -41,25 +43,28 @@ object Frames {
     /** Type of a frame whose content is not a valid message. Its length was fine, so the stream goes on. */
     const val MALFORMED = "malformed"
 
-    fun encode(type: String, body: JsonElement): ByteArray {
+    internal const val CONTENT_FOLLOWS = 1 shl 31
+
+    fun encode(type: String, body: JsonElement, content: ByteArray? = null): ByteArray {
         val json = buildJsonObject {
             put("type", type)
             put("body", body)
         }.toUtf8()
-        val frame = ByteArray(4 + json.size)
-        for (i in 0 until 4) frame[i] = (json.size ushr (24 - 8 * i)).toByte()
-        json.copyInto(frame, 4)
-        return frame
+        val frame = ByteBuffer.allocate(4 + json.size + if (content == null) 0 else 4 + content.size)
+        frame.putInt(if (content == null) json.size else json.size or CONTENT_FOLLOWS).put(json)
+        if (content != null) frame.putInt(content.size).put(content)
+        return frame.array()
     }
 
-    fun write(output: OutputStream, type: String, body: JsonElement) {
-        output.write(encode(type, body))
+    fun write(output: OutputStream, type: String, body: JsonElement, content: ByteArray? = null) {
+        output.write(encode(type, body, content))
         output.flush()
     }
 }
 
+/** [content] is a part of a file. Null when the frame carries none, which differs from an empty one. */
 @InternalCapabilityApi
-data class Frame(val type: String, val body: JsonObject)
+data class Frame(val type: String, val body: JsonObject, val content: ByteArray? = null)
 
 /** Broken framing cannot be resynchronised, so the stream must be closed. */
 @InternalCapabilityApi
@@ -73,14 +78,15 @@ class FrameReader(input: InputStream) {
     fun next(): Frame? {
         val first = input.read()
         if (first < 0) return null
-        val length = (first shl 24) or (input.readUnsignedByte() shl 16) or
+        val header = (first shl 24) or (input.readUnsignedByte() shl 16) or
             (input.readUnsignedByte() shl 8) or input.readUnsignedByte()
-        if (length <= 0 || length > Frames.MAX_FRAME_BYTES) throw FrameException("invalid frame length")
-        val bytes = ByteArray(length)
-        try {
-            input.readFully(bytes)
-        } catch (e: EOFException) {
-            throw FrameException("stream ended inside a frame")
+        val length = header and Frames.CONTENT_FOLLOWS.inv()
+        if (length !in 1..Frames.MAX_FRAME_BYTES) throw FrameException("invalid frame length")
+        val bytes = read(length)
+        val content = if (header == length) null else {
+            val size = input.readInt()
+            if (size !in 0..ContractLimits.MAX_FILE_CHUNK_BYTES) throw FrameException("invalid content length")
+            read(size)
         }
         // A stream can carry many callers. One bad message must not end it for the others.
         val json = try {
@@ -88,7 +94,13 @@ class FrameReader(input: InputStream) {
         } catch (e: MalformedJsonException) {
             return MALFORMED
         }
-        return Frame(json.string("type") ?: return MALFORMED, json["body"] as? JsonObject ?: return MALFORMED)
+        return Frame(json.string("type") ?: return MALFORMED, json["body"] as? JsonObject ?: return MALFORMED, content)
+    }
+
+    private fun read(length: Int) = try {
+        ByteArray(length).also(input::readFully)
+    } catch (e: EOFException) {
+        throw FrameException("stream ended inside a frame")
     }
 
     private companion object {

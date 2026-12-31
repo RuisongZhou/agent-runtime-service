@@ -2,17 +2,20 @@
 //! without rebuilding or restarting this adapter.
 
 mod access;
+mod files;
 mod tools;
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use access::Gate;
 pub use access::Pairing;
-use runtime_client::{Call, Client, ConnectError, Context, Endpoint, Notice, Stream};
+use files::Files;
+use runtime_client::{Call, Client, ConnectError, Context, Endpoint, Notice, Response, Stream};
 use serde_json::{Value, json};
 use tools::{Catalog, KEY_META, Target};
 
@@ -24,6 +27,7 @@ struct Server {
     endpoint: Endpoint,
     context: Context,
     timeout: Duration,
+    files: Files,
     /// Set when the user has to allow this agent first. It then owns all attempts to connect.
     gate: Option<Arc<Gate>>,
     client: Mutex<Option<Client>>,
@@ -80,9 +84,16 @@ enum Running {
     Sent(Client, String),
 }
 
-/// For guests, whose host vouches for them.
-pub fn serve(input: impl BufRead, output: impl Write + Send + 'static, endpoint: Endpoint, context: Context, timeout: Duration) {
-    run(input, output, endpoint, context, timeout, None);
+/// For guests, whose host vouches for them. Files for the Agent go to `files`, or to a temporary directory.
+pub fn serve(
+    input: impl BufRead,
+    output: impl Write + Send + 'static,
+    endpoint: Endpoint,
+    context: Context,
+    timeout: Duration,
+    files: Option<PathBuf>,
+) {
+    run(input, output, endpoint, context, timeout, files, None);
 }
 
 /// For agents in other apps of the device, which the user has to allow first.
@@ -92,9 +103,10 @@ pub fn serve_paired(
     endpoint: Endpoint,
     context: Context,
     timeout: Duration,
+    files: Option<PathBuf>,
     pairing: Pairing,
 ) {
-    run(input, output, endpoint, context, timeout, Some(pairing));
+    run(input, output, endpoint, context, timeout, files, Some(pairing));
 }
 
 fn run(
@@ -103,6 +115,7 @@ fn run(
     endpoint: Endpoint,
     context: Context,
     timeout: Duration,
+    files: Option<PathBuf>,
     pairing: Option<Pairing>,
 ) {
     let server = Arc::new(Server {
@@ -110,6 +123,7 @@ fn run(
         endpoint,
         context,
         timeout,
+        files: Files::new(files),
         gate: pairing.map(|pairing| Arc::new(Gate::new(pairing))),
         client: Mutex::default(),
         catalog: RwLock::default(),
@@ -127,6 +141,7 @@ fn run(
             Err(_) => server.send(&json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "not valid JSON"}})),
         }
     }
+    server.files.end();
 }
 
 impl Drop for Server {
@@ -384,15 +399,27 @@ impl Server {
                 .as_str()
                 .map_or_else(runtime_client::new_id, str::to_owned)
         });
-        let arguments = &params["arguments"];
+        let until = Instant::now() + self.timeout;
+        let mut data = match &params["arguments"] {
+            Value::Null => json!({}),
+            arguments => arguments.clone(),
+        };
+        let files = match self.files.send(&client, &target.files, &mut data, until) {
+            Ok(files) => files,
+            Err((code, reason)) => {
+                let response = Response::not_started(&runtime_client::new_id(), code, &reason);
+                return Ok(tools::result(&response, key.as_deref()));
+            }
+        };
         let pending = client.call(Call {
             service: target.service,
             capability: target.capability,
             version: target.version,
-            data: if arguments.is_null() { json!({}) } else { arguments.clone() },
+            data,
             context: self.context.clone(),
             idempotency_key: key.clone(),
-            timeout: self.timeout,
+            files,
+            timeout: until.saturating_duration_since(Instant::now()),
         });
         let request_id = pending.request_id.clone();
         let before = self
@@ -406,8 +433,9 @@ impl Server {
         if let Some(token) = params["_meta"].get("progressToken") {
             self.progress.lock().unwrap().insert(request_id.clone(), token.clone());
         }
-        let response = pending.wait();
+        let mut response = pending.wait();
         self.progress.lock().unwrap().remove(&request_id);
+        self.files.receive(&client, &mut response.body, until);
         Ok(tools::result(&response, key.as_deref()))
     }
 

@@ -1,5 +1,6 @@
 package com.kylinos.ai.capability.client
 
+import android.os.ParcelFileDescriptor
 import android.os.RemoteException
 import com.kylinos.ai.capability.api.IRuntime
 import com.kylinos.ai.capability.api.IRuntimeClientCallback
@@ -37,12 +38,17 @@ internal class RuntimeConnection private constructor(private val remote: IRuntim
     }
 
     /** Throws [RemoteException] when the request was not delivered. */
-    fun send(operation: Operation, message: ByteArray) = when (operation) {
+    fun send(operation: Operation, message: ByteArray, files: List<CallFile>) = when (operation) {
         Operation.DISCOVER -> remote.discover(message)
-        Operation.CALL -> remote.call(message)
+        Operation.CALL -> if (files.isEmpty()) remote.call(message) else remote.callWithFiles(message, files.map(CallFile::toSpi).toTypedArray())
         Operation.GET_HEALTH -> remote.getHealth(message)
         Operation.CANCEL -> remote.cancel(message)
+        // An app reads files through their descriptors.
+        Operation.READ_FILE, Operation.WRITE_FILE -> error("only for streams")
     }
+
+    /** Blocks for one Binder round trip. */
+    fun openFile(fileId: String): ParcelFileDescriptor? = remote.openFile(fileId)
 
     fun acknowledge(serviceId: String, subscriptionId: String, count: Int) = ignoringLoss { remote.ackEvents(serviceId, subscriptionId, count) }
 

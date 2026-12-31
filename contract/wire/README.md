@@ -4,7 +4,7 @@ Android 本机调用方和 Guest 用同一套 JSON 封套。本机经 Binder（`
 
 ## 帧
 
-每帧是 4 字节大端长度加一个 UTF-8 JSON 对象 `{"type": ..., "body": {...}}`，JSON 最大 260 KiB，单个封套最大 256 KiB。长度非法时关闭连接。长度正确但内容不是合法消息的帧直接跳过，因为一条连接可能由多个调用方共用。未知 `type` 忽略。
+每帧是 4 字节大端长度加一个 UTF-8 JSON 对象 `{"type": ..., "body": {...}}`，JSON 最大 260 KiB，单个封套最大 256 KiB。长度的最高位为 1 时，JSON 后面还有[文件内容](#文件)。长度非法时关闭连接。长度正确但内容不是合法消息的帧直接跳过，因为一条连接可能由多个调用方共用。未知 `type` 忽略。
 
 JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发 `NaN` 之类其他解析器会拒绝的内容。连接建立后 10 秒内没有 `hello` 时关闭。其他应用里的 Agent 须先发送[接入首帧](#配对)。
 
@@ -16,6 +16,7 @@ JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发
 | `hello` | 客户端 → Runtime | `protocolVersions`、`client` |
 | `welcome` | Runtime → 客户端 | `protocolVersion`、`instanceId`、`buildId`、`catalogRevision`、`maxInFlight`、`maxMessageBytes`、`time` |
 | `discover`、`call`、`getHealth`、`cancel` | 客户端 → Runtime | 请求封套 |
+| `readFile`、`writeFile` | 客户端 → Runtime | 请求封套，见[文件](#文件) |
 | `response` | Runtime → 客户端 | 响应封套 |
 | `progress` | Runtime → 客户端 | `requestId`、`sequence`、`payload`，可能丢弃 |
 | `event` | Runtime → 客户端 | `serviceId`、`subscriptionId`、`sequence`、可选 `cursor`、`payload` |
@@ -92,6 +93,34 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 ## 事件流控
 
 每个订阅各有一个窗口，未确认的事件最多 16 条。客户端处理完一条后发 `ackEvents`。窗口满时 Runtime 最多再缓冲 64 条或 256 KiB，超出后以 `SLOW_CONSUMER` 结束该订阅，其他订阅和调用不受影响。序号出现缺口说明事件丢失，调用方重新读取当前状态。
+
+## 文件
+
+调用和结果都可以附带文件。文件信息在封套里，内容另外分块传输。本机调用方用 `IRuntimeConnection` 的 `callWithFiles` 和 `openFile` 直接传递描述符，不使用下面的请求。
+
+**帧。** 长度字段的最高位为 1 时，其余 31 位仍是 JSON 的长度，JSON 后面跟 4 字节大端长度和相应的原始字节，最多 256 KiB，可以为 0。只有 `writeFile` 的请求和 `readFile` 的成功响应使用这种帧。
+
+**封套。** 响应可带 `files`，`call` 请求也可带 `files`，最多 8 项：
+
+| 字段 | 响应 | `call` 请求 |
+|---|---|---|
+| `fileId` | 用于 `readFile` | 由 `writeFile` 返回 |
+| `name` | 正文用它指代文件，在一次调用里不重复。1 至 255 字节，不含 `/` 和控制字符 | 同左 |
+| `size` | 字节数 | 必须与上传的内容一致 |
+| `mimeType` | 可选，不带参数 | 同左 |
+| `writable` | 本机调用方能否直接修改 | 无 |
+| `publicPath` | 可选，公共目录里的相对路径，例如 `Download/报告.pdf` | 无 |
+
+**请求。** 两种请求都没有 `sessionId` 之类的调用上下文：
+
+| 请求 | 字段 | 成功时 |
+|---|---|---|
+| `readFile` | `fileId`、`offset` | 从 `offset` 开始的一块内容，`result.eof` 表示是否读完。除最后一块外都是 256 KiB |
+| `writeFile` | `offset` 和一块内容。第一块不带 `fileId`，后面各块都带上 | `result.fileId` |
+
+第一块的响应到达后，其余各块可以同时发送，不必按顺序。每条连接同时最多 8 个文件请求，超出时返回 `RESOURCE_EXHAUSTED`，稍后可以重发同一块。上传的内容超过额度时也返回这个错误，文件随即关闭，再次使用会得到 `FILE_UNAVAILABLE`。
+
+文件属于收到它或上传它的连接，断开后失效。编号不存在、已过期、不属于这条连接或授权已撤销时，都返回 `FILE_UNAVAILABLE`。上传的文件只能用于一次 `call`，调用被拒绝后也不能再用。
 
 ## 重启与断连
 

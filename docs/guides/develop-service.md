@@ -21,6 +21,7 @@ Service 是提供能力的 Android 组件，写在你自己的 APK 里。装到�
   - [声明组件](#声明组件)
   - [编写描述符](#编写描述符)
   - [实现 Service](#实现-service)
+  - [返回和接收文件](#返回和接收文件)
   - [耗时较长的工作](#耗时较长的工作)
   - [Service 什么时候运行](#service-什么时候运行)
   - [占用界面](#占用界面)
@@ -89,7 +90,7 @@ flowchart LR
 
 每个参数都写 `description`，说明单位、格式和来源。能列举的取值用 `enum`，不要让 Agent 猜。SDK 不会填默认值，像 `search` 的 `limit` 那样在说明里写出来，由代码处理。
 
-返回 Agent 下一步用得到的内容，例如刚写入的 `noteId`。这些内容会进入 Agent 的上下文，单次返回的整个 JSON 不要超过 8000 个字符，最好控制在几 KB 内。SDK 和 Runtime 不检查字符数，超过[平台上限](../reference/service-api.md#限制)才报错，所以要在代码里自己控制。列表限制条数，文件和图片返回引用。建议再写一份 `outputSchema`，Agent 能提前知道会拿到什么。它不会被自动检查，要靠你自己的测试保证一致。
+返回 Agent 下一步用得到的内容，例如刚写入的 `noteId`。这些内容会进入 Agent 的上下文，单次返回的整个 JSON 不要超过 8000 个字符，最好控制在几 KB 内。SDK 和 Runtime 不检查字符数，超过[平台上限](../reference/service-api.md#限制)才报错，所以要在代码里自己控制。列表限制条数，图片、文档和大块数据[作为文件返回](#返回和接收文件)。建议再写一份 `outputSchema`，Agent 能提前知道会拿到什么。它不会被自动检查，要靠你自己的测试保证一致。
 
 内容可能超过 8000 个字符时，要支持分页。平台不会自动拆分，由 Service 切分，Agent 再次调用读取下一页：
 
@@ -314,6 +315,40 @@ fun add(caller: String, key: String, text: String): Long? {
     }
 }
 ```
+
+### 返回和接收文件
+
+**返回文件。** 答复前用 `attach` 附上文件，结果里用文件名指代它：
+
+```kotlin
+call.attach(File(filesDir, "report.docx"))
+call.attach("log.txt", text.toByteArray(), mimeType = "text/plain")
+call.complete(buildJsonObject { put("document", "report.docx") })
+```
+
+传入字节时，SDK 自己清理临时文件。附上文件后不要再修改它的内容，因为调用方稍后才读取。私有目录里的文件答复后可以删除，公共目录里的不可以，删除后调用方就读不到了，甚至整次调用会返回 `INVALID_SERVICE_RESPONSE`。用 `call.fail` 答复时不会发送文件。
+
+文件默认只读。允许调用方直接修改时，用 `call.attach(file, writable = true)`。你不会知道对方何时改完，写到一半中断也会留下不完整的内容。需要检查内容，或自己也会写这个文件时，应保持只读，另外提供一项保存能力。
+
+**接收文件。** 在参数 Schema 里用 `x-file` 标记哪个参数是文件：
+
+```json
+"document": {"type": "string", "description": "改好的文档", "x-file": {"accept": [".docx"], "maxSize": 20971520}}
+```
+
+Agent 填本地文件的路径，你收到的参数值是文件名，用参数名取得文件：
+
+```kotlin
+val file = call.file("document")
+file.inputStream().use { store.replace(noteId, revision, it) }
+```
+
+参数可以省略，或用字符串数组接收多个文件时，用 `call.files("document")` 取得列表。`x-file` 的写法见[文件参数](../reference/service-api.md#文件参数)。
+
+- **检查内容。** 文件名、类型和内容都由调用方提供，不可信。`accept` 和 `maxSize` 不能代替你自己的检查。
+- **先写临时文件再替换。** 上面的 `replace` 是你自己的代码，写完并检查后再改名替换原文件。`revision` 已变化时返回 `CONFLICT`，不要覆盖。
+- **按内容去重。** 能力为 `safe` 时，判断两次请求是否相同也要比较文件内容。
+- **长任务先存一份。** 答复后 SDK 会关闭文件，要在 `accept` 之前存好。
 
 ### 耗时较长的工作
 

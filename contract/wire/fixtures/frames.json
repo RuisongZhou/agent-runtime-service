@@ -1,0 +1,10 @@
+[
+  {"name": "without content", "frame": "0000002d7b2274797065223a22726573706f6e7365222c22626f6479223a7b22726571756573744964223a227231227d7d", "type": "response", "body": {"requestId": "r1"}},
+  {"name": "with content", "frame": "8000002d7b2274797065223a22726573706f6e7365222c22626f6479223a7b22726571756573744964223a227231227d7d000000040001feff", "type": "response", "body": {"requestId": "r1"}, "content": "0001feff"},
+  {"name": "with empty content", "frame": "8000002d7b2274797065223a22726573706f6e7365222c22626f6479223a7b22726571756573744964223a227231227d7d00000000", "type": "response", "body": {"requestId": "r1"}, "content": ""},
+  {"name": "content after a bad message is skipped as well", "frame": "800000025b5d000000027b22", "type": "malformed", "body": {}},
+  {"name": "too much content", "frame": "8000002d7b2274797065223a22726573706f6e7365222c22626f6479223a7b22726571756573744964223a227231227d7d00040001", "invalid": true},
+  {"name": "content that ends early", "frame": "8000002d7b2274797065223a22726573706f6e7365222c22626f6479223a7b22726571756573744964223a227231227d7d000000030102", "invalid": true},
+  {"name": "no JSON", "frame": "800000000000000100", "invalid": true},
+  {"name": "too much JSON", "frame": "00041001", "invalid": true}
+]

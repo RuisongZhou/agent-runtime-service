@@ -39,6 +39,9 @@ object ContractNames {
 
     const val ENCODING_JSON = "application/json"
 
+    /** Marks a parameter in the input schema as a file. Its value is the name of a file sent with the call. */
+    const val SCHEMA_FILE = "x-file"
+
     /** Reserved for the session IDs the Runtime assigns to local callers without an Agent session. */
     const val INTERNAL_SESSION_PREFIX = "runtime-local:"
 }
@@ -63,6 +66,14 @@ object ContractLimits {
     const val MAX_ENVELOPE_DEPTH = MAX_JSON_DEPTH + 8
     const val MAX_CURSOR_LENGTH = 1024
     const val MAX_SCHEMA_NODES = 4096
+
+    /** Files of one call, and of one result. */
+    const val MAX_FILES = 8
+    const val MAX_FILE_NAME_BYTES = 255
+    const val MAX_FILE_PATH_BYTES = 512
+
+    /** File content that one frame of a stream can carry in addition to its JSON. */
+    const val MAX_FILE_CHUNK_BYTES = 256 * 1024
 }
 
 object ErrorCodes {
@@ -97,5 +108,8 @@ object ErrorCodes {
 
     /** The answer would exceed the message limit. Narrow the filter. */
     const val RESPONSE_TOO_LARGE = "RESPONSE_TOO_LARGE"
+
+    /** The file is unknown, has expired, belongs to another connection or its Service was withdrawn. */
+    const val FILE_UNAVAILABLE = "FILE_UNAVAILABLE"
     const val INTERNAL = "INTERNAL"
 }

@@ -4,11 +4,15 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.net.Uri
 import android.os.Bundle
+import com.kylinos.ai.capability.client.CallFile
 import com.kylinos.ai.capability.client.RuntimeClient
 import com.kylinos.ai.capability.contract.Welcome
+import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** An ordinary app with another signature that uses the client SDK. Tests steer it from outside. */
 class ClientProvider : ContentProvider() {
@@ -41,6 +45,16 @@ class ClientProvider : ContentProvider() {
             "echo" -> client!!.call(arg!!, "echo", "1.0", JsonObject(emptyMap())).result.get(20, TimeUnit.SECONDS).let {
                 putString("outcome", it.error?.code ?: it.status.wire)
                 putString("callerId", (it.result?.get("data") as? JsonObject)?.get("callerId")?.toString())
+            }
+            // A private file goes to the Service and a private one of the Service comes back.
+            "files" -> {
+                val mine = File(context!!.filesDir, "mine.bin").also { it.writeBytes(ByteArray(300_000) { 5 }) }
+                val sent = client!!.call(
+                    arg!!, "file.put", "1.0", buildJsonObject { put("doc", mine.name) }, files = listOf(CallFile(mine)),
+                ).result.get(20, TimeUnit.SECONDS)
+                putString("sent", sent.result.toString())
+                val received = client!!.call(arg, "file.get", "1.0", buildJsonObject { put("bytes", 300_000) }).result.get(20, TimeUnit.SECONDS)
+                putInt("received", received.files.sumOf { file -> client!!.openFile(file).use { it.readBytes().size } })
             }
             "close" -> client?.close()
             else -> throw IllegalArgumentException("unknown method $method")

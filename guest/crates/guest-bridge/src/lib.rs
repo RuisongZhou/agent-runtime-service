@@ -190,11 +190,7 @@ impl Bridge {
 
     fn upstream_opened(&self, welcome: Map<String, Value>, outbox: &Arc<Outbox<Outgoing>>) {
         let mut state = self.state.lock().unwrap();
-        let notice = Frame {
-            kind: frame::WELCOME.to_owned(),
-            body: welcome.clone(),
-        }
-        .encode();
+        let notice = Frame::from((frame::WELCOME, welcome.clone())).encode();
         state.clients.values().for_each(|client| deliver(client, notice.clone()));
         state.upstream = Some(Upstream {
             outbox: Arc::clone(outbox),
@@ -385,14 +381,7 @@ impl Bridge {
             outbox: Arc::clone(outbox),
             stream,
         };
-        deliver(
-            &client,
-            Frame {
-                kind: frame::WELCOME.to_owned(),
-                body: welcome,
-            }
-            .encode(),
-        );
+        deliver(&client, Frame::from((frame::WELCOME, welcome)).encode());
         state.clients.insert(id, client);
         Ok(Ok(()))
     }
@@ -401,7 +390,7 @@ impl Bridge {
         let mut state = self.state.lock().unwrap();
         let Some(client) = state.clients.get(&id) else { return };
         match frame.kind.as_str() {
-            frame::DISCOVER | frame::CALL | frame::GET_HEALTH | frame::CANCEL => {
+            frame::DISCOVER | frame::CALL | frame::GET_HEALTH | frame::CANCEL | frame::READ_FILE | frame::WRITE_FILE => {
                 let Some(request_id) = frame.text("requestId").map(str::to_owned) else {
                     return deliver(
                         client,
@@ -478,11 +467,7 @@ fn is_valid_id(id: &str) -> bool {
 }
 
 fn response_frame(response: Response) -> Vec<u8> {
-    Frame {
-        kind: frame::RESPONSE.to_owned(),
-        body: response.body,
-    }
-    .encode()
+    Frame::from((frame::RESPONSE, response.body)).encode()
 }
 
 /// Queues without blocking. A client that lets its queue fill up is disconnected.

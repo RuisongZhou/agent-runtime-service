@@ -64,7 +64,12 @@ class AgentAccessTest {
         }
         private val frames = FrameReader(socket.inputStream.buffered())
 
-        fun send(type: String, body: String) = Frames.write(socket.outputStream, type, BoundedJson.parseObject(body.toByteArray()))
+        /** The part of a file that came with the last frame. */
+        var content: ByteArray? = null
+            private set
+
+        fun send(type: String, body: String, content: ByteArray? = null) =
+            Frames.write(socket.outputStream, type, BoundedJson.parseObject(body.toByteArray()), content)
 
         fun present(secret: String): JsonObject {
             send(Frames.PAIR, """{"secret":"$secret","name":"device test"}""")
@@ -77,11 +82,14 @@ class AgentAccessTest {
         }
 
         fun expect(type: String): JsonObject {
-            while (true) checkNotNull(frames.next()) { "the stream ended before $type" }.let { if (it.type == type) return it.body }
+            while (true) checkNotNull(frames.next()) { "the stream ended before $type" }.let {
+                content = it.content
+                if (it.type == type) return it.body
+            }
         }
 
-        fun request(type: String, fields: String): JsonObject {
-            send(type, """{"requestId":"${UUID.randomUUID()}","protocolVersion":"1","deadline":"${Instant.now().plusSeconds(10)}",$fields}""")
+        fun request(type: String, fields: String, content: ByteArray? = null): JsonObject {
+            send(type, """{"requestId":"${UUID.randomUUID()}","protocolVersion":"1","deadline":"${Instant.now().plusSeconds(10)}",$fields}""", content)
             return expect(Frames.RESPONSE)
         }
 
@@ -241,6 +249,19 @@ class AgentAccessTest {
         }
     }
 
+    private fun exchangeFiles(agent: Agent) {
+        fun call(capability: String, data: String, more: String = "") = agent.request(
+            "call", """"serviceId":"fixture.alpha","capabilityId":"$capability","capabilityVersion":"1.0","payload":{"encoding":"application/json","data":$data}$more""",
+        )
+        val sent = ByteArray(1_000) { it.toByte() }
+        val upload = agent.request("writeFile", """"offset":0""", sent).getValue("result").jsonObject.text("fileId")
+        val answer = call("file.put", """{"doc":"a.bin"}""", ""","files":[{"fileId":"$upload","name":"a.bin","size":1000}]""")
+        assertTrue("$answer", answer.toString().contains(sha256(sent)))
+        val file = call("file.get", """{"bytes":1000}""").also { assertEquals("ok", it.text("status")) }.getValue("files").jsonArray.single().jsonObject
+        assertEquals("ok", agent.request("readFile", """"fileId":"${file.text("fileId")}","offset":0""").text("status"))
+        assertEquals(1_000, agent.content!!.size)
+    }
+
     @Test
     fun anAppUsesOnlyWhatTheUserAllowed() {
         CleanDevice.prepare("alpha", "beta")
@@ -272,6 +293,7 @@ class AgentAccessTest {
                         assertEquals("ok", call("fixture.alpha").text("status"))
                         assertEquals("CAPABILITY_UNAVAILABLE", call("fixture.beta").getValue("error").jsonObject.text("code"))
                         assertNull("the withheld Service was not even started", Device.fixturePid("beta"))
+                        exchangeFiles(agent)
 
                         val extras = Bundle().apply { putBinder("remote", access.asBinder()) }
                         assertTrue("another app cannot decide", Device.control("alpha", "readAgentAccess", id, extras).getBoolean("denied"))

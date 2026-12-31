@@ -1,4 +1,4 @@
-//! Length-prefixed JSON frames.
+//! Length-prefixed JSON frames, optionally followed by a part of a file.
 
 use std::io::{self, Read, Write};
 
@@ -7,12 +7,20 @@ use serde_json::{Map, Value, json};
 /// Largest JSON body of a frame, matching the Runtime.
 pub const MAX_FRAME_BYTES: usize = 260 * 1024;
 
+/// Largest part of a file in a frame.
+pub const MAX_CONTENT_BYTES: usize = 256 * 1024;
+
+/// Set in the length of the JSON when another length and the content of a file follow it.
+const CONTENT_FOLLOWS: u32 = 1 << 31;
+
 pub const HELLO: &str = "hello";
 pub const WELCOME: &str = "welcome";
 pub const DISCOVER: &str = "discover";
 pub const CALL: &str = "call";
 pub const GET_HEALTH: &str = "getHealth";
 pub const CANCEL: &str = "cancel";
+pub const READ_FILE: &str = "readFile";
+pub const WRITE_FILE: &str = "writeFile";
 pub const RESPONSE: &str = "response";
 pub const PROGRESS: &str = "progress";
 pub const EVENT: &str = "event";
@@ -37,6 +45,18 @@ pub const MAX_ENVELOPE_DEPTH: usize = 40;
 pub struct Frame {
     pub kind: String,
     pub body: Map<String, Value>,
+    /// `None` when the frame carries no part of a file, which differs from an empty one.
+    pub content: Option<Vec<u8>>,
+}
+
+impl From<(&str, Map<String, Value>)> for Frame {
+    fn from((kind, body): (&str, Map<String, Value>)) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            body,
+            content: None,
+        }
+    }
 }
 
 impl Frame {
@@ -45,10 +65,7 @@ impl Frame {
         let Value::Object(body) = body else {
             panic!("a frame body is an object")
         };
-        Self {
-            kind: kind.to_owned(),
-            body,
-        }
+        (kind, body).into()
     }
 
     pub fn text(&self, key: &str) -> Option<&str> {
@@ -57,9 +74,15 @@ impl Frame {
 
     pub fn encode(&self) -> Vec<u8> {
         let json = json!({"type": self.kind, "body": self.body}).to_string();
-        let mut bytes = Vec::with_capacity(4 + json.len());
-        bytes.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        let content = self.content.as_deref();
+        let mut bytes = Vec::with_capacity(4 + json.len() + content.map_or(0, |content| 4 + content.len()));
+        let flag = if content.is_some() { CONTENT_FOLLOWS } else { 0 };
+        bytes.extend_from_slice(&(json.len() as u32 | flag).to_be_bytes());
         bytes.extend_from_slice(json.as_bytes());
+        if let Some(content) = content {
+            bytes.extend_from_slice(&(content.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(content);
+        }
         bytes
     }
 
@@ -84,23 +107,37 @@ impl Frame {
             return Ok(None);
         }
         input.read_exact(&mut length[1..])?;
-        let length = u32::from_be_bytes(length) as usize;
+        let header = u32::from_be_bytes(length);
+        let length = (header & !CONTENT_FOLLOWS) as usize;
         if length == 0 || length > MAX_FRAME_BYTES {
             return Err(invalid("invalid frame length"));
         }
         let mut bytes = vec![0u8; length];
         input.read_exact(&mut bytes)?;
-        let content = match serde_json::from_slice(&bytes) {
+        let content = if header & CONTENT_FOLLOWS == 0 {
+            None
+        } else {
+            let mut length = [0u8; 4];
+            input.read_exact(&mut length)?;
+            let length = u32::from_be_bytes(length) as usize;
+            if length > MAX_CONTENT_BYTES {
+                return Err(invalid("invalid content length"));
+            }
+            let mut content = vec![0u8; length];
+            input.read_exact(&mut content)?;
+            Some(content)
+        };
+        let message = match serde_json::from_slice(&bytes) {
             Ok(Value::Object(mut frame)) => match (frame.remove("type"), frame.remove("body")) {
-                (Some(Value::String(kind)), Some(Value::Object(body))) => Some(Self { kind, body }),
+                (Some(Value::String(kind)), Some(Value::Object(body))) => Some((kind, body)),
                 _ => None,
             },
             _ => None,
         };
-        Ok(Some(content.unwrap_or_else(|| Self {
-            kind: MALFORMED.to_owned(),
-            body: Map::new(),
-        })))
+        Ok(Some(match message {
+            Some((kind, body)) => Self { kind, body, content },
+            None => (MALFORMED, Map::new()).into(),
+        }))
     }
 
     /// Whether the Runtime would accept the nesting of this message.
@@ -134,6 +171,30 @@ mod tests {
         assert_eq!(Frame::read(&mut input).unwrap(), Some(frame));
         assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, PING);
         assert_eq!(Frame::read(&mut input).unwrap(), None);
+    }
+
+    #[test]
+    fn shared_frame_fixtures_are_read_and_reproduced() {
+        let bytes = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let fixtures: Vec<Value> = serde_json::from_str(include_str!("../../../../contract/wire/fixtures/frames.json")).unwrap();
+        for fixture in fixtures {
+            let name = &fixture["name"];
+            let read = Frame::read(&mut bytes(fixture["frame"].as_str().unwrap()).as_slice());
+            if fixture.get("invalid").is_some() {
+                assert!(read.is_err(), "{name}");
+                continue;
+            }
+            let frame = read.unwrap().unwrap();
+            let mut expected = Frame::new(fixture["type"].as_str().unwrap(), fixture["body"].clone());
+            expected.content = fixture["content"].as_str().map(bytes);
+            assert_eq!(frame, expected, "{name}");
+            assert_eq!(Frame::read(&mut frame.encode().as_slice()).unwrap(), Some(frame), "{name}");
+        }
     }
 
     #[test]

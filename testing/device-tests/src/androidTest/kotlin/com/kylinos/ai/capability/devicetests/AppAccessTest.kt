@@ -3,6 +3,7 @@ package com.kylinos.ai.capability.devicetests
 import android.content.pm.PackageManager
 import com.kylinos.ai.capability.api.IAgentAccess
 import com.kylinos.ai.capability.contract.ContractNames
+import com.kylinos.ai.capability.contract.sha256
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -63,6 +64,9 @@ class AppAccessTest {
             val id = access.rows("agents").single().text("id")
             assertEquals("\"$id\"", answer.getString("callerId"))
             assertEquals("CAPABILITY_UNAVAILABLE", echo("fixture.beta"))
+            val files = Device.client("files", "fixture.alpha")
+            assertTrue(files.getString("sent"), files.getString("sent")!!.contains(""""size":300000,"sha256":"${sha256(ByteArray(300_000) { 5 })}""""))
+            assertEquals("private files reach an app of another signer", 300_000, files.getInt("received"))
 
             assertEquals("done", access.revoke(id))
             becomes("refused")

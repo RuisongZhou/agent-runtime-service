@@ -15,7 +15,7 @@ fn embedded_session_lists_tools_and_releases_its_bridge_on_eof() {
     agent.set_read_timeout(Some(timeout)).unwrap();
     let worker = std::thread::spawn(move || {
         let input = BufReader::new(server.try_clone().unwrap());
-        runtime_mcp::serve(input, server, endpoint, Context::default(), timeout);
+        runtime_mcp::serve(input, server, endpoint, Context::default(), timeout, None);
     });
     let mut replies = BufReader::new(agent.try_clone().unwrap()).lines();
     let mut next = || serde_json::from_str::<Value>(&replies.next().unwrap().unwrap()).unwrap();

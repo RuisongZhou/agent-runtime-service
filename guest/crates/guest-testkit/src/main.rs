@@ -119,6 +119,7 @@ fn request(service: &str, capability: &str, data: Value) -> Call {
         data,
         context: Context::default(),
         idempotency_key: None,
+        files: Vec::new(),
         timeout: Duration::from_secs(30),
     }
 }

@@ -45,9 +45,13 @@ class DescriptorsTest {
         .capability("watch", "1.0", "Watch", SUBSCRIPTION, "schemas/any.json", retryPolicy = READ_ONLY)
         .capability("unwatch", "1.0", "Unwatch", UNARY, "schemas/any.json", retryPolicy = READ_ONLY)
 
+    private fun DescriptorBuilder.files() = this
+        .capability("file.get", "1.0", "Get file", UNARY, "schemas/any.json", description = "Returns a file")
+        .capability("file.put", "1.0", "Put files", UNARY, "schemas/files.json", retryPolicy = READ_ONLY, description = "Tells what arrived")
+
     private val descriptors = mapOf(
-        "alpha" to fixture("fixture.alpha", "1.0.0"),
-        "alphaNext" to fixture("fixture.alpha", "2.0.0").capability("reverse", "1.0", "Reverse", UNARY, "schemas/text.json", retryPolicy = READ_ONLY),
+        "alpha" to fixture("fixture.alpha", "1.0.0").files(),
+        "alphaNext" to fixture("fixture.alpha", "2.0.0").files().capability("reverse", "1.0", "Reverse", UNARY, "schemas/text.json", retryPolicy = READ_ONLY),
         // Built with a newer SDK, see its manifest. One capability needs a resource this Runtime does not know.
         "beta" to fixture("fixture.beta", "1.0.0").capability("audio.play", "1.0", "Play", UNARY, "schemas/any.json", exclusiveResource = "system.audio")
             .capability("relay", "1.0", "Relay", UNARY, "schemas/any.json", cancellable = true),

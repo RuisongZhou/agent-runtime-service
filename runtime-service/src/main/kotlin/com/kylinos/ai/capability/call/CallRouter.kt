@@ -24,11 +24,15 @@ import com.kylinos.ai.capability.contract.Payload
 import com.kylinos.ai.capability.contract.RequestBody
 import com.kylinos.ai.capability.contract.RetryPolicy
 import com.kylinos.ai.capability.contract.RuntimeError
+import com.kylinos.ai.capability.contract.RuntimeFile
 import com.kylinos.ai.capability.contract.RuntimeRequest
 import com.kylinos.ai.capability.contract.RuntimeResponse
 import com.kylinos.ai.capability.contract.toUtf8
 import com.kylinos.ai.capability.contract.wireValueOrNull
 import com.kylinos.ai.capability.event.EventHub
+import com.kylinos.ai.capability.file.FileTable
+import com.kylinos.ai.capability.file.NamedFile
+import com.kylinos.ai.capability.file.closeAll
 import com.kylinos.ai.capability.observe.Telemetry
 import com.kylinos.ai.capability.policy.Caller
 import com.kylinos.ai.capability.policy.Permit
@@ -36,6 +40,7 @@ import com.kylinos.ai.capability.resource.AcquireResult
 import com.kylinos.ai.capability.resource.HoldReconciler
 import com.kylinos.ai.capability.resource.HoldRegistry
 import com.kylinos.ai.capability.resource.Holder
+import com.kylinos.ai.capability.spi.AttachedFile
 import com.kylinos.ai.capability.spi.CancelRequest
 import com.kylinos.ai.capability.spi.CancelResult
 import com.kylinos.ai.capability.spi.ICapabilityCallback
@@ -62,6 +67,7 @@ class CallRouter(
     private val holds: HoldRegistry,
     private val reconciler: HoldReconciler,
     private val events: EventHub,
+    private val files: FileTable,
     private val bindingOf: (CatalogEntry) -> ServiceBinding?,
     private val callingUid: () -> Int,
     private val acceptsTerminal: (BoundService) -> Boolean,
@@ -72,16 +78,26 @@ class CallRouter(
     /** Services keep invocations across a Runtime restart, so the IDs of two processes must differ. */
     private val idPrefix = "inv-${UUID.randomUUID().toString().take(8)}"
 
-    fun call(connection: ClientConnection, request: RuntimeRequest, body: RequestBody.Call, permit: Permit) {
+    /** [attached] came with the request over Binder. Uploads are named in the [body]. */
+    fun call(connection: ClientConnection, request: RuntimeRequest, body: RequestBody.Call, permit: Permit, attached: List<NamedFile>) {
+        val uploads = try {
+            files.take(connection, body.files)
+        } catch (e: FileTable.FileException) {
+            attached.closeAll()
+            return connection.respond(RuntimeResponse.notStarted(request.requestId, e.code, e.message!!))
+        }
+        val sent = attached + uploads
         val remaining = request.deadline.toEpochMilli() - Instant.now().toEpochMilli()
         if (remaining <= 0) {
+            sent.closeAll()
             connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline has passed"))
             return
         }
         val limit = remaining.coerceAtMost(config.maxCallMillis)
-        val invocation = Invocation("$idPrefix-${ids.incrementAndGet()}", connection, request, body, permit, System.nanoTime() + limit * 1_000_000)
+        val invocation = Invocation("$idPrefix-${ids.incrementAndGet()}", connection, request, body, permit, System.nanoTime() + limit * 1_000_000, sent)
         val refusal = table.add(invocation)
         if (refusal != null) {
+            sent.closeAll()
             val code = if (refusal == CallTable.Refusal.DUPLICATE) ErrorCodes.INVALID_REQUEST else ErrorCodes.RESOURCE_EXHAUSTED
             telemetry.event(
                 "call_refused", "request" to request.requestId, "service" to body.serviceId, "capability" to body.capabilityId,
@@ -93,7 +109,10 @@ class CallRouter(
         // Checked once it is listed: a connection that ends right now is noticed here or by onConnectionClosed.
         if (!connection.open) return refuse(invocation, ErrorCodes.CONNECTION_LOST, "the connection was closed")
         invocation.timer = threads.after(limit) { expire(invocation) }
-        route(invocation, rebindsLeft = 1)
+        if (attached.isEmpty()) return route(invocation, rebindsLeft = 1)
+        files.inspect(files.laneOf(connection), attached) { problem ->
+            if (problem == null) route(invocation, rebindsLeft = 1) else refuse(invocation, ErrorCodes.INVALID_REQUEST, problem)
+        }
     }
 
     /** Resolves the target against the current catalog and waits for its binding. */
@@ -245,7 +264,16 @@ class CallRouter(
             holdId = invocation.holdId
             encoding = invocation.call.payload.encoding
             payload = invocation.call.payload.data.toUtf8()
+            if (invocation.files.isNotEmpty()) files = invocation.files.map(::spiFile).toTypedArray()
         }
+
+    /** Only a settled call closes its files, and it is settled after the request was sent or not at all. */
+    private fun spiFile(named: NamedFile) = AttachedFile().apply {
+        name = named.name
+        mimeType = named.mimeType
+        writable = named.file.writable
+        content = named.file.access { it.descriptor }
+    }
 
     private fun callbackFor(invocation: Invocation, bound: BoundService) = object : ICapabilityCallback.Stub() {
         private fun accepts(invocationId: String?) = callingUid() == bound.entry.identity.uid && invocationId == invocation.id
@@ -255,7 +283,10 @@ class CallRouter(
         }
 
         override fun onComplete(result: InvokeResult) {
-            if (accepts(result.invocationId) && claimTerminal(invocation)) threads.control.execute { complete(invocation, bound, result) }
+            val returned = files.receive(result.files)
+            if (!accepts(result.invocationId) || !claimTerminal(invocation)) return returned.closeAll()
+            if (returned.isEmpty()) return threads.control.execute { complete(invocation, bound, result, returned, null) }
+            files.inspect(files.laneOf(bound.entry.serviceId), returned) { complete(invocation, bound, result, returned, it) }
         }
 
         override fun onError(error: InvokeError) {
@@ -311,7 +342,8 @@ class CallRouter(
         if (current && reconciler.suspension(bound.entry.serviceId) != null) reconciler.onUpdate(bound.entry.serviceId)
     }
 
-    private fun complete(invocation: Invocation, bound: BoundService, result: InvokeResult) {
+    /** [fileProblem] tells how the [returned] files break the contract. */
+    private fun complete(invocation: Invocation, bound: BoundService, result: InvokeResult, returned: List<NamedFile>, fileProblem: String?) {
         updateHold(invocation, bound, result.holdState)
         val requestId = invocation.request.requestId
         val subscription = result.subscriptionRef
@@ -325,9 +357,10 @@ class CallRouter(
         if (answered) {
             // The caller was already told "unknown" and will never learn about this subscription.
             owner?.let(::cancelSubscription)
-            return
+            return returned.closeAll()
         }
         val response = try {
+            if (fileProblem != null) throw MalformedJsonException(fileProblem)
             val status = wireValueOrNull<CallStatus>(result.status)
             if (status != CallStatus.OK && status != CallStatus.ACCEPTED) throw MalformedJsonException("status is invalid")
             RuntimeResponse(
@@ -354,6 +387,7 @@ class CallRouter(
             val refused = events.register(owner, invocation.connection, ::currentBinding)
             if (refused != null) {
                 cancelSubscription(owner)
+                returned.closeAll()
                 settle(invocation, RuntimeResponse(requestId, CallStatus.ERROR, error = refused))
                 return
             }
@@ -363,10 +397,21 @@ class CallRouter(
                 events.close(owner, ErrorCodes.PERMISSION_DENIED)
             }
         }
-        val told = settle(invocation, response)
+        val known = if (response.status == CallStatus.UNKNOWN) emptyList() else register(invocation, bound, returned)
+        val told = settle(invocation, response.copy(files = known))
+        // The deadline may have answered in the meantime, and then nobody learns about the files.
+        if (!told) files.close(known.map { it.fileId })
+        if (!told || response.status == CallStatus.UNKNOWN) returned.closeAll()
         if (owner == null || response.status == CallStatus.UNKNOWN) return
-        // The deadline may have answered in the meantime.
         if (told) events.activate(owner, ::currentBinding) else events.drop(owner)
+    }
+
+    /** Like a subscription, files do not outlive the access, however late they arrive. */
+    private fun register(invocation: Invocation, bound: BoundService, returned: List<NamedFile>): List<RuntimeFile> {
+        val known = files.register(invocation.connection, bound.entry.serviceId, returned)
+        // Checked once they are registered, so that they are found either here or by RuntimeCore.policyChanged.
+        if (known.isNotEmpty() && !invocation.permit.allows(Operation.CALL, bound.entry, invocation.capability)) files.close(known.map { it.fileId })
+        return known
     }
 
     private fun fail(invocation: Invocation, bound: BoundService, error: InvokeError) {
@@ -424,6 +469,7 @@ class CallRouter(
             invocation.timer?.cancel(false)
         }
         table.remove(invocation)
+        invocation.files.closeAll()
         val now = System.nanoTime()
         telemetry.time("call_total", now - invocation.startedNanos)
         if (invocation.dispatchedNanos != 0L) telemetry.time("call_service", now - invocation.dispatchedNanos)

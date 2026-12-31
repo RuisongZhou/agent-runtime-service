@@ -5,15 +5,15 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Runs blocking Binder calls to one Service, one at a time.
+ * Runs blocking calls to one Service, or on files of one owner, one at a time.
  *
- * A synchronous Binder call cannot be cancelled. When it exceeds its time limit the caller is told,
+ * A synchronous Binder call cannot be cancelled, and neither can a system call. When it exceeds its time limit the caller is told,
  * but the lane stays closed until the call really returns, so a stuck Service holds one thread only.
  */
-class SyncLane(private val threads: RuntimeThreads, private val timeoutMillis: Long) {
+class SyncLane(private val threads: RuntimeThreads, private val timeoutMillis: Long, private val maxWaiting: Int = MAX_WAITING) {
     sealed interface Outcome<out T> {
         data class Done<T>(val value: T) : Outcome<T>
-        data class Failed(val reason: String) : Outcome<Nothing>
+        data class Failed(val reason: String, val cause: Exception? = null) : Outcome<Nothing>
     }
 
     private class Task(val run: () -> Unit, val reject: (String) -> Unit)
@@ -42,7 +42,7 @@ class SyncLane(private val threads: RuntimeThreads, private val timeoutMillis: L
                     Outcome.Done(call())
                 } catch (e: Exception) {
                     // Remote exceptions of every kind mean the same here: no usable answer.
-                    Outcome.Failed("synchronous call failed: ${e.javaClass.simpleName}")
+                    Outcome.Failed("synchronous call failed: ${e.javaClass.simpleName}", e)
                 }
                 timer.cancel(false)
                 finish(outcome)
@@ -52,7 +52,7 @@ class SyncLane(private val threads: RuntimeThreads, private val timeoutMillis: L
         val rejection = synchronized(lock) {
             when {
                 stuck -> "an earlier synchronous call has not returned"
-                waiting.size >= MAX_WAITING -> "too many synchronous calls are waiting"
+                waiting.size >= maxWaiting -> "too many synchronous calls are waiting"
                 else -> {
                     waiting.addLast(task)
                     null

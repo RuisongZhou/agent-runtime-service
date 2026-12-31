@@ -6,6 +6,7 @@ import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
 import com.kylinos.ai.capability.client.RuntimeClient
 import com.kylinos.ai.capability.client.CallContext
+import com.kylinos.ai.capability.client.CallFile
 import com.kylinos.ai.capability.client.PendingCall
 import com.kylinos.ai.capability.contract.CallStatus
 import com.kylinos.ai.capability.contract.RuntimeResponse
@@ -85,6 +86,9 @@ object Device {
     /** Takes effect when the Runtime starts the next time. 0 stands for its default. */
     fun setIdleMillis(millis: Long) { shell("setprop debug.capability.idle_millis $millis") }
 
+    /** Open descriptors of the Runtime. */
+    fun descriptors(): Int = shell("run-as $RUNTIME ls /proc/${pid(RUNTIME)}/fd").lines().size
+
     fun holdRecord(): String = shell("run-as $RUNTIME cat files/holds.json")
 
     val fixtures = listOf("alpha", "beta", "raw", "duplicate", "broken", "futureSpi", "untrusted", "exposed", "liar")
@@ -138,13 +142,13 @@ class TestApp(name: String = "device-test") : AutoCloseable {
 
     fun start(
         service: String, capability: String, input: String = "{}", session: String? = null, timeout: Long = 10_000,
-        key: String? = null, version: String = "1.0", onProgress: ((JsonObject) -> Unit)? = null,
-    ): PendingCall = sdk.call("fixture.$service", capability, version, json(input), CallContext(session), Duration.ofMillis(timeout), key, onProgress)
+        key: String? = null, version: String = "1.0", files: List<CallFile> = emptyList(), onProgress: ((JsonObject) -> Unit)? = null,
+    ): PendingCall = sdk.call("fixture.$service", capability, version, json(input), CallContext(session), Duration.ofMillis(timeout), key, onProgress, files)
 
     fun call(
         service: String, capability: String, input: String = "{}", session: String? = null, timeout: Long = 10_000,
-        key: String? = null, version: String = "1.0",
-    ): RuntimeResponse = start(service, capability, input, session, timeout, key, version).await()
+        key: String? = null, version: String = "1.0", files: List<CallFile> = emptyList(),
+    ): RuntimeResponse = start(service, capability, input, session, timeout, key, version, files).await()
 
     fun cancel(call: PendingCall, session: String? = null): Boolean =
         sdk.cancel(call.requestId, CallContext(session)).await().result!!.getValue("cancelAccepted").jsonPrimitive.content.toBoolean()

@@ -67,6 +67,31 @@ pending.result.thenAccept { response ->
 - **订阅**：用 `client.listen(response.subscriptionRef!!, listener)` 接收事件。Runtime 重启后需要重新订阅。
 - **Agent 会话**：应用代表某个 Agent 调用时，传入 `context = CallContext(sessionId = "agent-1")`，不同 Agent 用不同的 `sessionId`。普通应用不用传。
 
+### 收发文件
+
+参数标有 `x-file` 时，值填文件名，文件放在 `files` 里：
+
+```kotlin
+val pending = client.call(
+    serviceId = "com.example.notes",
+    capabilityId = "import",
+    version = "1.0",
+    payload = buildJsonObject { put("document", "报告.docx") },
+    files = listOf(CallFile(File(cacheDir, "报告.docx"))),
+)
+```
+
+用户选择的文件用 `CallFile(name, contentResolver.openFileDescriptor(uri, "r")!!)`，必须以只读方式打开。SDK 发送后会关闭它，重试时要重新创建。
+
+Service 返回的文件在 `response.files` 里，在后台线程读取：
+
+```kotlin
+val file = response.files.single()
+client.openFile(file).use { it.copyTo(output) }
+```
+
+文件只能由收到结果的客户端打开，10 分钟没有使用或连接断开后失效，需要保留时先存一份。`file.writable` 为 `true` 时可以直接修改原文件，用 `client.openFileDescriptor(file)` 取得描述符，按指定位置读写，用完关闭。
+
 ### 写入数据
 
 `safe` 能力每次调用都要带幂等键。结果不明时用同一个键重试，不会重复写入：

@@ -69,7 +69,19 @@ pub struct Call {
     pub context: Context,
     /// Required for `safe` capabilities. Store it before the first attempt.
     pub idempotency_key: Option<String>,
+    /// Files for the parameters marked with `x-file`, from [`Client::upload`].
+    pub files: Vec<Upload>,
     pub timeout: Duration,
+}
+
+/// A file that was uploaded and serves one call.
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub file_id: String,
+    /// The parameter refers to the file by this name.
+    pub name: String,
+    pub size: u64,
+    pub mime_type: Option<String>,
 }
 
 struct Shared {
@@ -188,6 +200,16 @@ impl Client {
         if let Some(key) = call.idempotency_key {
             fields["idempotencyKey"] = json!(key);
         }
+        if !call.files.is_empty() {
+            let files = call.files.iter().map(|file| {
+                let mut item = json!({"fileId": file.file_id, "name": file.name, "size": file.size});
+                if let Some(mime_type) = &file.mime_type {
+                    item["mimeType"] = json!(mime_type);
+                }
+                item
+            });
+            fields["files"] = files.collect();
+        }
         self.send(frame::CALL, &call.context, call.timeout, fields)
     }
 
@@ -223,12 +245,38 @@ impl Client {
         self.0.stream.shutdown();
     }
 
+    /// Asks for the part of a file that starts at `offset`.
+    pub(crate) fn read_file(&self, file_id: &str, offset: u64, timeout: Duration) -> Pending {
+        self.send(
+            frame::READ_FILE,
+            &Context::default(),
+            timeout,
+            json!({"fileId": file_id, "offset": offset}),
+        )
+    }
+
+    /// Without a `file_id` this starts a new file.
+    pub(crate) fn write_file(&self, file_id: Option<&str>, offset: u64, content: Vec<u8>, timeout: Duration) -> Pending {
+        let mut fields = json!({"offset": offset});
+        if let Some(id) = file_id {
+            fields["fileId"] = json!(id);
+        }
+        self.send_with(frame::WRITE_FILE, &Context::default(), timeout, fields, Some(content))
+    }
+
     fn send(&self, kind: &str, context: &Context, timeout: Duration, fields: Value) -> Pending {
+        self.send_with(kind, context, timeout, fields, None)
+    }
+
+    fn send_with(&self, kind: &str, context: &Context, timeout: Duration, fields: Value, content: Option<Vec<u8>>) -> Pending {
         let request_id = crate::new_id();
         let deadline = self.0.welcome.read().unwrap().1.deadline(timeout);
-        let bytes = Frame::new(kind, envelope::request(&request_id, &deadline, context, fields)).encode();
+        let mut frame = Frame::new(kind, envelope::request(&request_id, &deadline, context, fields));
+        let content_length = content.as_ref().map_or(0, Vec::len);
+        frame.content = content;
+        let bytes = frame.encode();
         let (sender, answer) = channel();
-        let refusal = if bytes.len() > frame::MAX_FRAME_BYTES {
+        let refusal = if bytes.len() - content_length > frame::MAX_FRAME_BYTES {
             Some((code::INVALID_REQUEST, "the request is too large"))
         } else {
             let mut waiting = self.0.waiting.lock().unwrap();
@@ -269,8 +317,9 @@ impl Shared {
                 };
                 let answer = self.waiting.lock().unwrap().answers.remove(&id);
                 if let Some(answer) = answer {
-                    let response = Response::parse(frame.body)
+                    let mut response = Response::parse(frame.body)
                         .unwrap_or_else(|reason| Response::unknown(&id, "INVALID_RUNTIME_RESPONSE", &reason));
+                    response.content = frame.content;
                     let _ = answer.send(response);
                 }
             }

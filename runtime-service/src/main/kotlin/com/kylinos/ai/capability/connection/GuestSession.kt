@@ -99,7 +99,7 @@ class GuestSession(
     private fun handle(connection: ClientConnection, frame: Frame) {
         val operation = wireValueOrNull<Operation>(frame.type)
         when {
-            operation != null -> core.submit(connection, operation, frame.body)
+            operation != null -> core.submit(connection, operation, frame.body, frame.content)
             frame.type == Frames.ACK_EVENTS -> {
                 val service = frame.body.string("serviceId")
                 val subscription = frame.body.string("subscriptionId")
@@ -134,7 +134,8 @@ class GuestSession(
     }
 
     private val channel = object : ClientChannel {
-        override fun response(message: JsonObject) = writer.control(Frames.RESPONSE, message)
+        override fun response(message: JsonObject, content: ByteArray?) =
+            if (content == null) writer.control(Frames.RESPONSE, message) else writer.file(Frames.RESPONSE, message, content)
         override fun progress(message: JsonObject) = writer.droppable(Frames.PROGRESS, message)
         override fun event(message: JsonObject) = writer.event(Frames.EVENT, message, message.string("serviceId"))
         override fun subscriptionClosed(message: JsonObject) = writer.event(Frames.SUBSCRIPTION_CLOSED, message)
@@ -144,11 +145,12 @@ class GuestSession(
         override fun close(reason: String) = writer.finish(reason)
     }
 
-    /** Writes responses and notices ahead of events. A peer that stops reading loses the connection. */
+    /** Writes responses and notices ahead of events, and content of files last. A peer that stops reading loses the connection. */
     private inner class FrameWriter(private val output: OutputStream) {
         private val lock = Object()
         private val control = ArrayDeque<Queued>()
         private val events = ArrayDeque<Queued>()
+        private val files = ArrayDeque<Queued>()
         private var queuedBytes = 0
         private var finished = false
 
@@ -156,6 +158,9 @@ class GuestSession(
 
         /** Bounded by the event window of each subscription. */
         fun event(type: String, body: JsonObject, content: String? = null) = enqueue(events, Queued(Frames.encode(type, body), content))
+
+        /** Bounded by the file operations of the connection. */
+        fun file(type: String, body: JsonObject, content: ByteArray) = enqueue(files, Queued(Frames.encode(type, body, content)))
 
         /** Also covers subscriptions that ended before, which nobody else remembers. */
         fun withhold(services: Set<String>) = synchronized(lock) {
@@ -198,8 +203,8 @@ class GuestSession(
             try {
                 while (true) {
                     val frame = synchronized(lock) {
-                        while (control.isEmpty() && events.isEmpty() && !finished) lock.wait()
-                        (control.removeFirstOrNull() ?: events.removeFirstOrNull())?.also { queuedBytes -= it.bytes.size }
+                        while (control.isEmpty() && events.isEmpty() && files.isEmpty() && !finished) lock.wait()
+                        (control.removeFirstOrNull() ?: events.removeFirstOrNull() ?: files.removeFirstOrNull())?.also { queuedBytes -= it.bytes.size }
                     } ?: break
                     output.write(frame.bytes)
                     output.flush()

@@ -1,6 +1,7 @@
 use runtime_client::pairing::Credential;
 use runtime_client::{AGENT_ENDPOINT, Context, DEFAULT_ENDPOINT, ENDPOINT_VARIABLE, Endpoint};
 use runtime_mcp::Pairing;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -10,13 +11,16 @@ const DEFAULT_TIMEOUT_MILLIS: u64 = 50_000;
 
 const USAGE: &str = "\
 usage: runtime-mcp [--endpoint ENDPOINT] [--session ID] [--project ID] [--timeout MS]
-                   [--pair [--credential PATH] [--name NAME]]
+                   [--files DIR] [--pair [--credential PATH] [--name NAME]]
 
 Speaks MCP on standard input and output. --session identifies the Agent and must be unique
 among running Agents. Without it a new one is created for this process.
 
 --timeout limits each tool call, by default to 50000. Keep it below the timeout of the MCP client,
 or the Agent does not learn how the call ended.
+
+--files is where files from Services are stored. They stay there. Without it they go to a temporary
+directory, which is removed at the end.
 
 --pair is for agents in another app of the device where the Runtime runs. The user has to allow
 them in the app of the Runtime. The secret of the agent is created on first use and kept in
@@ -27,8 +31,16 @@ the variable is ignored and the default is the socket of the Runtime on the same
 the secret is sent there.
 ";
 
+struct Config {
+    endpoint: Endpoint,
+    context: Context,
+    timeout: Duration,
+    files: Option<PathBuf>,
+    pairing: Option<Pairing>,
+}
+
 fn main() -> ExitCode {
-    let (endpoint, context, timeout, pairing) = match configure() {
+    let config = match configure() {
         Ok(config) => config,
         Err(message) => {
             eprintln!("{message}");
@@ -36,14 +48,21 @@ fn main() -> ExitCode {
         }
     };
     let (input, output) = (std::io::stdin().lock(), std::io::stdout());
+    let Config {
+        endpoint,
+        context,
+        timeout,
+        files,
+        pairing,
+    } = config;
     match pairing {
-        Some(pairing) => runtime_mcp::serve_paired(input, output, endpoint, context, timeout, pairing),
-        None => runtime_mcp::serve(input, output, endpoint, context, timeout),
+        Some(pairing) => runtime_mcp::serve_paired(input, output, endpoint, context, timeout, files, pairing),
+        None => runtime_mcp::serve(input, output, endpoint, context, timeout, files),
     }
     ExitCode::SUCCESS
 }
 
-fn configure() -> Result<(Endpoint, Context, Duration, Option<Pairing>), String> {
+fn configure() -> Result<Config, String> {
     let mut endpoint = None;
     let (mut pair, mut credential, mut name) = (false, None, None);
     let mut context = Context {
@@ -51,6 +70,7 @@ fn configure() -> Result<(Endpoint, Context, Duration, Option<Pairing>), String>
         project_id: None,
     };
     let mut timeout = DEFAULT_TIMEOUT_MILLIS;
+    let mut files = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(option) = arguments.next() {
         if option == "--pair" {
@@ -63,6 +83,7 @@ fn configure() -> Result<(Endpoint, Context, Duration, Option<Pairing>), String>
             "--session" => context.session_id = Some(value),
             "--project" => context.project_id = Some(value),
             "--timeout" => timeout = value.parse().map_err(|_| "--timeout must be a number of milliseconds")?,
+            "--files" => files = Some(value.into()),
             "--credential" => credential = Some(value.into()),
             "--name" => name = Some(value),
             _ => return Err(USAGE.to_owned()),
@@ -85,5 +106,11 @@ fn configure() -> Result<(Endpoint, Context, Duration, Option<Pairing>), String>
         None => std::env::var(ENDPOINT_VARIABLE).unwrap_or_else(|_| DEFAULT_ENDPOINT.to_owned()),
     }
     .parse()?;
-    Ok((endpoint, context, Duration::from_millis(timeout), pairing))
+    Ok(Config {
+        endpoint,
+        context,
+        timeout: Duration::from_millis(timeout),
+        files,
+        pairing,
+    })
 }

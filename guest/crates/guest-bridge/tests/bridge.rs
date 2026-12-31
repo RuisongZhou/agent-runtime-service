@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use guest_bridge::{Bridge, Config};
 use runtime_client::frame::{self, Frame};
@@ -114,6 +114,7 @@ fn call(name: &str) -> Call {
             project_id: None,
         },
         idempotency_key: None,
+        files: Vec::new(),
         timeout: SHORT,
     }
 }
@@ -389,4 +390,87 @@ fn a_client_that_never_introduces_itself_is_disconnected() {
     let mut silent = endpoint(&setup.directory, "down").connect().unwrap();
     silent.set_read_timeout(SHORT).unwrap();
     assert_eq!(Frame::read(&mut silent).unwrap(), None);
+}
+
+/// Keeps one file as the Runtime would. It is busy for every third request.
+fn keep_file(mut runtime: Runtime, mut file: Vec<u8>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        for count in 1.. {
+            let request = match Frame::read(&mut runtime.0) {
+                Ok(Some(request)) if request.kind != frame::PING => request,
+                Ok(Some(_)) => continue,
+                _ => break,
+            };
+            let id = json!(request.text("requestId"));
+            if count % 3 == 0 {
+                let error = json!({"code": "RESOURCE_EXHAUSTED", "message": "busy", "execution": "not_started"});
+                runtime.send(frame::RESPONSE, json!({"requestId": id, "status": "error", "error": error}));
+                continue;
+            }
+            let offset = request.body["offset"].as_u64().unwrap() as usize;
+            let result;
+            let content = if request.kind == frame::WRITE_FILE {
+                let part = request.content.expect("a part comes with its content");
+                assert_eq!(
+                    request.body.contains_key("fileId"),
+                    offset > 0,
+                    "only the first part starts a file"
+                );
+                if offset == 0 {
+                    file.clear();
+                }
+                file.resize(file.len().max(offset + part.len()), 0);
+                file[offset..offset + part.len()].copy_from_slice(&part);
+                result = json!({"fileId": "f-1"});
+                None
+            } else {
+                assert_eq!(request.kind, frame::READ_FILE);
+                assert_eq!(request.body["fileId"], "f-1");
+                let end = file.len().min(offset + frame::MAX_CONTENT_BYTES);
+                result = json!({"eof": end == file.len()});
+                Some(file[offset.min(end)..end].to_vec())
+            };
+            let mut answer = Frame::new(frame::RESPONSE, json!({"requestId": id, "status": "ok", "result": result}));
+            answer.content = content;
+            answer.write(&mut runtime.0).unwrap();
+        }
+        file
+    })
+}
+
+#[test]
+fn files_of_every_size_arrive_unchanged_in_both_directions() {
+    let part = frame::MAX_CONTENT_BYTES;
+    for size in [0, 1, part - 1, part, part + 1, 9 * part + 7] {
+        let setup = Setup::new();
+        let runtime = keep_file(setup.accept("one"), Vec::new());
+        let (client, _) = setup.client();
+        let bytes: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+        let until = Instant::now() + SHORT;
+        let id = client.upload(&mut bytes.as_slice(), size as u64, until).unwrap();
+        assert_eq!(id, "f-1");
+        let mut copy = Vec::new();
+        client.download(&id, size as u64, &mut copy, until).unwrap();
+        assert!(copy == bytes, "{size} bytes came back different");
+        client.close();
+        drop(setup);
+        drop(runtime);
+    }
+}
+
+#[test]
+fn transfers_say_why_they_fail() {
+    let setup = Setup::new();
+    let _runtime = keep_file(setup.accept("one"), vec![7; 10]);
+    let (client, _) = setup.client();
+    let until = Instant::now() + SHORT;
+    let changed = Err("the file changed while it was read".to_owned());
+    assert_eq!(client.download("f-1", 11, &mut Vec::new(), until), changed);
+    assert_eq!(client.upload(&mut [0u8; 10].as_slice(), 11, until).map(|_| ()), changed);
+
+    let setup = Setup::new();
+    let _silent = setup.accept("one");
+    let (client, _) = setup.client();
+    let late = client.download("f-1", 10, &mut Vec::new(), Instant::now() + Duration::from_millis(20));
+    assert_eq!(late, Err("there was no time left".to_owned()));
 }

@@ -24,7 +24,7 @@ flowchart LR
 
 | 模块 | 职责 | 输入 | 输出 |
 |---|---|---|---|
-| `runtime-mcp` | 在 MCP 和 Runtime 协议之间翻译 | Agent 发来的 MCP 消息 | 发给 Runtime 的请求，还给 Agent 的 MCP 结果 |
+| `runtime-mcp` | 在 MCP 和 Runtime 协议之间翻译 | Agent 发来的 MCP 消息 | 发给 Runtime 的请求，还给 Agent 的 MCP 结果和文件路径 |
 | `runtime-cli` | 让脚本不经过 MCP 也能调用能力 | 命令行参数 | 每行一个 JSON，以及退出码 |
 | `guest-bridge` | 维持虚拟机到宿主的连接，供虚拟机里的程序共用 | 本地程序的请求 | 同样的请求，经 vsock 发往宿主 |
 | `runtime-service` | 发现 Service，检查权限，转发请求和结果 | 各类调用方的请求 | 对 Service 的调用，还给调用方的结果 |
@@ -35,9 +35,9 @@ flowchart LR
 
 | 库 | 给谁用 | 做什么 |
 |---|---|---|
-| `client-sdk` | Android 应用 | 连接 Runtime，等待授权，断线重连，连接期间让请求等待，处理超时。Service 用它调用其他 Service 时，传递超时和取消 |
-| `service-sdk` | Service | 确认请求来自 Runtime，检查参数，管理线程和界面占用，统计没做完的工作 |
-| `runtime-client` | Rust 程序 | 收发帧，匹配请求和响应。它不会自动重连，由使用它的程序决定 |
+| `client-sdk` | Android 应用 | 连接 Runtime，等待授权，断线重连，连接期间让请求等待，处理超时，收发文件。Service 用它调用其他 Service 时，传递超时和取消 |
+| `service-sdk` | Service | 确认请求来自 Runtime，检查参数，收发文件，管理线程和界面占用，统计没做完的工作 |
+| `runtime-client` | Rust 程序 | 收发帧，匹配请求和响应，分块上传和下载文件。它不会自动重连，由使用它的程序决定 |
 | `contract` | 以上各方 | 共用的 AIDL、数据格式和错误码 |
 
 选择用哪项能力的是 Agent 自己的 LLM。上面的模块都不理解能力说明，只负责传递和转发，也都不会自动重发请求。
@@ -64,7 +64,7 @@ Runtime 的包名是 `com.kylinos.ai.capability`，管理端是 `com.kylinos.ai.
 4. `runtime-service` 确认调用方有权使用，按需启动记忆 Service，再把请求转给它。
 5. Service 检查参数，执行搜索，返回结果。
 
-结果沿原路返回。业务参数和结果都原样传递，中间的模块不会改动。
+结果沿原路返回。业务参数和结果都原样传递，中间的模块不会改动。只有文件例外：`runtime-mcp` 上传文件后把参数里的路径换成文件名，再把结果里的文件换成本地路径，见[设计文档 §14.4](runtime-service.md#144-文件传递)。
 
 ## runtime-mcp 和 guest-bridge
 

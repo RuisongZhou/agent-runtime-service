@@ -3,21 +3,26 @@ package com.kylinos.ai.capability.contract
 import java.time.DateTimeException
 import java.time.Instant
 import java.time.OffsetDateTime
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
-/** The four operations of the client interface. */
+/** The operations of the client interface. The last two exist on streams only, where files travel in parts. */
 @InternalCapabilityApi
 enum class Operation(override val wire: String) : WireEnum {
     DISCOVER("discover"),
     CALL("call"),
     GET_HEALTH("getHealth"),
     CANCEL("cancel"),
+    READ_FILE("readFile"),
+    WRITE_FILE("writeFile"),
 }
 
 @InternalCapabilityApi
@@ -55,6 +60,7 @@ sealed interface RequestBody {
         val capabilityVersion: ContractVersion,
         val idempotencyKey: String?,
         val payload: Payload,
+        val files: List<UploadedFile> = emptyList(),
     ) : RequestBody
 
     @InternalCapabilityApi
@@ -62,6 +68,13 @@ sealed interface RequestBody {
 
     @InternalCapabilityApi
     data class Cancel(val target: CancelTarget) : RequestBody
+
+    @InternalCapabilityApi
+    data class ReadFile(val fileId: String, val offset: Long) : RequestBody
+
+    /** Without [fileId] it starts a new file. [content] travels next to the envelope. */
+    @InternalCapabilityApi
+    class WriteFile(val fileId: String?, val offset: Long, val content: ByteArray) : RequestBody
 }
 
 @InternalCapabilityApi
@@ -96,6 +109,8 @@ data class RuntimeResponse(
     val sessionRef: JsonObject? = null,
     val subscriptionRef: JsonObject? = null,
     val error: RuntimeError? = null,
+    /** Files that belong to the result. They stay available for some minutes, and no longer than the connection. */
+    val files: List<RuntimeFile> = emptyList(),
 ) {
     init {
         require(error?.execution == null || status == CallStatus.ERROR) { "only error may carry an execution impact" }
@@ -138,21 +153,22 @@ object EnvelopeCodec {
         return decodeRequest(operation, json)
     }
 
-    fun decodeRequest(operation: Operation, json: JsonObject): RuntimeRequest {
+    /** [content] is the part of a file that came in the same frame. */
+    fun decodeRequest(operation: Operation, json: JsonObject, content: ByteArray? = null): RuntimeRequest {
         val requestId = json.string("requestId").orEmpty()
         if (!isValidId(requestId)) {
             // Returned as sent where possible, so the sender can still match the refusal.
             val echo = requestId.takeIf { it.length <= MAX_ECHO_LENGTH }.orEmpty()
             throw InvalidEnvelopeException(echo, ErrorCodes.INVALID_REQUEST, "requestId is missing or invalid")
         }
-        return RequestReader(requestId, json).read(operation)
+        return RequestReader(requestId, json).read(operation, content)
     }
 
     private class RequestReader(val requestId: String, val json: JsonObject) {
         fun fail(message: String, code: String = ErrorCodes.INVALID_REQUEST): Nothing =
             throw InvalidEnvelopeException(requestId, code, message)
 
-        fun read(operation: Operation): RuntimeRequest {
+        fun read(operation: Operation, content: ByteArray?): RuntimeRequest {
             val protocol = json.string("protocolVersion") ?: fail("protocolVersion is missing")
             if (protocol !in InterfaceVersions.CLIENT.names()) {
                 fail("protocolVersion $protocol is not supported", ErrorCodes.UNSUPPORTED_PROTOCOL)
@@ -171,6 +187,10 @@ object EnvelopeCodec {
                 Operation.CALL -> readCall()
                 Operation.GET_HEALTH -> RequestBody.GetHealth(json.requiredId("serviceId"))
                 Operation.CANCEL -> readCancel()
+                Operation.READ_FILE -> RequestBody.ReadFile(json.requiredId("fileId"), json.requiredSize("offset"))
+                Operation.WRITE_FILE -> RequestBody.WriteFile(
+                    json.optionalId("fileId"), json.requiredSize("offset"), content ?: fail("the frame carries no content"),
+                )
             }
             return RuntimeRequest(requestId, deadline, sessionId, json.optionalId("projectId"), body, protocol)
         }
@@ -205,7 +225,24 @@ object EnvelopeCodec {
                         if (BoundedJson.depth(it) > ContractLimits.MAX_JSON_DEPTH) fail("payload.data is nested too deeply")
                     } ?: fail("payload.data is missing"),
                 ),
+                files = readFiles(),
             )
+        }
+
+        private fun readFiles(): List<UploadedFile> {
+            val items = when (val value = json["files"]) {
+                null, JsonNull -> return emptyList()
+                else -> value as? JsonArray ?: fail("files must be an array")
+            }
+            val files = items.map { item ->
+                val file = item as? JsonObject ?: fail("files must contain objects")
+                UploadedFile(
+                    file.requiredId("fileId"), file.optionalString("name") ?: fail("name is missing"),
+                    file.requiredSize("size"), file.optionalString("mimeType"),
+                )
+            }
+            FileRules.problem(files.map { it.name }, files.map { it.mimeType })?.let { fail(it) }
+            return files
         }
 
         private fun readCancel(): RequestBody.Cancel {
@@ -227,6 +264,8 @@ object EnvelopeCodec {
             optionalString(key)?.also { if (!isValidId(it)) fail("$key is invalid") }
 
         private fun JsonObject.requiredId(key: String): String = optionalId(key) ?: fail("$key is missing")
+
+        private fun JsonObject.requiredSize(key: String): Long = size(key) ?: fail("$key is missing or invalid")
 
         private fun JsonObject.optionalObject(key: String): JsonObject? = when (val value = this[key]) {
             null, JsonNull -> null
@@ -263,11 +302,29 @@ object EnvelopeCodec {
                 put("capabilityVersion", body.capabilityVersion.toString())
                 body.idempotencyKey?.let { put("idempotencyKey", it) }
                 put("payload", body.payload.toJson())
+                if (body.files.isNotEmpty()) put("files", buildJsonArray {
+                    body.files.forEach { file ->
+                        add(buildJsonObject {
+                            put("fileId", file.fileId)
+                            put("name", file.name)
+                            put("size", file.size)
+                            file.mimeType?.let { put("mimeType", it) }
+                        })
+                    }
+                })
             }
             is RequestBody.GetHealth -> put("serviceId", body.serviceId)
             is RequestBody.Cancel -> when (val target = body.target) {
                 is CancelTarget.Request -> put("targetRequestId", target.requestId)
                 is CancelTarget.Job -> put("jobRef", target.job.toJson())
+            }
+            is RequestBody.ReadFile -> {
+                put("fileId", body.fileId)
+                put("offset", body.offset)
+            }
+            is RequestBody.WriteFile -> {
+                body.fileId?.let { put("fileId", it) }
+                put("offset", body.offset)
             }
         }
     }
@@ -286,6 +343,18 @@ object EnvelopeCodec {
                 error.execution?.let { put("execution", it.wire) }
             })
         }
+        if (response.files.isNotEmpty()) put("files", buildJsonArray {
+            response.files.forEach { file ->
+                add(buildJsonObject {
+                    put("fileId", file.fileId)
+                    put("name", file.name)
+                    put("size", file.size)
+                    put("writable", file.writable)
+                    file.mimeType?.let { put("mimeType", it) }
+                    file.publicPath?.let { put("publicPath", it) }
+                })
+            }
+        })
     }
 
     /** Used by clients. Throws [MalformedJsonException] when the message breaks the contract. */
@@ -307,9 +376,25 @@ object EnvelopeCodec {
                         execution = wireValueOrNull<Execution>(it.string("execution")),
                     )
                 },
+                files = (json["files"] as? JsonArray).orEmpty().map(::decodeFile),
             )
         } catch (e: IllegalArgumentException) {
             throw MalformedJsonException(e.message ?: "inconsistent response")
         }
     }
+
+    private fun decodeFile(item: JsonElement): RuntimeFile {
+        val file = item as? JsonObject ?: throw MalformedJsonException("files must contain objects")
+        return RuntimeFile(
+            fileId = file.string("fileId") ?: throw MalformedJsonException("fileId is missing"),
+            name = file.string("name") ?: throw MalformedJsonException("the name of a file is missing"),
+            size = file.size("size") ?: throw MalformedJsonException("the size of a file is missing"),
+            writable = (file["writable"] as? JsonPrimitive)?.booleanOrNull == true,
+            mimeType = file.string("mimeType"),
+            publicPath = file.string("publicPath"),
+        )
+    }
+
+    private fun JsonObject.size(key: String): Long? =
+        (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull?.takeIf { it >= 0 }
 }

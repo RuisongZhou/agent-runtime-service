@@ -51,12 +51,14 @@
 | 描述符和每个 Schema 文件 | 64 KB |
 | 一个 Service 的能力 | 128 项 |
 | 单次调用的参数或返回 | 240 KB。加上外层字段后，单条请求或响应最多 256 KB |
+| 一次调用附带的文件，一次返回的文件 | 各 8 个 |
+| 单个文件 | 返回时不限，但 `runtime-mcp` 只下载 64 MiB 以内的。由 Agent 交来的最多 64 MiB |
 | 单个事件 | 32 KB |
 | 同时进行的调用 | 每个连接 32 个，每个 Service 32 个 |
 | 单次调用的时间 | 10 分钟。默认值由调用方决定：`client-sdk` 和 `runtime-cli` 为 10 秒，`runtime-mcp` 为 50 秒 |
 | `service-sdk` 默认的工作线程和排队位置 | 8 个和 32 个，占满后返回 `SERVICE_BUSY` |
 
-更大的数据请传引用，不要放进请求里。完整配置见 [`RuntimeConfig`](../../runtime-service/src/main/kotlin/com/kylinos/ai/capability/RuntimeConfig.kt) 和 [`ContractLimits`](../../contract/src/main/kotlin/com/kylinos/ai/capability/contract/ContractNames.kt)。
+更大的数据请[作为文件传递](../guides/develop-service.md#返回和接收文件)，不要放进 JSON。完整配置见 [`RuntimeConfig`](../../runtime-service/src/main/kotlin/com/kylinos/ai/capability/RuntimeConfig.kt) 和 [`ContractLimits`](../../contract/src/main/kotlin/com/kylinos/ai/capability/contract/ContractNames.kt)。
 
 ## 参数 Schema
 
@@ -65,6 +67,17 @@
 `type`、`enum`、`const`、`required`、`properties`、`additionalProperties`、`items`、`minItems`、`maxItems`、`minLength`、`maxLength`、`minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum`、`anyOf`、`oneOf`、`allOf`，以及指向同一文件内的 `$ref`。
 
 `pattern`、`format`、`uniqueItems` 等其他关键字会被忽略，需要时在代码里检查。引用其他文件的 `$ref` 会使描述符校验失败。
+
+### 文件参数
+
+用 `x-file` 标记哪个参数是文件，例子见[返回和接收文件](../guides/develop-service.md#返回和接收文件)。它只能写在最外层的字符串参数上，或字符串数组的 `items` 上，写在别处时描述符校验失败。
+
+| 字段 | 说明 |
+|---|---|
+| `accept` | 可选，接受的扩展名（如 `.docx`）或媒体类型（如 `image/*`） |
+| `maxSize` | 可选，单个文件的字节数上限 |
+
+两者只让 `runtime-mcp` 提前拒绝，Runtime 和 SDK 都不检查，Service 仍要自己检查文件。标记的参数没有对应的文件，或附带的文件没有参数引用时，SDK 返回 `INVALID_REQUEST`，不执行。
 
 ## 调用方式
 
@@ -103,14 +116,14 @@ thread {
 | Service `name` 和能力 `description` | 说明的开头 |
 | Service `description` | 附在每个工具的说明里 |
 | `mode`、`interaction`、`exclusiveResource`、`retryPolicy` | 固定的英文提示，例如“需要用户操作设备”，不用自己再写 |
-| `inputSchema` | 工具的参数格式 |
+| `inputSchema` | 工具的参数格式。[文件参数](#文件参数)改为说明“填本地文件的绝对路径”，并列出接受的类型和大小 |
 | `outputSchema`、`details` | 以 JSON 文本附在说明末尾，各超过 4096 字节时只提示过长 |
 
 同一能力有多个主版本时，最新的用原名，旧的加 `_v1` 这样的后缀。
 
 Agent 看不到 `session` 和 `cancellable`。需要先打开会话时，在 `description` 里写明先调用哪项能力。也不要在说明里要求 Agent 提供 `callerId`、`sessionId` 或 `projectId`，它们由 Runtime 和 `runtime-mcp` 填写。
 
-Agent 收到的是完整回执，你返回的内容在 `result.data` 里。
+Agent 收到的是完整回执，你返回的内容在 `result.data` 里，文件在 `files` 里，见[文件](../guides/connect-agent.md#文件)。
 
 ## 接入失败的代码
 

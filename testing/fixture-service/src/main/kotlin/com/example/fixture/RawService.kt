@@ -4,9 +4,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.system.Os
+import android.system.OsConstants
 import com.kylinos.ai.capability.contract.DescriptorParser
 import com.kylinos.ai.capability.contract.toSpi
+import com.kylinos.ai.capability.spi.AttachedFile
 import com.kylinos.ai.capability.spi.CancelRequest
 import com.kylinos.ai.capability.spi.CancelResult
 import com.kylinos.ai.capability.spi.ICapabilityCallback
@@ -73,11 +77,31 @@ class RawService : Service() {
         /** While set, getResourceHolds blocks, as if the process hung. */
         @Volatile var snapshotGate: CountDownLatch? = null
 
-        fun complete(index: Int, holdState: String?) = RECEIVED[index].let { received ->
+        /** Something other than a regular file that is opened the way it is declared. */
+        private fun badFile(context: Context, kind: String): AttachedFile {
+            val file = File(context.filesDir, "raw").also { it.writeText("content") }
+            return AttachedFile().also {
+                it.name = "raw"
+                it.writable = kind == "read-only"
+                it.content = when (kind) {
+                    "pipe" -> ParcelFileDescriptor.createPipe()[0]
+                    "socket" -> ParcelFileDescriptor.createSocketPair()[0]
+                    "directory" -> ParcelFileDescriptor.dup(Os.open(context.filesDir.path, OsConstants.O_RDONLY, 0))
+                    "device" -> ParcelFileDescriptor.open(File("/dev/zero"), ParcelFileDescriptor.MODE_READ_ONLY)
+                    "read-only" -> ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    "read-write" -> ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_WRITE)
+                    "missing" -> null
+                    else -> throw IllegalArgumentException(kind)
+                }
+            }
+        }
+
+        fun complete(context: Context, index: Int, holdState: String?, file: String? = null) = RECEIVED[index].let { received ->
             received.callback.onComplete(InvokeResult().also {
                 it.invocationId = received.request.invocationId
                 it.status = "ok"
                 it.holdState = holdState
+                it.files = file?.let { kind -> arrayOf(badFile(context, kind)) }
             })
         }
 

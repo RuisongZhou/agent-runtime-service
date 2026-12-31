@@ -206,6 +206,32 @@
             "interaction": "none"
         },
         {
+            "id": "file.get",
+            "version": "1.0",
+            "name": "Get file",
+            "description": "Returns a file",
+            "encoding": "application/json",
+            "inputSchema": "schemas/any.json",
+            "mode": "unary",
+            "session": "none",
+            "retryPolicy": "unsafe",
+            "cancellable": false,
+            "interaction": "none"
+        },
+        {
+            "id": "file.put",
+            "version": "1.0",
+            "name": "Put files",
+            "description": "Tells what arrived",
+            "encoding": "application/json",
+            "inputSchema": "schemas/files.json",
+            "mode": "unary",
+            "session": "none",
+            "retryPolicy": "read_only",
+            "cancellable": false,
+            "interaction": "none"
+        },
+        {
             "id": "reverse",
             "version": "1.0",
             "name": "Reverse",

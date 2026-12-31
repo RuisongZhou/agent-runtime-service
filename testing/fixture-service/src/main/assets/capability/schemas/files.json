@@ -1,0 +1,1 @@
+{"type": "object", "properties": {"doc": {"type": "string", "x-file": {"accept": [".bin", ".txt"]}}, "more": {"type": "array", "items": {"type": "string", "x-file": {}}}}}

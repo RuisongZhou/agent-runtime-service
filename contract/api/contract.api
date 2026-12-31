@@ -56,6 +56,10 @@ public final class com/kylinos/ai/capability/contract/ContractLimits {
 	public static final field MAX_DESCRIPTOR_BYTES I
 	public static final field MAX_ENVELOPE_DEPTH I
 	public static final field MAX_EVENT_BYTES I
+	public static final field MAX_FILES I
+	public static final field MAX_FILE_CHUNK_BYTES I
+	public static final field MAX_FILE_NAME_BYTES I
+	public static final field MAX_FILE_PATH_BYTES I
 	public static final field MAX_ID_LENGTH I
 	public static final field MAX_JSON_DEPTH I
 	public static final field MAX_MESSAGE_BYTES I
@@ -88,6 +92,7 @@ public final class com/kylinos/ai/capability/contract/ContractNames {
 	public static final field PERMISSION_MANAGE_GUESTS Ljava/lang/String;
 	public static final field RESOURCE_SYSTEM_UI Ljava/lang/String;
 	public static final field RUNTIME_PACKAGE Ljava/lang/String;
+	public static final field SCHEMA_FILE Ljava/lang/String;
 	public final fun getKNOWN_RESOURCES ()Ljava/util/Set;
 }
 
@@ -123,6 +128,7 @@ public final class com/kylinos/ai/capability/contract/ErrorCodes {
 	public static final field CAPABILITY_UNAVAILABLE Ljava/lang/String;
 	public static final field CONNECTION_LOST Ljava/lang/String;
 	public static final field DEADLINE_EXCEEDED Ljava/lang/String;
+	public static final field FILE_UNAVAILABLE Ljava/lang/String;
 	public static final field IDEMPOTENCY_CONFLICT Ljava/lang/String;
 	public static final field INSTANCE Lcom/kylinos/ai/capability/contract/ErrorCodes;
 	public static final field INTERNAL Ljava/lang/String;
@@ -235,10 +241,32 @@ public final class com/kylinos/ai/capability/contract/RuntimeError {
 	public fun toString ()Ljava/lang/String;
 }
 
+public final class com/kylinos/ai/capability/contract/RuntimeFile {
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;JZLjava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;JZLjava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public final fun component1 ()Ljava/lang/String;
+	public final fun component2 ()Ljava/lang/String;
+	public final fun component3 ()J
+	public final fun component4 ()Z
+	public final fun component5 ()Ljava/lang/String;
+	public final fun component6 ()Ljava/lang/String;
+	public final fun copy (Ljava/lang/String;Ljava/lang/String;JZLjava/lang/String;Ljava/lang/String;)Lcom/kylinos/ai/capability/contract/RuntimeFile;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/RuntimeFile;Ljava/lang/String;Ljava/lang/String;JZLjava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/RuntimeFile;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getFileId ()Ljava/lang/String;
+	public final fun getMimeType ()Ljava/lang/String;
+	public final fun getName ()Ljava/lang/String;
+	public final fun getPublicPath ()Ljava/lang/String;
+	public final fun getSize ()J
+	public final fun getWritable ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
 public final class com/kylinos/ai/capability/contract/RuntimeResponse {
 	public static final field Companion Lcom/kylinos/ai/capability/contract/RuntimeResponse$Companion;
-	public fun <init> (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;)V
-	public synthetic fun <init> (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;Ljava/util/List;)V
+	public synthetic fun <init> (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;Ljava/util/List;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public final fun component1 ()Ljava/lang/String;
 	public final fun component2 ()Lcom/kylinos/ai/capability/contract/CallStatus;
 	public final fun component3 ()Lkotlinx/serialization/json/JsonObject;
@@ -246,10 +274,12 @@ public final class com/kylinos/ai/capability/contract/RuntimeResponse {
 	public final fun component5 ()Lkotlinx/serialization/json/JsonObject;
 	public final fun component6 ()Lkotlinx/serialization/json/JsonObject;
 	public final fun component7 ()Lcom/kylinos/ai/capability/contract/RuntimeError;
-	public final fun copy (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
-	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/RuntimeResponse;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
+	public final fun component8 ()Ljava/util/List;
+	public final fun copy (Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;Ljava/util/List;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
+	public static synthetic fun copy$default (Lcom/kylinos/ai/capability/contract/RuntimeResponse;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/CallStatus;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lkotlinx/serialization/json/JsonObject;Lcom/kylinos/ai/capability/contract/RuntimeError;Ljava/util/List;ILjava/lang/Object;)Lcom/kylinos/ai/capability/contract/RuntimeResponse;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getError ()Lcom/kylinos/ai/capability/contract/RuntimeError;
+	public final fun getFiles ()Ljava/util/List;
 	public final fun getJobRef ()Lkotlinx/serialization/json/JsonObject;
 	public final fun getRequestId ()Ljava/lang/String;
 	public final fun getResult ()Lkotlinx/serialization/json/JsonObject;

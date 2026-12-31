@@ -56,6 +56,7 @@ open class RuntimeApplication : Application() {
                 scanner = InstalledPackageScanner(this, trust),
                 binder = AndroidServiceBinder(this, bindCallbacks),
                 holdStore = FileHoldStore(File(filesDir, "holds.json"), bootMarker()),
+                fileStorage = DescriptorStorage(cacheDir),
                 buildId = BuildConfig.BUILD_ID,
                 callingUid = Binder::getCallingUid,
                 policy = pairings,

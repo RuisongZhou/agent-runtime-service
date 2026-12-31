@@ -84,7 +84,16 @@ class Guest:
         shell(f"am start-foreground-service -n {RUNTIME}/.android.RuntimeService")
         self.start_gateway()
         if self.transport == "vm":
+            # The Download directory of the first user. It is only mounted while it is needed, so that deleting the
+            # directory of these tests cannot delete it as well.
+            shell(f"mkdir -p {WORK}/shared && mount -o bind /data/media/0/Download {WORK}/shared")
+            # The sandbox and the file handles of virtiofsd need more than the chroot has.
+            shell(f"PATH=/usr/bin:/bin chroot {ALPINE} /usr/bin/virtiofsd --socket-path=/ars/shared.sock --shared-dir=/ars/shared "
+                  f"--sandbox=none --inode-file-handles=never </dev/null >{WORK}/shared.log 2>&1 &")
+            eventually("the directory can be shared", lambda: shell(f"ls {WORK}/shared.sock", check=False).startswith("/"))
             shell(f"PATH=/usr/bin:/bin chroot {ALPINE} /usr/bin/qemu-system-aarch64 -M virt -cpu cortex-a72 -accel tcg,thread=multi "
+                  f"-object memory-backend-memfd,id=memory,size=256M,share=on -numa node,memdev=memory "
+                  f"-chardev socket,id=shared,path=/ars/shared.sock -device vhost-user-fs-pci,chardev=shared,tag=Download "
                   f"-smp 2 -m 256 -nographic -no-reboot -kernel /boot/vmlinuz-virt -initrd /ars/guest.cpio.gz "
                   f"-append 'console=ttyAMA0 quiet panic=1' -device vhost-vsock-pci,guest-cid={CID} </dev/null >{WORK}/vm.log 2>&1 &")
         else:
@@ -93,7 +102,8 @@ class Guest:
         eventually("the Bridge serves clients", lambda: self.cli("info")[0] == 0, 60)
 
     def stop(self):
-        shell("pkill -9 guest-bridge; pkill -9 qemu-system; pkill -9 host-gateway", check=False)
+        shell(f"pkill -9 guest-bridge; pkill -9 qemu-system; pkill -9 host-gateway; pkill -9 virtiofsd; rm -f {WORK}/shared.sock; "
+              f"while umount {WORK}/shared 2>/dev/null; do :; done", check=False)
 
     def command(self, *words):
         """The adb command line that runs a program inside the guest."""
@@ -101,6 +111,13 @@ class Guest:
         if self.transport == "vm":
             return ["adb", "shell", f"{BIN}/guest-testkit run vsock:{CID}:{COMMAND_PORT} {program}"]
         return ["adb", "shell", f"RUNTIME_ENDPOINT={self.endpoint} {BIN}/{program}"]
+
+    def digest(self, path):
+        """What the Agent finds under a path that it was given."""
+        words = ["sha256sum", path]
+        if self.transport == "vm":
+            return host("adb", "shell", f"{BIN}/guest-testkit run vsock:{CID}:{COMMAND_PORT} {' '.join(map(quote, words))}", check=False).split(" ")[0]
+        return shell(" ".join(map(quote, words)), check=False).split(" ")[0]
 
     def cli(self, *arguments):
         """Returns the exit code and the printed JSON objects."""
@@ -157,8 +174,8 @@ class Mcp:
             raise AssertionError(message["error"])
         return message["result"]
 
-    def request(self, method, params):
-        return self.result(self.begin(method, params))
+    def request(self, method, params, seconds=30):
+        return self.result(self.begin(method, params), seconds)
 
     def tools(self):
         return {tool["name"]: tool for tool in self.request("tools/list", {})["tools"]}
@@ -283,6 +300,50 @@ def mcp_cancel_progress_and_keys(guest):
         mcp.close()
 
 
+def files_through_mcp(guest):
+    """An Agent gets files and hands them over, by paths on its own system."""
+    options = [] if guest.transport == "vm" else ["--files", f"{WORK}/files"]
+    mcp = Mcp(guest, *options)
+
+    def call(tool, arguments):
+        return mcp.request("tools/call", {"name": f"fixture_alpha__{tool}", "arguments": arguments}, 60)["structuredContent"]
+
+    try:
+        accepted = mcp.tools()["fixture_alpha__file_put"]["inputSchema"]["properties"]["doc"]
+        expect(("x-file" in accepted, "Accepted: .bin, .txt." in accepted["description"]), (False, True))
+        for size in (0, 1, 262_144, 262_145, 64 * 1024 * 1024):
+            started = time.monotonic()
+            answer = call("file_get", {"bytes": size, "name": "报告 1.bin"})
+            [file] = answer["files"]
+            path, digest = file.get("path"), answer["result"]["data"]["sha256"]
+            expect((file["name"], file["size"], file["original"]), ("报告 1.bin", size, False), file)
+            received = time.monotonic()
+            expect(guest.digest(path), digest, f"{size} bytes received")
+            sending = time.monotonic()
+            sent = call("file_put", {"doc": path, "more": [path]})["result"]["data"]
+            expect([(f["name"], f["size"], f["sha256"]) for f in sent["doc"] + sent["more"]],
+                   [("报告 1.bin", size, digest), ("报告 1-2.bin", size, digest)], f"{size} bytes sent")
+            print(f"         {size} bytes: received in {received - started:.2f} s, sent twice in {time.monotonic() - sending:.2f} s")
+
+        refused = call("file_put", {"doc": path.replace(".bin", ".pdf")})
+        expect((refused["error"]["code"], refused["error"]["execution"]), ("INVALID_REQUEST", "not_started"))
+        # Another name each time, because the media database of Android remembers files that root deleted.
+        name = f"ars-{time.time_ns()}.bin"
+        shared = call("file_get", {"bytes": 1000, "name": name, "public": True})
+        expect(shared["files"][0]["original"], guest.transport == "vm")
+        if guest.transport == "vm":
+            expect(shared["files"][0]["path"], f"/mnt/shared files/{name}")
+        expect(guest.digest(shared["files"][0]["path"]), shared["result"]["data"]["sha256"])
+    finally:
+        mcp.close()
+    kept = guest.transport != "vm"
+    eventually("copies end with the session, unless the user chose their place", lambda: (guest.digest(path) == digest) == kept)
+    if guest.transport == "vm":
+        expect(guest.digest(f"/mnt/shared files/{name}"), shared["result"]["data"]["sha256"], "the original stays")
+    shell(f"rm -rf {WORK}/files")
+    shell(f"rm /sdcard/Download/{name}")
+
+
 def transport_loss(guest):
     """A broken transport leaves sent calls unknown. The Bridge reconnects and repeats nothing."""
     before = invocations("alpha")
@@ -331,7 +392,7 @@ def guest_stops(guest):
 
 
 SCENARIOS = [discover_and_call, stable_receipts, events_in_order, exclusive_between_agents, lost_receipt, mcp_tools_follow_the_catalog,
-             mcp_cancel_progress_and_keys, transport_loss, runtime_restart, guest_stops]
+             mcp_cancel_progress_and_keys, files_through_mcp, transport_loss, runtime_restart, guest_stops]
 
 
 def prepare(options):

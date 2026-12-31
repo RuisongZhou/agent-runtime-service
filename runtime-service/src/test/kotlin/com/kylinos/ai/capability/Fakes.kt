@@ -1,6 +1,7 @@
 package com.kylinos.ai.capability
 
 import android.os.DeadObjectException
+import android.os.ParcelFileDescriptor
 import com.kylinos.ai.capability.binding.ServiceBinder
 import com.kylinos.ai.capability.binding.ServiceProcess
 import com.kylinos.ai.capability.catalog.Candidate
@@ -24,12 +25,15 @@ import com.kylinos.ai.capability.contract.SessionRequirement
 import com.kylinos.ai.capability.contract.UserInteraction
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.contract.toSpi
+import com.kylinos.ai.capability.file.FileContent
+import com.kylinos.ai.capability.file.FileStorage
 import com.kylinos.ai.capability.observe.Telemetry
 import com.kylinos.ai.capability.policy.Caller
 import com.kylinos.ai.capability.policy.CallerPolicy
 import com.kylinos.ai.capability.resource.Hold
 import com.kylinos.ai.capability.resource.HoldReconciler
 import com.kylinos.ai.capability.resource.HoldStore
+import com.kylinos.ai.capability.spi.AttachedFile
 import com.kylinos.ai.capability.spi.CancelRequest
 import com.kylinos.ai.capability.spi.CancelResult
 import com.kylinos.ai.capability.spi.ICapabilityCallback
@@ -46,6 +50,7 @@ import com.kylinos.ai.capability.spi.ServiceDescriptor
 import com.kylinos.ai.capability.spi.ServiceEvent
 import com.kylinos.ai.capability.spi.ServiceHealth
 import com.kylinos.ai.capability.spi.SubscriptionRef
+import java.io.IOException
 import java.time.Instant
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.ConcurrentHashMap
@@ -258,6 +263,71 @@ class MemoryHoldStore(holds: List<Hold> = emptyList(), lost: Boolean = false) : 
     }
 }
 
+/** Files without a platform. A descriptor is only the key of its content here. */
+class FakeFiles : FileStorage {
+    private val known = ConcurrentHashMap<ParcelFileDescriptor, Content>()
+
+    inner class Content(@Volatile var bytes: ByteArray, private val writable: Boolean = false, private val regular: Boolean = true) : FileContent {
+        override val descriptor = ParcelFileDescriptor(null as ParcelFileDescriptor?).also { known[it] = this }
+        val copies = AtomicInteger()
+        val reads = AtomicInteger()
+
+        @Volatile var closed = false
+            private set
+
+        /** While set, the file system behind it does not answer. */
+        @Volatile var gate: CountDownLatch? = null
+
+        private fun check() {
+            gate?.await()
+            check(!closed) { "used after it was closed" }
+        }
+
+        override fun inspect(writable: Boolean): Long {
+            check()
+            if (!regular || writable != this.writable) throw IOException("not as declared")
+            return bytes.size.toLong()
+        }
+
+        override fun read(offset: Long, length: Int): ByteArray {
+            check()
+            reads.incrementAndGet()
+            return bytes.copyOfRange(offset.toInt().coerceAtMost(bytes.size), (offset + length).coerceAtMost(bytes.size.toLong()).toInt())
+        }
+
+        override fun write(offset: Long, bytes: ByteArray) = synchronized(this) {
+            check()
+            val end = offset.toInt() + bytes.size
+            if (end > this.bytes.size) this.bytes = this.bytes.copyOf(end)
+            bytes.copyInto(this.bytes, offset.toInt())
+            Unit
+        }
+
+        override fun duplicate(): ParcelFileDescriptor {
+            check()
+            copies.incrementAndGet()
+            return ParcelFileDescriptor(null as ParcelFileDescriptor?)
+        }
+
+        override fun close() {
+            check(!closed) { "closed twice" }
+            closed = true
+        }
+
+        fun named(name: String, fill: AttachedFile.() -> Unit = {}) = AttachedFile().also {
+            it.name = name
+            it.writable = writable
+            it.content = descriptor
+            it.fill()
+        }
+    }
+
+    override fun wrap(descriptor: ParcelFileDescriptor): FileContent = known.getValue(descriptor)
+    override fun create(): FileContent = Content(ByteArray(0))
+    fun behind(file: AttachedFile): Content = known.getValue(file.content)
+    fun open(): Int = known.values.count { !it.closed }
+}
+
 class RecordingChannel : ClientChannel {
     val responses = ConcurrentHashMap<String, BlockingQueue<JsonObject>>()
     val events: BlockingQueue<JsonObject> = LinkedBlockingQueue()
@@ -273,7 +343,11 @@ class RecordingChannel : ClientChannel {
     /** Requests in the order they were answered. */
     val answered = CopyOnWriteArrayList<String>()
 
-    override fun response(message: JsonObject) {
+    /** Parts of files by request. */
+    val contents = ConcurrentHashMap<String, ByteArray>()
+
+    override fun response(message: JsonObject, content: ByteArray?) {
+        content?.let { contents[message.string("requestId")!!] = it }
         order += "response"
         answered += message.string("requestId")!!
         queue(message.string("requestId")!!) += message
@@ -295,7 +369,7 @@ class TestClient(private val harness: Harness, val caller: Caller) {
     val connection: ClientConnection = (harness.core.connect(Hello(listOf("1"), "test"), caller, channel) as RuntimeCore.ConnectResult.Connected).connection
 
     /** [onDecode] runs when the Runtime starts to read the request. */
-    fun send(operation: Operation, session: String? = null, timeoutMillis: Long = 5_000, fields: String, onDecode: (() -> Unit)? = null): String {
+    fun send(operation: Operation, session: String? = null, timeoutMillis: Long = 5_000, fields: String, content: ByteArray? = null, onDecode: (() -> Unit)? = null): String {
         val requestId = "req-${COUNTER.incrementAndGet()}"
         val message = buildJsonObject {
             put("requestId", requestId)
@@ -309,7 +383,7 @@ class TestClient(private val harness: Harness, val caller: Caller) {
                 if (key == "requestId") onDecode()
                 return message[key]
             }
-        }))
+        }), content)
         return requestId
     }
 
@@ -349,6 +423,7 @@ class Harness(
 
     /** Installed packages whose components the system does not offer. */
     private val disabled: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    val files = FakeFiles()
     val telemetry = Telemetry { _, error -> error?.printStackTrace() }
 
     @Volatile var scanFailure: RuntimeException? = null
@@ -379,7 +454,7 @@ class Harness(
     }
 
     val core = RuntimeCore(
-        RuntimePlatform(scanner, binder, store, "test", callingUid = { SERVICE_UID }, policy), telemetry, config,
+        RuntimePlatform(scanner, binder, store, files, "test", callingUid = { SERVICE_UID }, policy), telemetry, config,
     ).also { it.start() }
 
     fun local(name: String = "app") = TestClient(this, Caller("android:u0:$name", Caller.Kind.LOCAL, diagnostics = true))

@@ -7,5 +7,7 @@
   {"name": "unknown impact stays absent", "message": {"requestId": "req-108", "status": "error", "error": {"code": "IMPORT_FAILED"}}},
   {"name": "accepted without job", "invalid": true, "message": {"requestId": "req-1", "status": "accepted"}},
   {"name": "execution on unknown", "invalid": true, "message": {"requestId": "req-1", "status": "unknown", "error": {"code": "X", "execution": "not_started"}}},
-  {"name": "error without error body", "invalid": true, "message": {"requestId": "req-1", "status": "error"}}
+  {"name": "error without error body", "invalid": true, "message": {"requestId": "req-1", "status": "error"}},
+  {"name": "ok with files", "message": {"requestId": "req-109", "status": "ok", "result": {"encoding": "application/json", "data": {"image": "screen.png"}}, "files": [{"fileId": "file-1", "name": "screen.png", "size": 482133, "writable": false, "mimeType": "image/png"}, {"fileId": "file-2", "name": "报告.pdf", "size": 0, "writable": true, "publicPath": "Download/报告.pdf"}]}},
+  {"name": "part of a file", "message": {"requestId": "req-111", "status": "ok", "result": {"eof": true}}}
 ]

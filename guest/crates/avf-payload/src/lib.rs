@@ -75,6 +75,7 @@ fn act_as_harness(mut commands: Stream, bridge: Stream) -> io::Result<()> {
                     project_id: None,
                 },
                 idempotency_key: None,
+                files: Vec::new(),
                 timeout: Duration::from_secs(20),
             })
             .wait();
