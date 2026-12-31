@@ -39,7 +39,7 @@
 | `cancellable` | `true`、`false` | 可选，默认 `false`，这时取消请求不会送到 Service |
 | `session` | `none`、`optional`、`required` | 可选，是否需要先打开业务会话，默认 `none` |
 | `interaction` | `none`、`user` | 可选，是否需要用户在屏幕上操作，默认 `none` |
-| `exclusiveResource` | `system.ui` | 可选，默认不占用。会弹出界面或自动点击时必须声明，见 [README 的界面占用](../../README.md#界面占用) |
+| `exclusiveResource` | `system.ui` | 可选，默认不占用。会弹出界面或自动点击时必须声明，见[占用界面](../guides/develop-service.md#占用界面) |
 | `details` | JSON 对象 | 可选，补充数量上限、保留时间等 |
 
 ### 限制
@@ -49,9 +49,13 @@
 | 标识 | 128 个字符，可用字母、数字和 `_ . : @ / -` |
 | 描述符和每个 Schema 文件 | 64 KB |
 | 一个 Service 的能力 | 128 项 |
-| 单次调用的参数或返回 | 240 KB |
+| 单次调用的参数或返回 | 240 KB。加上外层字段后，单条请求或响应最多 256 KB |
+| 单个事件 | 32 KB |
+| 同时进行的调用 | 每个连接 32 个，每个 Service 32 个 |
 | 单次调用的时间 | 10 分钟。默认值由调用方决定：`client-sdk` 和 `runtime-cli` 为 10 秒，`runtime-mcp` 为 50 秒 |
 | `service-sdk` 默认的工作线程和排队位置 | 8 个和 32 个，占满后返回 `SERVICE_BUSY` |
+
+更大的数据请传引用，不要放进请求里。完整配置见 [`RuntimeConfig`](../../runtime-service/src/main/kotlin/com/kylinos/ai/capability/RuntimeConfig.kt) 和 [`ContractLimits`](../../contract/src/main/kotlin/com/kylinos/ai/capability/contract/ContractNames.kt)。
 
 ## 参数 Schema
 
@@ -69,7 +73,7 @@
 | `batch` | 一次处理多项，逐项返回结果 | `call.complete(result)`。部分失败时用 `call.fail(..., execution = PARTIAL, result = ...)` |
 | `job` | 耗时长，先受理再查询结果 | `call.accept(jobId, queryCapability)`，结束时调用 `finishJob(jobId)`。另外提供查询能力，重写 `onCancelJob` 处理取消 |
 | `subscription` | 持续推送事件 | `openStream` 后 `call.complete(subscription = ...)`。另外提供退订能力，在里面调用 `closeStream` |
-| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)`，关闭时调用 `finishSession(id)`，例子见 [README 的界面占用](../../README.md#界面占用) |
+| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)`，关闭时调用 `finishSession(id)`，例子见[占用界面](../guides/develop-service.md#占用界面) |
 
 任务和会话没有报告结束时，Runtime 会让 Service 一直保持绑定，直到期限：任务为受理时的 `maxRunTime`，默认 1 小时；会话为 `expiresAtEpochMillis`，最长 1 小时，之后的答复再次带上同一个会话时重新计算。断开规则见[Service 什么时候运行](../guides/develop-service.md#service-什么时候运行)。
 
@@ -125,7 +129,7 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 | `DUPLICATE_SERVICE_ID` | 别的应用先启用了同一个 `serviceId` |
 | `CONTRACT_CONFLICT` | 运行中的 Service 报告的能力与 APK 里的描述符不一致 |
 
-调用时的错误码见 [README](../../README.md#返回结果与重试)。用户没有给调用方勾选这个 Service 时，返回 `CAPABILITY_UNAVAILABLE`，与没有安装时相同。
+调用时的错误码见[返回结果与错误码](results-and-errors.md#错误码)。用户没有给调用方勾选这个 Service 时，返回 `CAPABILITY_UNAVAILABLE`，与没有安装时相同。
 
 ## 调用方标识
 

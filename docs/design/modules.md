@@ -99,7 +99,7 @@ Runtime 会处理并发限制、超时、取消和界面占用，并保存授权
 
 ## 虚拟机的连接由谁建立
 
-Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟机的系统组件完成：建立 vsock 连接，再通过 `IGuestChannels.attach` 交给 Runtime，并担保这台虚拟机的身份。它不在本仓库里，没有它，正式环境的虚拟机连不上 Runtime。接入要求见 [README](../../README.md#接入虚拟机)。
+Runtime 不启动虚拟机，也不自己打开 vsock。这件事由管理虚拟机的系统组件完成：建立 vsock 连接，再通过 `IGuestChannels.attach` 交给 Runtime，并担保这台虚拟机的身份。它不在本仓库里，没有它，正式环境的虚拟机连不上 Runtime。接入要求见[部署](../guides/deploy.md#接入虚拟机)。
 
 `host-gateway` 是它在开发环境里的替代品，需要 root 和调试版 Runtime，不能用于正式环境。
 

@@ -22,6 +22,8 @@ Service 是提供能力的 Android 组件，写在你自己的 APK 里。装到�
   - [编写描述符](#编写描述符)
   - [实现 Service](#实现-service)
   - [耗时较长的工作](#耗时较长的工作)
+  - [Service 什么时候运行](#service-什么时候运行)
+  - [占用界面](#占用界面)
   - [需要用户确认的操作](#需要用户确认的操作)
 - [四、安装和调试](#四安装和调试)
   - [描述符测试](#描述符测试)
@@ -123,7 +125,7 @@ call.fail("CONFLICT", "这条记事已被修改，请重新搜索后再试", Exe
 
 ### 添加依赖
 
-**使用离线包。** 从[发布页](https://github.com/RuisongZhou/agent-runtime-service/releases)下载 `agent-runtime-sdk-1.0.0-alpha.2.zip` 和 `SHA256SUMS`，放在同一个目录。发布页还没有这个版本时，在 Runtime 仓库根目录执行 `./gradlew sdkZip`，压缩包在 `build/distributions/` 下，不用校验。进入该目录，校验压缩包后把 SDK 解压到应用工程。将下面的 `my-app` 换成工程根目录的绝对路径：
+**使用离线包。** 从[发布页](https://github.com/RuisongZhou/agent-runtime-service/releases)下载 `agent-runtime-sdk-1.0.0-alpha.2.zip` 和 `SHA256SUMS`，放在同一个目录。发布页上的 0.8.0 是测试版，不能用于 1.0 的 Runtime。还没有 1.0 的版本时，在 Runtime 仓库根目录执行 `./gradlew sdkZip`，压缩包在 `build/distributions/` 下，不用校验。进入该目录，校验压缩包后把 SDK 解压到应用工程。将下面的 `my-app` 换成工程根目录的绝对路径：
 
 ```sh
 shasum -a 256 --ignore-missing -c SHA256SUMS
@@ -362,6 +364,46 @@ if (job.created) background.execute {
 
 有任务也不能保证进程一直在。系统内存不足、用户强行停止或 Runtime 更新时，任务都可能中断，所以仍要把进度写进磁盘。
 
+### 占用界面
+
+会弹出界面或自动点击的能力必须声明 `"exclusiveResource": "system.ui"`。**同一时间只有一个 Service 能占用界面**，其他界面操作会立即收到 `RESOURCE_BUSY`。平台不排队，由调用方决定是否稍后再试。
+
+- **调用方**：虚拟机内的调用必须带 `sessionId`。
+- **Service**：每一步界面操作都放在 `call.lease!!.use { }` 里。占用失效后，这里会抛出 `HoldReleasedException`，旧任务就不会再碰界面。
+- **释放**：`complete` 和 `fail` 默认同时释放占用。
+
+需要连续操作多步时，可以保留占用，直到会话关闭：
+
+```kotlin
+// 会话：保留 system.ui，直到会话关闭
+private fun openPage(call: CapabilityCall) {
+    val lease = call.lease!!
+    val session = SessionRef().also {
+        it.id = lease.holdId
+        it.closeCapability = "page.close"
+    }
+    call.complete(session = session, hold = HoldState.RESERVED)
+}
+
+private fun closePage(call: CapabilityCall, id: String) {
+    holds.find(id)?.takeIf { it.callerId == call.callerId }?.let {
+        it.release()
+        finishSession(id)   // 会话不再算作未做完的工作
+    }
+    call.complete()
+}
+```
+
+用户的操作优先。自动点击的 Service 应在每一步之前确认页面符合预期，发现用户介入就停止，并返回 `USER_INTERRUPTED`。
+
+占用界面的 Service 断开后，平台这样处理：
+
+| 情况 | 占用 |
+|---|---|
+| 已卸载，进程已退出 | 立即解除 |
+| 进程已退出，30 秒内没有恢复 | 解除 |
+| 进程仍在运行但没有响应 | 保留，其他界面操作收到 `RESOURCE_UNCONFIRMED` |
+
 ### 需要用户确认的操作
 
 用户可能过很久才点确认，默认的等待时间往往不够。这类能力优先做成 `job`：先答复“已受理”，用户确认后再执行，Agent 用另一项能力查询结果。以删除记事为例，在描述符里这样声明 `delete`（只列出相关字段）：
@@ -436,7 +478,7 @@ fun descriptorIsValid() {
 
 ### 安装和试调
 
-安装 APK 后，打开[「Runtime 管理」](../../README.md#runtime-管理)，在「提供服务的应用」里允许它。与 Runtime 同签名的应用会自动启用。然后用命令行调用：
+安装 APK 后，打开[「Runtime 管理」](runtime-console.md#管理提供服务的应用)，在「提供服务的应用」里允许它。与 Runtime 同签名的应用会自动启用。然后用命令行调用：
 
 ```sh
 runtime-cli call com.example.notes add 1.0 '{"text":"买牛奶"}' --key first-note
@@ -602,6 +644,8 @@ val key = UUID.nameUUIDFromBytes("${call.callerId}\n${call.idempotencyKey}".toBy
 - **Runtime 更新后**，已发布的应用不用重新构建。
 - **SDK 比 Runtime 新时**，原有功能照常使用。只有用到新功能的地方受影响：调用返回 `RUNTIME_OUTDATED` 且没有执行，Service 的那一项能力停用，「Runtime 管理」显示“更新 Runtime 后可用”。
 - **升级到 SDK 2.0 这样的主版本时**，再看它的说明，可能需要更新的 Runtime。
+
+0.7.0 和 0.8.0 是测试版，用它们构建的应用在 1.0 的 Runtime 上会显示“应用需要更新”，要换成 1.0 的 SDK 重新构建。
 
 以上从 1.0 正式版开始生效。`1.0.0-alpha.2` 这样的预发布版本接口还可能变化，换版本时请更新 Runtime 并重新构建应用。
 
