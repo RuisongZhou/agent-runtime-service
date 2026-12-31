@@ -30,6 +30,17 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 连接的发起方不影响协议角色。宿主主动连到虚拟机时，仍由虚拟机一侧先发 `hello`。
 
+### 版本协商
+
+客户端在 `hello.protocolVersions` 中列出自己支持的全部协议版本，每个版本是一个整数的字符串，目前只有 `"1"`。Runtime 选用双方都支持的最高版本，写入 `welcome.protocolVersion`，之后的请求封套都带这个版本。没有共同的版本时，Runtime 拒绝连接，Guest Bridge 对虚拟机内的客户端也一样：
+
+| `code` | 含义 |
+|---|---|
+| `RUNTIME_OUTDATED` | 客户端列出的版本都比对方新。需要更新 Runtime，经 Bridge 连接时也可能是 Bridge 太旧 |
+| `UNSUPPORTED_PROTOCOL` | 没有列出版本、版本格式不对，或列出的版本对方不支持 |
+
+协议只增加内容。收到不认识的字段和帧类型时忽略，不要报错。`fixtures/` 里已发布的样例不能删改。
+
 ## 配对
 
 其他应用里的 Agent 连接 `unix-abstract:com.kylinos.ai.capability.guest`，首帧必须是 `pair`。Runtime 从内核取得对方的 UID。UID 为 root 或 system 的连接按宿主网关处理，首帧是 `guest`。

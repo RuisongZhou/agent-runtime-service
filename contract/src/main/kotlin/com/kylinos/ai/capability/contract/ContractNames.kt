@@ -8,6 +8,10 @@ object ContractNames {
     /** Component metadata: asset path of the static descriptor inside the same APK. */
     const val META_DESCRIPTOR = "com.kylinos.ai.capability.descriptor"
 
+    /** Application metadata: the interface versions the Service supports. The manifest of the Service SDK adds them. */
+    const val META_INTERFACE_MIN = "com.kylinos.ai.capability.interface.min"
+    const val META_INTERFACE_MAX = "com.kylinos.ai.capability.interface.max"
+
     /** For apps that hold [PERMISSION_ACCESS_RUNTIME]. */
     const val ACTION_RUNTIME = "com.kylinos.ai.capability.action.RUNTIME"
 
@@ -64,6 +68,9 @@ object ContractLimits {
 object ErrorCodes {
     const val INVALID_REQUEST = "INVALID_REQUEST"
     const val UNSUPPORTED_PROTOCOL = "UNSUPPORTED_PROTOCOL"
+
+    /** The app needs a newer Runtime, for everything or for the feature it just used. */
+    const val RUNTIME_OUTDATED = "RUNTIME_OUTDATED"
     const val PERMISSION_DENIED = "PERMISSION_DENIED"
 
     /** The user has not decided yet whether this app may use the Runtime. */

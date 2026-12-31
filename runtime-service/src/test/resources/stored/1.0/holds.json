@@ -1,0 +1,19 @@
+{
+  "sha256": "6b629ad5be3ab6aed8c1266a4f1d31502f5d9d761c60deb27749504d8f8e2c7c",
+  "record": {
+    "boot": "boot-1",
+    "complete": true,
+    "holds": [
+      {
+        "holdId": "hold-1",
+        "resourceId": "system.ui",
+        "callerId": "android:u0:pkg.app",
+        "sessionId": "session-1",
+        "serviceId": "phone",
+        "package": "pkg.phone",
+        "signerDigest": "f0bebad2ee4f077808856d7761107ba59e636b7cf336063c7de5dac0e5ebfef0",
+        "state": "active"
+      }
+    ]
+  }
+}

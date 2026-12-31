@@ -7,6 +7,7 @@ import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.ErrorCodes
 import com.kylinos.ai.capability.contract.Execution
 import com.kylinos.ai.capability.contract.HoldState
+import com.kylinos.ai.capability.contract.ParentCall
 import com.kylinos.ai.capability.contract.sendOneway
 import com.kylinos.ai.capability.contract.toUtf8
 import com.kylinos.ai.capability.spi.ICapabilityCallback
@@ -17,12 +18,16 @@ import com.kylinos.ai.capability.spi.JobRef
 import com.kylinos.ai.capability.spi.ProgressEvent
 import com.kylinos.ai.capability.spi.SessionRef
 import com.kylinos.ai.capability.spi.SubscriptionRef
+import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.JsonElement
 
-/** One invocation. Answer it exactly once with [complete], [accept] or [fail], from any thread. */
+/**
+ * One invocation. Answer it exactly once with [complete], [accept] or [fail], from any thread. Pass it to the client
+ * SDK when another Service has to be called for the answer.
+ */
 class CapabilityCall internal constructor(
     private val request: InvokeRequest,
     private val callback: ICapabilityCallback,
@@ -30,8 +35,9 @@ class CapabilityCall internal constructor(
     val payload: JsonElement,
     /** Present when the capability declares an exclusive resource. */
     val lease: HoldLease?,
+    private val work: ActiveWork,
     private val onAnswered: (CapabilityCall) -> Unit,
-) {
+) : ParentCall {
     val invocationId: String get() = request.invocationId
 
     /** Confirmed by the host. Session and project only describe the context and grant nothing. */
@@ -44,21 +50,20 @@ class CapabilityCall internal constructor(
     /** True for a paired agent's own name. False for an app-provided label or no name. */
     val callerNameSelfReported: Boolean get() = request.callerNameSelfReported
 
-    val sessionId: String? get() = request.sessionId
-    val projectId: String? get() = request.projectId
+    override val sessionId: String? get() = request.sessionId
+    override val projectId: String? get() = request.projectId
     val idempotencyKey: String? get() = request.idempotencyKey
-    val deadline: Instant get() = Instant.ofEpochMilli(request.deadlineEpochMillis)
+    override val deadline: Instant get() = Instant.ofEpochMilli(request.deadlineEpochMillis)
 
     private val answered = AtomicBoolean()
     private val progressSequence = AtomicLong()
     private val cancelActions = mutableListOf<() -> Unit>()
 
     @Volatile
-    var isCancelled = false
+    override var isCancelled = false
         private set
 
-    /** Runs [action] when cancellation arrives, or right away when it already did. Must return quickly. */
-    fun onCancel(action: () -> Unit) {
+    override fun onCancel(action: () -> Unit) {
         val now = synchronized(cancelActions) { isCancelled.also { if (!it) cancelActions += action } }
         if (now) action()
     }
@@ -85,7 +90,12 @@ class CapabilityCall internal constructor(
         sendOneway(callback) { callback.onProgress(event) }
     }
 
-    /** [hold] tells what happens to the lease: keep it for later operations or release it (default). */
+    /**
+     * [hold] tells what happens to the lease: keep it for later operations or release it (default).
+     *
+     * With a [session] the Runtime keeps the Service bound until [CapabilityService.finishSession], until the
+     * session expires, or for an hour. Return the session again with later answers to extend that.
+     */
     fun complete(
         result: JsonElement? = null,
         session: SessionRef? = null,
@@ -94,16 +104,28 @@ class CapabilityCall internal constructor(
     ) = answer(CallStatus.OK, result, hold) {
         it.sessionRef = session
         it.subscriptionRef = subscription
+        session?.id?.let { id -> work.sessionReturned(id, session.expiresAtEpochMillis) }
     }
 
-    /** The job is stored and will continue on its own. Commit job and idempotency key before calling this. */
-    fun accept(jobId: String, queryCapability: String, result: JsonElement? = null, hold: HoldState = HoldState.RELEASED) =
-        answer(CallStatus.ACCEPTED, result, hold) {
-            it.jobRef = JobRef().also { ref ->
-                ref.jobId = jobId
-                ref.queryCapability = queryCapability
-            }
+    /**
+     * The job is stored and will continue on its own. Commit job and idempotency key before calling this.
+     *
+     * The Runtime keeps the Service bound until [CapabilityService.finishJob], and for [maxRunTime] at most. Each
+     * job needs an ID of its own.
+     */
+    fun accept(
+        jobId: String,
+        queryCapability: String,
+        result: JsonElement? = null,
+        hold: HoldState = HoldState.RELEASED,
+        maxRunTime: Duration = ActiveWork.LIMIT,
+    ) = answer(CallStatus.ACCEPTED, result, hold) {
+        it.jobRef = JobRef().also { ref ->
+            ref.jobId = jobId
+            ref.queryCapability = queryCapability
         }
+        work.jobAccepted(jobId, maxRunTime)
+    }
 
     /** Leave [execution] null when the impact is not known. Never guess NOT_STARTED. */
     fun fail(
@@ -137,7 +159,6 @@ class CapabilityCall internal constructor(
         }
         if (!answered.compareAndSet(false, true)) return
         val state = lease?.settle(hold)
-        onAnswered(this)
         val answer = InvokeResult().also {
             it.invocationId = invocationId
             it.status = status.wire
@@ -146,6 +167,8 @@ class CapabilityCall internal constructor(
             it.holdState = state?.wire
             fill(it)
         }
+        // After fill, so that there is no moment in which neither the call nor its job counts.
+        onAnswered(this)
         sendAnswer { callback.onComplete(answer) }
     }
 

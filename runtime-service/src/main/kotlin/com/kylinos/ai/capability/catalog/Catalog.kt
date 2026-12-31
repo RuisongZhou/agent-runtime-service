@@ -190,7 +190,7 @@ class Catalog(
         val entries = approvals.entries()
         for (entry in entries.values) {
             entry.declaration.isolated.mapTo(issues) {
-                entry.issue(CatalogIssue.Code.UNKNOWN_RESOURCE, it.reason).copy(capabilityId = it.id)
+                entry.issue(entry.isolationCode, it.reason).copy(capabilityId = it.id)
             }
         }
 

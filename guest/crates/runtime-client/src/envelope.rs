@@ -9,6 +9,28 @@ pub mod code {
     pub const DEADLINE_EXCEEDED: &str = "DEADLINE_EXCEEDED";
     pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
     pub const RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
+    /// The other side only speaks versions this one does not know yet.
+    pub const RUNTIME_OUTDATED: &str = "RUNTIME_OUTDATED";
+    pub const UNSUPPORTED_PROTOCOL: &str = "UNSUPPORTED_PROTOCOL";
+}
+
+/// Why none of the offered protocol versions can be used, or `None` when one can.
+/// The same rule as in the Runtime, so that a client is told the same through the Bridge.
+pub fn protocol_problem(offered: Option<&Value>) -> Option<&'static str> {
+    let offered: Vec<&str> = offered
+        .and_then(Value::as_array)
+        .map(|versions| versions.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if offered.contains(&PROTOCOL_VERSION) {
+        return None;
+    }
+    let newest: u32 = PROTOCOL_VERSION.parse().expect("a number");
+    let newer = |version: &&str| version.parse::<u32>().is_ok_and(|version| version > newest);
+    if !offered.is_empty() && offered.iter().all(newer) {
+        Some(code::RUNTIME_OUTDATED)
+    } else {
+        Some(code::UNSUPPORTED_PROTOCOL)
+    }
 }
 
 /// Agent context of a request. The session must be unique per Agent.

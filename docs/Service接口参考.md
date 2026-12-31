@@ -10,18 +10,18 @@
 
 ## 描述符字段
 
-描述符是 `assets` 下的 JSON 文件，由 Manifest 里的 `com.kylinos.ai.capability.descriptor` 指定。
+描述符是 `assets` 下的 JSON 文件，由 Manifest 里的 `com.kylinos.ai.capability.descriptor` 指定。文件里不能有注释。Runtime 忽略不认识的字段名，[描述符测试](Service开发指南.md#描述符测试)遇到时会报错。
 
 ### Service
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `descriptorVersion`、`spiVersion` | 是 | 分别为 `1.0`、`2.0` |
 | `serviceId` | 是 | 全局标识，第三方用域名倒写。发布后不要改 |
 | `serviceVersion` | 是 | 你的发布版本，只用于显示和诊断 |
 | `name` | 是 | 用户和 Agent 都会看到 |
 | `description` | 否 | 会附在这个 Service 的每个工具说明里，只写各项能力都需要知道的内容 |
 | `capabilities` | 是 | 能力列表 |
+| `descriptorVersion` | 否 | 描述符格式的版本，默认 `1.0`，不用写 |
 
 ### 能力
 
@@ -35,11 +35,11 @@
 | `outputSchema` | 相对描述符的路径 | 可选。Runtime 和 SDK 都不检查返回内容是否与它一致 |
 | `mode` | 见[调用方式](#调用方式) | 必填 |
 | `combines` | `mode` 取值的数组 | 可选，说明还会用到哪些方式，例如 `batch` 能力返回长任务时写 `["job"]` |
-| `retryPolicy` | `read_only`、`safe`、`unsafe` | 默认 `unsafe` |
-| `cancellable` | `true`、`false` | 默认 `false`，这时取消请求不会送到 Service |
-| `session` | `none`、`optional`、`required` | 是否需要先打开业务会话，默认 `none` |
-| `interaction` | `none`、`user` | 是否需要用户在屏幕上操作，默认 `none` |
-| `exclusiveResource` | `system.ui` | 会弹出界面或自动点击时必须声明，见 [README 的界面占用](../README.md#界面占用) |
+| `retryPolicy` | `read_only`、`safe`、`unsafe` | 可选，默认 `unsafe` |
+| `cancellable` | `true`、`false` | 可选，默认 `false`，这时取消请求不会送到 Service |
+| `session` | `none`、`optional`、`required` | 可选，是否需要先打开业务会话，默认 `none` |
+| `interaction` | `none`、`user` | 可选，是否需要用户在屏幕上操作，默认 `none` |
+| `exclusiveResource` | `system.ui` | 可选，默认不占用。会弹出界面或自动点击时必须声明，见 [README 的界面占用](../README.md#界面占用) |
 | `details` | JSON 对象 | 可选，补充数量上限、保留时间等 |
 
 ### 限制
@@ -50,7 +50,7 @@
 | 描述符和每个 Schema 文件 | 64 KB |
 | 一个 Service 的能力 | 128 项 |
 | 单次调用的参数或返回 | 240 KB |
-| 单次调用的时间 | 10 分钟 |
+| 单次调用的时间 | 10 分钟。默认值由调用方决定：`client-sdk` 和 `runtime-cli` 为 10 秒，`runtime-mcp` 为 50 秒 |
 | `service-sdk` 默认的工作线程和排队位置 | 8 个和 32 个，占满后返回 `SERVICE_BUSY` |
 
 ## 参数 Schema
@@ -65,11 +65,13 @@
 
 | `mode` | 适用场景 | 怎么答复 |
 |---|---|---|
-| `unary` | 很快有结果 | `call.complete(result)` |
+| `unary` | 截止时间前能有结果 | `call.complete(result)`，可以在 `onInvoke` 返回后从其他线程答复 |
 | `batch` | 一次处理多项，逐项返回结果 | `call.complete(result)`。部分失败时用 `call.fail(..., execution = PARTIAL, result = ...)` |
-| `job` | 耗时长，先受理再查询结果 | `call.accept(jobId, queryCapability)`。另外提供查询能力，重写 `onCancelJob` 处理取消 |
+| `job` | 耗时长，先受理再查询结果 | `call.accept(jobId, queryCapability)`，结束时调用 `finishJob(jobId)`。另外提供查询能力，重写 `onCancelJob` 处理取消 |
 | `subscription` | 持续推送事件 | `openStream` 后 `call.complete(subscription = ...)`。另外提供退订能力，在里面调用 `closeStream` |
-| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)`，例子见 [README 的界面占用](../README.md#界面占用) |
+| `session` | 需要保持上下文的连续操作 | `call.complete(session = ...)`，关闭时调用 `finishSession(id)`，例子见 [README 的界面占用](../README.md#界面占用) |
+
+任务和会话没有报告结束时，Runtime 会让 Service 一直保持绑定，直到期限：任务为受理时的 `maxRunTime`，默认 1 小时；会话为 `expiresAtEpochMillis`，最长 1 小时，之后的答复再次带上同一个会话时重新计算。断开规则见[Service 什么时候运行](Service开发指南.md#service-什么时候运行)。
 
 订阅的写法：
 
@@ -83,7 +85,7 @@ thread {
 
 订阅事件在 MCP 中以日志通知送达，许多 Agent 不会处理。重要状态要另外提供可以主动读取的能力。
 
-所有方式的完整例子见 [`FixtureService`](../testing/fixture-service/src/main/kotlin/com/example/fixture/FixtureService.kt)。不用 SDK 时可以直接实现 `ICapabilityService`，参考 [`RawService`](../testing/fixture-service/src/main/kotlin/com/example/fixture/RawService.kt)，并自行完成[自查表末尾](Service开发自查表.md#runtime-和-sdk-已经负责的部分)列出的 SDK 职责。
+所有方式的完整例子见 [`FixtureService`](../testing/fixture-service/src/main/kotlin/com/example/fixture/FixtureService.kt)。不用 SDK 时可以直接实现 `ICapabilityService`，参考 [`RawService`](../testing/fixture-service/src/main/kotlin/com/example/fixture/RawService.kt)，在 Manifest 的 `<application>` 里声明 `com.kylinos.ai.capability.interface.min` 和 `com.kylinos.ai.capability.interface.max`（目前都是 `1`），并自行完成[自查表末尾](Service开发自查表.md#runtime-和-sdk-已经负责的部分)列出的 SDK 职责。
 
 ## Agent 实际看到什么
 
@@ -117,10 +119,10 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 |---|---|
 | `RESERVED_SERVICE_ID` | 短标识需要可信签名。第三方改用域名倒写的 `serviceId` |
 | `PERMISSION_MISMATCH` | 组件没有导出，或没有声明 `BIND_CAPABILITY_SERVICE` |
-| `INVALID_DESCRIPTOR` | `meta-data` 缺失，JSON 或 Schema 有错，字段取值不认识 |
-| `UNSUPPORTED_SPI` | `spiVersion` 主版本与 Runtime 不同 |
+| `INVALID_DESCRIPTOR` | `meta-data` 缺失，JSON 或 Schema 有错。只是某项能力的取值不认识时，只停用这一项 |
+| `RUNTIME_OUTDATED` | 用到了这个 Runtime 不支持的功能，需要更新 Runtime。通常只停用相应的能力 |
+| `SERVICE_OUTDATED` | 应用没有声明接口版本，通常是用 0.8.0 或更早的测试版 SDK 构建的。换成 1.0 重新构建 |
 | `DUPLICATE_SERVICE_ID` | 别的应用先启用了同一个 `serviceId` |
-| `UNKNOWN_RESOURCE` | `exclusiveResource` 写了不支持的值。只停用这一项能力 |
 | `CONTRACT_CONFLICT` | 运行中的 Service 报告的能力与 APK 里的描述符不一致 |
 
 调用时的错误码见 [README](../README.md#返回结果与重试)。用户没有给调用方勾选这个 Service 时，返回 `CAPABILITY_UNAVAILABLE`，与没有安装时相同。

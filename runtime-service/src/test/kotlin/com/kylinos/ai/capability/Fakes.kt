@@ -15,6 +15,8 @@ import com.kylinos.ai.capability.contract.CapabilityDeclaration
 import com.kylinos.ai.capability.contract.ContractVersion
 import com.kylinos.ai.capability.contract.Hello
 import com.kylinos.ai.capability.contract.InteractionMode
+import com.kylinos.ai.capability.contract.InterfaceVersions
+import com.kylinos.ai.capability.contract.IsolatedCapability
 import com.kylinos.ai.capability.contract.Operation
 import com.kylinos.ai.capability.contract.RetryPolicy
 import com.kylinos.ai.capability.contract.ServiceDeclaration
@@ -101,6 +103,7 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
 
     @Volatile var cancelAnswer: Boolean? = true
     @Volatile var health = "ready"
+    @Volatile var activeWork = 0
     @Volatile var onHealth: () -> Unit = {}
     @Volatile var describe: () -> ServiceDescriptor = { entry().declaration.toSpi() }
     @Volatile var snapshot: () -> ResourceSnapshot = { ResourceSnapshot().also { it.ready = true; it.holds = emptyArray() } }
@@ -122,14 +125,20 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
         val calls = synchronized(queued) { queueing = false; queued.toList().also { queued.clear() } }
         calls.forEach { it() }
     }
+    @Volatile var interfaces = InterfaceVersions.SERVICE
+    @Volatile var isolated = emptyList<IsolatedCapability>()
+
+    /** What the Runtime chose. */
+    @Volatile var interfaceVersion: Int? = null
     @Volatile var control: IRuntimeControlCallback? = null
     @Volatile var events: IRuntimeEventCallback? = null
     @Volatile var listener: ServiceBinder.Listener? = null
 
     fun entry() = CatalogEntry(
         ComponentIdentity(packageName, "Service", SERVICE_UID, versionCode, versionCode, signer),
-        ServiceDeclaration(serviceId, "$versionCode.0.0", ContractVersion.SPI, serviceId, null, capabilities.asList(), emptyList()),
+        ServiceDeclaration(serviceId, "$versionCode.0.0", serviceId, null, capabilities.asList(), isolated),
         trust,
+        interfaces,
     )
 
     /** What a real process does: a new Binder object for every bind. */
@@ -140,10 +149,11 @@ class FakeService(val serviceId: String, vararg val capabilities: CapabilityDecl
         override fun describe(): ServiceDescriptor = answer(this@FakeService.describe)
         override fun getHealth(): ServiceHealth = answer {
             onHealth()
-            ServiceHealth().also { it.status = this@FakeService.health }
+            ServiceHealth().also { it.status = this@FakeService.health; it.activeWork = this@FakeService.activeWork }
         }
         override fun getResourceHolds(): ResourceSnapshot = answer(snapshot)
-        override fun setRuntimeCallbacks(control: IRuntimeControlCallback, events: IRuntimeEventCallback) {
+        override fun setRuntimeCallbacks(interfaceVersion: Int, control: IRuntimeControlCallback, events: IRuntimeEventCallback) {
+            this@FakeService.interfaceVersion = interfaceVersion
             this@FakeService.control = control
             this@FakeService.events = events
         }

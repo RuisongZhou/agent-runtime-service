@@ -141,7 +141,11 @@ class GuestSessionTest {
         }
         Guest(harness).use { guest ->
             guest.send("hello", """{"protocolVersions":["9"],"client":"test"}""")
-            assertEquals("UNSUPPORTED_PROTOCOL", guest.expect("goodbye").body.string("code"))
+            assertEquals("RUNTIME_OUTDATED", guest.expect("goodbye").body.string("code"))
+        }
+        Guest(harness).use { guest ->
+            guest.send("hello", """{"protocolVersions":["2","1"],"client":"test"}""")
+            assertEquals("1", guest.expect("welcome").body.string("protocolVersion"))
         }
         Guest(harness).use { guest ->
             guest.hello()

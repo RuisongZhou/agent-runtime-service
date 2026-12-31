@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use runtime_client::envelope::{PROTOCOL_VERSION, Response, code};
+use runtime_client::envelope::{PROTOCOL_VERSION, Response, code, protocol_problem};
 use runtime_client::frame::{self, Frame};
 use runtime_client::outbox::Outbox;
 use runtime_client::{Link, Listener, Stream};
@@ -329,14 +329,13 @@ impl Bridge {
         stream.set_write_timeout(Duration::from_secs(10))?;
         stream.set_read_timeout(self.config.handshake)?;
         let hello = Frame::read(&mut stream)?.ok_or(io::ErrorKind::UnexpectedEof)?;
-        let speaks = hello
-            .body
-            .get("protocolVersions")
-            .and_then(Value::as_array)
-            .is_some_and(|v| v.contains(&json!(PROTOCOL_VERSION)));
-        if hello.kind != frame::HELLO || !speaks {
-            let body = json!({"code": "UNSUPPORTED_PROTOCOL", "reason": "expected hello with protocol version 1"});
-            return Frame::new(frame::GOODBYE, body).write(&mut stream);
+        let problem = match hello.kind.as_str() {
+            frame::HELLO => protocol_problem(hello.body.get("protocolVersions")),
+            _ => Some(code::UNSUPPORTED_PROTOCOL),
+        };
+        if let Some(code) = problem {
+            let reason = format!("expected hello with protocol version {PROTOCOL_VERSION}");
+            return Frame::new(frame::GOODBYE, json!({"code": code, "reason": reason})).write(&mut stream);
         }
         stream.set_read_timeout(Duration::ZERO)?;
         let id = self.next_client.fetch_add(1, Ordering::Relaxed);

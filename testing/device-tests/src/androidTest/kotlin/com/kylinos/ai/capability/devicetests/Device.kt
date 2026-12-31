@@ -78,6 +78,13 @@ object Device {
 
     fun dumpRuntime(): String = shell("dumpsys activity service $RUNTIME/.android.RuntimeService")
 
+    /** The binding as the Runtime sees it: unbound, binding or bound. */
+    fun bindingState(id: String): String =
+        dumpRuntime().lines().single { it.trim().startsWith("fixture.$id ") }.substringAfterLast(' ')
+
+    /** Takes effect when the Runtime starts the next time. 0 stands for its default. */
+    fun setIdleMillis(millis: Long) { shell("setprop debug.capability.idle_millis $millis") }
+
     fun holdRecord(): String = shell("run-as $RUNTIME cat files/holds.json")
 
     val fixtures = listOf("alpha", "beta", "raw", "duplicate", "broken", "futureSpi", "untrusted", "exposed", "liar")
@@ -150,6 +157,10 @@ fun JsonObject.text(key: String): String = getValue(key).jsonPrimitive.content
 val RuntimeResponse.data: JsonElement? get() = result?.get("data")
 fun RuntimeResponse.field(key: String): String = data!!.jsonObject.text(key)
 fun RuntimeResponse.summary(): String = listOfNotNull(status.wire, error?.code, error?.execution?.wire).joinToString(" ")
+
+/** Issues of the fixtures alone. Other apps on the device can have some of their own. */
+fun JsonElement.fixtureIssues(packageKey: String): List<JsonObject> =
+    jsonArray.map { it.jsonObject }.filter { it.text(packageKey).startsWith("com.example.fixture.") }
 
 fun assertOk(response: RuntimeResponse) = assertEquals("ok", response.summary())
 fun assertAnswer(expected: String, response: RuntimeResponse) = assertEquals(response.error?.message, expected, response.summary())

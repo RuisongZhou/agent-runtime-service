@@ -13,6 +13,7 @@ import kotlinx.serialization.json.put
  * Sent by a client when it opens a connection. [renewAccess] is for apps the user has to allow: it asks the
  * user again after a refusal, so send it only when the user wants that.
  */
+@InternalCapabilityApi
 data class Hello(val protocolVersions: List<String>, val client: String, val renewAccess: Boolean = false) {
     fun toJson(): JsonObject = buildJsonObject {
         put("protocolVersions", buildJsonArray { protocolVersions.forEach { add(JsonPrimitive(it)) } })
@@ -20,6 +21,7 @@ data class Hello(val protocolVersions: List<String>, val client: String, val ren
         if (renewAccess) put("renewAccess", true)
     }
 
+    @InternalCapabilityApi
     companion object {
         fun fromJson(json: JsonObject): Hello {
             val versions = (json["protocolVersions"] as? JsonArray)
@@ -32,7 +34,7 @@ data class Hello(val protocolVersions: List<String>, val client: String, val ren
 }
 
 /** Answer to [Hello]. A new instanceId invalidates everything cached from the previous Runtime. */
-data class Welcome(
+data class Welcome @InternalCapabilityApi constructor(
     val protocolVersion: String,
     val instanceId: String,
     val buildId: String,
@@ -41,6 +43,7 @@ data class Welcome(
     /** Host clock. Guests derive deadlines from it because their own clock may differ. */
     val time: Instant,
 ) {
+    @InternalCapabilityApi
     fun toJson(): JsonObject = buildJsonObject {
         put("protocolVersion", protocolVersion)
         put("instanceId", instanceId)
@@ -52,6 +55,7 @@ data class Welcome(
     }
 
     companion object {
+        @InternalCapabilityApi
         fun fromJson(json: JsonObject): Welcome = Welcome(
             protocolVersion = json.string("protocolVersion") ?: throw MalformedJsonException("protocolVersion is missing"),
             instanceId = json.string("instanceId") ?: throw MalformedJsonException("instanceId is missing"),

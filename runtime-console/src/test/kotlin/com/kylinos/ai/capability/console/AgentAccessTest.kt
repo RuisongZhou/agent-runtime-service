@@ -131,18 +131,18 @@ class AgentAccessTest {
         val state = access(names = """"agent:aa-1111":"DSH GO"""")
         val snapshot = parseSnapshot("""{"schemaVersion":1,"instanceId":"i",
             "calls":[{"serviceId":"memory","capabilityId":"add","callerId":"agent:aa-1111","phase":"dispatched"},
-                {"serviceId":"memory","capabilityId":"add","callerId":"guest:vm-1","phase":"dispatched"}],
-            "events":[{"kind":"agent_requested","fields":{"caller":"agent:aa-1111"}},{"kind":"agent_revoked","fields":{"caller":"agent:aa-1111"}},
-                {"kind":"guest_refused","fields":{"reason":"too many sessions"}}]
+                {"serviceId":"memory","capabilityId":"add","callerId":"guest:vm-1","phase":"dispatched"}]
         }""")!!
-        val caller = { id: String -> callerLabel(id, state) }
-        val calls = activityRows(snapshot, caller)
-        assertTrue(calls[0].detail.startsWith("DSH GO"))
-        assertTrue(calls[1].detail.startsWith("guest:vm-1"))
-        val events = eventRows(snapshot, caller)
-        assertEquals(listOf("DSH GO", "DSH GO", "too many sessions"), events.map { it.detail })
-        assertTrue(events[0].title.contains("申请接入") && events[1].title.contains("撤销"))
-        assertFalse((events.take(2).map { it.title } + calls[0].title).any { "虚拟机" in it })
+        val calls = connectionItems(snapshot, state)
+        assertTrue(calls[0].body.startsWith("DSH GO"))
+        assertTrue(calls[1].body.startsWith("guest:vm-1"))
+        val log = LogBuffer().apply {
+            add(listOf(parseLog("""{"instanceId":"i","more":false,"entries":[
+                {"sequence":1,"kind":"agent_requested","fields":{"caller":"agent:aa-1111"}},{"sequence":2,"kind":"agent_revoked","fields":{"caller":"agent:aa-1111"}},
+                {"sequence":3,"kind":"guest_refused","fields":{"reason":"too many sessions"}}]}""")!!))
+        }
+        val events = LogLines().of(log.entries, Naming(snapshot, state)).map { it.body }
+        assertEquals(listOf("智能体申请接入 · DSH GO", "已撤销智能体接入 · DSH GO", "虚拟机连接被拒绝 · too many sessions"), events)
         assertEquals("智能体（1111）", callerLabel("agent:aa-1111", null))
     }
 

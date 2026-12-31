@@ -5,6 +5,7 @@ interface WireEnum {
     val wire: String
 }
 
+@InternalCapabilityApi
 inline fun <reified E> wireValueOrNull(value: String?): E? where E : Enum<E>, E : WireEnum =
     enumValues<E>().firstOrNull { it.wire == value }
 

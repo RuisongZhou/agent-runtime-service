@@ -83,7 +83,10 @@ class CallRouter(
         val refusal = table.add(invocation)
         if (refusal != null) {
             val code = if (refusal == CallTable.Refusal.DUPLICATE) ErrorCodes.INVALID_REQUEST else ErrorCodes.RESOURCE_EXHAUSTED
-            telemetry.event("call_refused", "request" to request.requestId, "service" to body.serviceId, "reason" to refusal.name)
+            telemetry.event(
+                "call_refused", "request" to request.requestId, "service" to body.serviceId, "capability" to body.capabilityId,
+                "reason" to refusal.name, "caller" to connection.caller.callerId, "package" to connection.caller.packageName,
+            )
             connection.respond(RuntimeResponse.notStarted(request.requestId, code, refusal.message))
             return
         }
@@ -204,7 +207,7 @@ class CallRouter(
             invocation.bound = bound
             invocation.dispatchedNanos = System.nanoTime()
             try {
-                bound.service.invoke(spiRequest(invocation, capability, bound, holder), callbackFor(invocation, bound))
+                bound.service.invoke(spiRequest(invocation, capability, holder), callbackFor(invocation, bound))
             } catch (e: RemoteException) {
                 // A oneway transaction that throws was never delivered.
                 invocation.phase = Invocation.Phase.PENDING
@@ -224,11 +227,10 @@ class CallRouter(
         )
     }
 
-    private fun spiRequest(invocation: Invocation, capability: CapabilityDeclaration, bound: BoundService, holder: Holder?) =
+    private fun spiRequest(invocation: Invocation, capability: CapabilityDeclaration, holder: Holder?) =
         InvokeRequest().apply {
             invocationId = invocation.id
             requestId = invocation.request.requestId
-            spiVersion = bound.spi.toString()
             val caller = invocation.connection.caller
             callerId = caller.callerId
             callerName = caller.name
@@ -433,7 +435,8 @@ class CallRouter(
             "call_settled", "request" to invocation.request.requestId, "invocation" to invocation.id,
             "service" to invocation.call.serviceId, "capability" to invocation.call.capabilityId,
             "status" to response.status.wire, "code" to response.error?.code, "execution" to response.error?.execution?.wire,
-            "caller" to invocation.connection.caller.callerId,
+            "caller" to invocation.connection.caller.callerId, "package" to invocation.connection.caller.packageName,
+            "elapsed" to (now - invocation.startedNanos) / 1_000_000,
         )
         invocation.connection.respond(response)
         return true

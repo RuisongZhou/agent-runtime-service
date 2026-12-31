@@ -19,7 +19,7 @@ internal fun noteTexts(reply: RuntimeResponse): List<String>? {
 internal fun problemOf(reply: RuntimeResponse): String {
     if (reply.status == CallStatus.UNKNOWN) return "结果未知，可以再试一次"
     return when (reply.error?.code) {
-        ErrorCodes.PERMISSION_DENIED -> "请在「Runtime 管理」里允许本应用使用记事"
+        ErrorCodes.PERMISSION_DENIED, ErrorCodes.ACCESS_PENDING -> "请在「Runtime 管理」里允许本应用使用记事"
         ErrorCodes.CAPABILITY_UNAVAILABLE, ErrorCodes.SERVICE_UNAVAILABLE -> "记事服务不可用，请在「Runtime 管理」里检查是否已启用"
         else -> "操作失败：${reply.error?.code}"
     }

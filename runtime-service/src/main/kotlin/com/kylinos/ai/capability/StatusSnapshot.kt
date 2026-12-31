@@ -2,11 +2,15 @@ package com.kylinos.ai.capability
 
 import com.kylinos.ai.capability.binding.BindingState
 import com.kylinos.ai.capability.binding.ServiceBinding
+import com.kylinos.ai.capability.binding.ServiceProcesses
 import com.kylinos.ai.capability.call.Invocation
+import com.kylinos.ai.capability.catalog.CatalogEntry
 import com.kylinos.ai.capability.catalog.CatalogSnapshot
+import com.kylinos.ai.capability.connection.ClientConnection
 import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.observe.Telemetry
 import com.kylinos.ai.capability.resource.HoldRegistry
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonArray
@@ -20,6 +24,8 @@ internal fun statusSnapshot(
     catalog: CatalogSnapshot,
     catalogReady: Boolean,
     bindings: Map<String, ServiceBinding>,
+    processOf: (CatalogEntry) -> ServiceProcesses.State,
+    connections: Collection<ClientConnection>,
     calls: List<Invocation>,
     holds: HoldRegistry.Status,
     recovered: Boolean,
@@ -44,6 +50,18 @@ internal fun statusSnapshot(
             status?.failure?.let { put("reason", it.take(320)) }
             status?.health?.let { put("health", it) }
             status?.healthCheckedAt?.let { put("healthCheckedAt", it.toString()) }
+            status?.usedAt?.let { put("lastUsedAt", it.toString()) }
+            status?.work?.let {
+                put("activeWork", it.count)
+                put("activeWorkCheckedAt", it.checkedAt.toString())
+                if (it.count > 0) put("activeWorkMillis", it.millis)
+            }
+            when (processOf(entry)) {
+                ServiceProcesses.State.RUNNING -> put("process", "running")
+                ServiceProcesses.State.ENDED -> put("process", "ended")
+                ServiceProcesses.State.UNKNOWN -> Unit
+            }
+            status?.processEnds?.takeIf { it > 0 }?.let { put("processEnds", it) }
             put("capabilities", buildJsonArray {
                 entry.declaration.capabilities.forEach { capability ->
                     add(buildJsonObject {
@@ -73,8 +91,18 @@ internal fun statusSnapshot(
             put("serviceId", call.call.serviceId)
             put("capabilityId", call.call.capabilityId)
             put("callerId", call.connection.caller.callerId)
+            call.connection.caller.packageName?.let { put("callerPackage", it) }
             put("phase", if (phase == Invocation.Phase.PENDING) "pending" else "dispatched")
             put("elapsedMillis", (now - call.startedNanos) / 1_000_000)
+        }
+    })
+    putRows("connections", 8_000, connections.sortedBy { it.generation }.asSequence().map { connection ->
+        buildJsonObject {
+            put("callerId", connection.caller.callerId)
+            connection.caller.packageName?.let { put("callerPackage", it) }
+            put("kind", connection.caller.kind.name.lowercase())
+            put("elapsedMillis", (now - connection.connectedNanos) / 1_000_000)
+            put("calls", calls.count { it.connection === connection && it.phase != Invocation.Phase.SETTLED })
         }
     })
     put("systemUi", buildJsonObject {
@@ -97,13 +125,27 @@ internal fun statusSnapshot(
             put("streams", streams)
         }
     })
-    putRows("events", 12_000, events.asSequence().map { event ->
+    putRows("events", 12_000, events.asSequence().map { event -> buildJsonObject { putEvent(event) } })
+}
+
+/** As much of [entries] as one Binder answer should carry. The reader asks again from the last one it got. */
+internal fun logChunk(instanceId: String, entries: List<Telemetry.LogEntry>): JsonObject = buildJsonObject {
+    var remaining = 100_000
+    val rows = entries.asSequence().map { entry ->
         buildJsonObject {
-            put("time", event.time.toString())
-            put("kind", event.kind)
-            put("fields", buildJsonObject { event.fields.forEach { (key, value) -> put(key, value) } })
+            put("sequence", entry.sequence)
+            putEvent(entry.event)
         }
-    })
+    }.takeWhile { row -> remaining.also { remaining -= row.toString().length + 1 } > 0 }.toList()
+    put("instanceId", instanceId)
+    put("more", rows.size < entries.size)
+    put("entries", JsonArray(rows))
+}
+
+private fun JsonObjectBuilder.putEvent(event: Telemetry.DiagnosticEvent) {
+    put("time", event.time.toString())
+    put("kind", event.kind)
+    put("fields", buildJsonObject { event.fields.forEach { (key, value) -> put(key, value) } })
 }
 
 private fun JsonObjectBuilder.putRows(key: String, budget: Int, rows: Sequence<JsonObject>) {

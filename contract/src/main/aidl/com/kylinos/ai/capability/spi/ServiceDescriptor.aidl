@@ -6,6 +6,5 @@ import com.kylinos.ai.capability.spi.CapabilityDescriptor;
 parcelable ServiceDescriptor {
     String serviceId;
     String serviceVersion;
-    String spiVersion;
     CapabilityDescriptor[] capabilities;
 }

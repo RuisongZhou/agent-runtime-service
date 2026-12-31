@@ -48,12 +48,15 @@ class ControlProvider : ContentProvider() {
         when (method) {
             "readDiagnostics" -> {
                 val remote = IRuntimeDiagnostics.Stub.asInterface(extras!!.getBinder("remote"))
-                try {
-                    remote.getSnapshot(ContractNames.DIAGNOSTICS_SCHEMA)
-                    result.putBoolean("denied", false)
-                } catch (_: SecurityException) {
-                    result.putBoolean("denied", true)
-                }
+                val attempts = listOf({ remote.getSnapshot(ContractNames.DIAGNOSTICS_SCHEMA) }, { remote.getLog(0) })
+                result.putBoolean("denied", attempts.all { attempt ->
+                    try {
+                        attempt()
+                        false
+                    } catch (_: SecurityException) {
+                        true
+                    }
+                })
             }
             "readAgentAccess" -> {
                 val remote = IAgentAccess.Stub.asInterface(extras!!.getBinder("remote"))

@@ -299,14 +299,21 @@ fn duplicate_ids_and_other_protocols_are_refused_locally() {
     let refusal = Frame::read(&mut raw).unwrap().unwrap();
     assert_eq!(refusal.body["error"]["code"], "INVALID_REQUEST");
 
-    let mut other = connect();
-    Frame::new(frame::HELLO, json!({"protocolVersions": ["9"], "client": "raw"}))
-        .write(&mut other)
-        .unwrap();
-    assert_eq!(
-        Frame::read(&mut other).unwrap().unwrap().text("code"),
-        Some("UNSUPPORTED_PROTOCOL")
-    );
+    let answer = |versions: Value| {
+        let mut other = connect();
+        Frame::new(frame::HELLO, json!({"protocolVersions": versions, "client": "raw"}))
+            .write(&mut other)
+            .unwrap();
+        let answer = Frame::read(&mut other).unwrap().unwrap();
+        (answer.kind.clone(), answer.text("code").map(str::to_owned))
+    };
+    let refused = |code: &str| (frame::GOODBYE.to_owned(), Some(code.to_owned()));
+    // A newer client that still speaks version 1 is served, one that does not needs an update here.
+    assert_eq!(answer(json!(["1", "2"])), (frame::WELCOME.to_owned(), None));
+    assert_eq!(answer(json!(["2", "3"])), refused("RUNTIME_OUTDATED"));
+    for versions in [json!(["0"]), json!(["0", "2"]), json!(["x"]), json!([]), json!("1")] {
+        assert_eq!(answer(versions), refused("UNSUPPORTED_PROTOCOL"));
+    }
 }
 
 #[test]

@@ -1,0 +1,64 @@
+{
+  "sha256": "e36b8fd3b6a197338a94c3104fa8f7a3eb03fdc5592189392269e254f39700ac",
+  "record": {
+    "version": 4,
+    "serviceOwners": {
+      "memory": {
+        "packageName": "pkg.memory",
+        "certificate": "5e16cc5d00a485b35c9a426feea69bbc6ae3af214a6420ee01582cc8dec151ef"
+      },
+      "phone": {
+        "packageName": "pkg.phone",
+        "certificate": "f0bebad2ee4f077808856d7761107ba59e636b7cf336063c7de5dac0e5ebfef0"
+      }
+    },
+    "agents": [
+      {
+        "id": "agent:00000000-0000-4000-8000-000000000001",
+        "name": "Paired",
+        "uid": 10001,
+        "digest": "c386d8e8d07342f2e39e189c8e6c57bb205bb373fe4e3a6f69404a8bb767b417",
+        "services": [
+          "memory",
+          "phone"
+        ]
+      },
+      {
+        "id": "agent:00000000-0000-4000-8000-000000000002",
+        "name": "Paired in an app",
+        "uid": 10002,
+        "digest": "68e4d75d23e31bd23f43266f769567b2588d9f3d3010fa7cacae7efd6f5ce0ad",
+        "services": [
+          "memory"
+        ],
+        "packageName": "pkg.agent",
+        "certificate": "9c8c7c026119f2614bf3426db46b9ecde54e065345f0985b1ce2216db6ece125"
+      },
+      {
+        "id": "agent:00000000-0000-4000-8000-000000000003",
+        "name": "Trusted app",
+        "uid": 10003,
+        "services": [
+          "phone"
+        ],
+        "packageName": "pkg.app",
+        "certificate": "c3bb58bf1efe34495216f20529a5ee8d46ffcba60170867c41dd8bfda72f197f",
+        "trusted": true
+      }
+    ],
+    "revoked": [
+      {
+        "id": "agent:00000000-0000-4000-8000-000000000004",
+        "name": "Revoked",
+        "uid": 10004,
+        "digest": "1fb497d126f59b0448178d04f0a33ca8ff9460874d90018821d3f5872bd9a735",
+        "services": [
+          "memory"
+        ]
+      }
+    ],
+    "closed": {
+      "f3ce024b388cdb11d0fa5f9f6981cef239040b17b67ca2dd77847e15bce5bc2f": "DENIED"
+    }
+  }
+}

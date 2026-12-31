@@ -115,10 +115,10 @@ adb forward --remove tcp:7100
 
 ```sh
 unzip notes-example.zip
-unzip agent-runtime-sdk-0.8.0.zip 'maven/*' -d notes
+unzip agent-runtime-sdk-1.0.0-alpha.2.zip 'maven/*' -d notes
 ```
 
-只需要 SDK 时，可从 [Agent Runtime SDK 0.8.0](https://github.com/RuisongZhou/agent-runtime-service/releases/tag/sdk-v0.8.0) 下载。该版本的发布附件里是旧的书架示例，记事本示例需要按上面的方式从源码打包。
+已发布的 SDK 0.8.0 是测试版，不能用于 1.0 的 Runtime。
 
 [示例记事本](examples/notes/README.md) 已配置本地 Maven 仓库，同一个 APK 有记事界面，提供记事能力，也通过 Runtime 调用它。接入自己的工程时，把最后一行的 `notes` 换成工程根目录，按[添加依赖](docs/Service开发指南.md#添加依赖)在 `settings.gradle.kts` 中将 `com.kylinos.ai.capability` 组限定到 `maven/`，再引入 `service-sdk` 或 `client-sdk`。
 
@@ -130,7 +130,7 @@ unzip agent-runtime-sdk-0.8.0.zip 'maven/*' -d notes
 | [编写代码](docs/Service开发指南.md#三编写代码) | 继承 `CapabilityService`，在 Manifest 声明组件，随 APK 附上描述符 `service.json` |
 | [调用能力](docs/Service开发指南.md#五调用能力) | 其他 Android 应用与 Agent 共用同一套能力，经 Runtime 调用，不用另写接口 |
 
-Service 和 Runtime 各自发版，分别覆盖更新，双方不比较发布版本号。Runtime 只检查通信接口 `spiVersion` 的主版本，不同就不启用，并在「Runtime 管理」里说明原因。
+**版本兼容只看 SDK。** 用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用，Runtime 更新后不用重新构建。SDK 比设备上的 Runtime 新时，原有功能照常使用，用到新功能的能力会停用，「Runtime 管理」里显示“更新 Runtime 后可用”。0.7.0 和 0.8.0 是测试版，用它们构建的应用会显示“应用需要更新”，要换成 1.0 的 SDK 重新构建。这项保证从 1.0 正式版开始，`1.0.0-alpha.2` 这样的预发布版本接口还可能变化，换版本时请重新构建应用。完整规则见[版本规则](docs/RuntimeService设计.md#44-版本规则)。
 
 设计评审用[设计约束 C1 至 C17](docs/RuntimeService设计.md#45-service-设计约束)。有些问题只在排队、断开、写盘失败或进程被杀时才出现，上线前请对照 [Service 开发自查表](docs/Service开发自查表.md)逐条检查。
 
@@ -138,24 +138,22 @@ Service 和 Runtime 各自发版，分别覆盖更新，双方不比较发布版
 
 ### Android 应用
 
-按[添加依赖](docs/Service开发指南.md#添加依赖)引入 `com.kylinos.ai.capability:client-sdk:0.8.0`。同一个应用可以同时使用两个 SDK。
+按[添加依赖](docs/Service开发指南.md#添加依赖)引入 `com.kylinos.ai.capability:client-sdk:1.0.0-alpha.2`。同一个应用可以同时使用两个 SDK。
 
 与 Runtime 同签名的应用和系统特权应用可以直接连接。**其他应用首次连接时会自动提交申请**，用户在「Runtime 管理」里核对应用、勾选服务并允许后，SDK 自动连接。等待、拒绝和撤销的处理见[应用怎么获得授权](docs/Service开发指南.md#应用怎么获得授权)。
 
 ```kotlin
 val client = RuntimeClient(context, "my-app")
-// get() 会阻塞到连上为止，不要在主线程调用。需要用户允许时可能等很久
-thread {
-    client.whenConnected().get()
-    val pending = client.call(
-        serviceId = "demo.greeter",
-        capabilityId = "text.greet",
-        version = "1.0",
-        payload = buildJsonObject { put("name", "小明") },
-        context = CallContext(sessionId = "agent-1"),
-        timeout = Duration.ofSeconds(5),
-    )
-    val response = pending.result.get()
+// 可以马上调用，还没连上时会在 timeout 内自动等待
+val pending = client.call(
+    serviceId = "demo.greeter",
+    capabilityId = "text.greet",
+    version = "1.0",
+    payload = buildJsonObject { put("name", "小明") },
+    context = CallContext(sessionId = "agent-1"),
+    timeout = Duration.ofSeconds(5),
+)
+pending.result.thenAccept { response ->
     when (response.status) {
         CallStatus.OK -> Log.i("App", "结果：${response.result}")
         CallStatus.ACCEPTED -> Log.i("App", "长任务已受理：${response.jobRef}")
@@ -165,7 +163,7 @@ thread {
 }
 ```
 
-- **连接**：断开后会自动重连，但不会重发请求。用完调用 `client.close()`。
+- **连接**：断开后会自动重连，期间的新请求在时限内等待，已经发出的不会重发。用户还没有允许或已经拒绝时，请求立即失败，返回 `ACCESS_PENDING` 或 `PERMISSION_DENIED`。用完调用 `client.close()`。
 - **超时**：默认 10 秒，最长 10 分钟。更久的工作应由 Service 做成 `job`。
 - **取消**：`client.cancel(pending.requestId, callContext)`，`CallContext` 要与原调用相同。是否真的停下，以原调用的最终结果为准。
 - **订阅**：用 `client.listen(response.subscriptionRef!!, listener)` 接收事件。Runtime 重启后需要重新订阅。
@@ -273,6 +271,8 @@ Agent 随后自动连接，不需要重启。之后可以随时在「智能体�
 
 工具名由 `serviceId` 和 `capabilityId` 组成，例如 `demo_greeter__text_greet`。工具说明包含 Service 和能力的说明、返回格式及补充说明，见 [Agent 实际看到什么](docs/Service接口参考.md#agent-实际看到什么)。每个 Agent 的 `--session` 必须不同。
 
+每次工具调用默认最多等 50 秒，用 `--timeout` 指定其他毫秒数。许多 MCP 客户端等 60 秒就会放弃，所以这个值要比客户端的超时短几秒，否则 Agent 只看到客户端超时，收不到 `unknown` 和幂等键。
+
 对声明为 `safe` 的能力，调用方应在首次调用前保存幂等键，通过 `tools/call` 的 `params._meta["com.kylinos.ai.capability/idempotencyKey"]` 传入。遇到结果不明时，保留原会话、项目、参数和幂等键重试。省略时适配器会生成键并在结果的 `_meta` 中返回，丢失整个响应后调用方就无法取回这个键。
 
 需要用其他语言接入时，按[协议文档](contract/wire/README.md)实现即可。
@@ -303,13 +303,16 @@ SDK、Bridge 和 Runtime 都不会自动重试。遇到 `unknown` 时按能力�
 | `INVALID_REQUEST` | 参数不符合格式，或缺少 `sessionId`、幂等键 |
 | `CAPABILITY_UNAVAILABLE` | 没有这个能力，或 Service 未安装、已禁用 |
 | `UNSUPPORTED_CAPABILITY_VERSION` | 没有兼容的版本 |
+| `RUNTIME_OUTDATED` | 设备上的 Runtime 太旧，不支持这个 SDK 或用到的新功能，需要更新 Runtime |
 | `SERVICE_UNAVAILABLE` | Service 启动失败或没有响应 |
 | `SERVICE_BUSY` | Service 正忙，本次没有执行 |
 | `RESOURCE_BUSY` | 界面正被其他操作占用 |
 | `RESOURCE_UNCONFIRMED` | 正在确认界面是否已空闲，稍后再试 |
 | `RESOURCE_EXHAUSTED` | 同时进行的请求太多 |
 | `DEADLINE_EXCEEDED` | 超时。`status` 为 `unknown` 时可能已经执行 |
-| `SERVICE_DISCONNECTED`、`CONNECTION_LOST` | 执行期间 Service 退出，或与 Runtime 的连接断开 |
+| `SERVICE_DISCONNECTED`、`CONNECTION_LOST` | 执行期间 Service 退出，或与 Runtime 的连接断开。没有等到连接时也返回 `CONNECTION_LOST`，执行影响为 `not_started` |
+| `ACCESS_PENDING` | 用户还没有决定是否允许这个应用，本次没有执行 |
+| `PERMISSION_DENIED` | 用户没有允许，或撤销了授权 |
 
 Service 也可以返回自己的错误码，平台会原样转发。
 
@@ -335,7 +338,10 @@ private fun openPage(call: CapabilityCall) {
 }
 
 private fun closePage(call: CapabilityCall, id: String) {
-    holds.find(id)?.takeIf { it.callerId == call.callerId }?.release()
+    holds.find(id)?.takeIf { it.callerId == call.callerId }?.let {
+        it.release()
+        finishSession(id)   // 会话不再算作未做完的工作
+    }
     call.complete()
 }
 ```
@@ -354,7 +360,7 @@ private fun closePage(call: CapabilityCall, id: String) {
 
 [Freehands](https://github.com/RuisongZhou/Freehands) 是一个独立的 Android 应用，它的 Runtime 版提供 `phone` 服务。获得授权的智能体可以用它读取前台应用的控件，并点击、输入、滚动和打开应用。
 
-1. **接入**：从源码构建并安装与 Runtime 0.8.0 同签名的 Freehands Runtime 版，开启它的无障碍服务，再到「智能体接入」给智能体勾选 Freehands。
+1. **接入**：用 1.0 的 SDK 从源码构建 Freehands 的 Runtime 版，用与 Runtime 相同的签名安装，开启它的无障碍服务，再到「智能体接入」给智能体勾选 Freehands。
 2. **使用**：通过 MCP 依次调用 `phone__open`、`phone__read`、`phone__act`、`phone__close`。每次操作一步，操作后重新读屏。会话最长 90 秒。
 3. **停止**：连按三次音量下键，或点通知里的停止按钮，立即收回界面。
 
@@ -445,11 +451,40 @@ adb install -r runtime-console/build/outputs/apk/debug/runtime-console-debug.apk
 adb shell am start -n com.kylinos.ai.capability.console/.ConsoleActivity
 ```
 
-只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=7` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=15` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建并按上表签名授权。
+只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=9` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=19` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建并按上表签名授权。
 
-窗口可见时每秒读取一次。运行时长从当前核心实例创建算起，前台服务状态单独显示。页面列出已发现的 Service、能力版本、接入失败原因、进行中的调用、`system.ui` 占用及虚拟机通道。健康状态取自当前绑定上最近一次业务客户端的健康查询，断开后清空。尚未检查的服务不会因查看页面而被唤醒。虚拟机连接按 Guest 通道统计，无法据此判断虚拟机是否开机。
+应用分为五页：
 
-「复制诊断信息」把当前快照放入系统剪贴板。快照含包名、调用方和虚拟机标识，转发前请核对。最近事件仅保存在本次进程内，最多 64 条，包含错误、超时、断连、占用变化和接入管理操作。快照不含配对码、口令和口令摘要。
+| 页面 | 内容 |
+|---|---|
+| 概览 | Runtime 的运行状态、版本和运行时长，Service、调用和日志的概况，`system.ui` 占用，「复制诊断信息」 |
+| 接入 | 允许哪些智能体和应用使用服务，允许哪些应用提供服务 |
+| Service | 已发现的 Service、能力版本、运行情况和接入失败原因 |
+| 连接 | 进行中的调用、各调用方的连接和虚拟机通道，随时更新 |
+| 日志 | 调用结果、连接变化、占用变化、接入管理操作和错误，随时更新 |
+
+有申请等待处理时，「概览」和「接入」都会显示，导航里标出数量。窗口较窄时，导航移到内容上方。
+
+窗口可见时，「连接」和「日志」每 0.4 秒读取一次，其他页面每秒一次。运行时长从当前核心实例创建算起，前台服务状态单独显示。健康状态取自当前绑定上最近一次业务客户端的健康查询，断开后清空。查看页面不会唤醒 Service，也不会向它查询。虚拟机连接按 Guest 通道统计，无法据此判断虚拟机是否开机。
+
+**Service 的运行情况**在「Service」页查看，包括最近使用时间、未做完的工作、断开后进程是否仍在，以及使用中退出的次数。两种情况会突出显示：
+
+- 工作持续 30 分钟以上没有结束，可能是 Service 做完后漏了报告。
+- 进程 1 小时内在使用中退出 3 次以上，应用可能在反复崩溃。
+
+Runtime 只提示，不会停止或重启 Service。未做完的工作是 Runtime 准备断开空闲连接时向 Service 问到的，所以最后一次使用约 5 分钟后才会出现。
+
+**谁在调用**在「连接」和「日志」里查看。「连接」只列此刻的情况，很快做完的调用通常看不到。每次调用得到答复后，「日志」会记下调用方、目标能力、结果和耗时。Service 用客户端 SDK 调用其他 Service 时也会出现在这两页，并标出它所在的应用提供哪些 Service，如 `com.example.briefing（提供 com.example.briefing）`。Runtime 只能确认是哪个应用在调用，分不清是应用里的 Service 还是界面。
+
+**日志**默认停在最新一条，往回翻时停止跟随，点「回到最新」恢复。可以按级别筛选，也可以输入应用、Service、能力或错误码过滤，多个词用空格隔开，要全部符合。使用时注意：
+
+- 「暂停」只停住画面，日志继续接收，点「继续」后补上。
+- 「清除」只清空这个窗口，不影响 Runtime 里的记录。
+- 「复制」复制当前筛选出的日志，内容很多时只取最新的部分。日志含包名、调用方和虚拟机标识，转发前请核对。
+- 日志只保存在内存中。Runtime 保留本次运行的最近 1000 条，窗口最多保留 2000 条。Runtime 重启前的日志只留在当时打开的窗口里，关闭窗口后就没有了。
+- Runtime 被强行停止时，最后一瞬间的日志可能没有读到，需要用 `adb logcat` 查看。
+
+「复制诊断信息」把当前快照放入系统剪贴板。快照含包名、调用方和虚拟机标识，转发前请核对。其中的 `events` 是最近 64 条错误、超时、断连、占用变化和接入管理操作。日志和快照都不含配对码、口令和口令摘要。
 
 ### 管理提供服务的应用
 
@@ -477,7 +512,7 @@ adb shell am start -n com.kylinos.ai.capability.console/.ConsoleActivity
 
 **应用申请使用服务**
 
-与 Runtime 不同签名的应用首次用 `client-sdk` 连接时，页面上方会出现它的申请，5 分钟内有效。点「处理申请」，核对应用名、包名和签名证书指纹，勾选可以使用的服务，再点「允许」或「拒绝」。应用名由开发者填写，包名和证书由系统核实，因此没有配对码。
+与 Runtime 不同签名的应用首次用 `client-sdk` 连接时，「概览」和「接入」页会出现它的申请，5 分钟内有效。点「处理申请」，核对应用名、包名和签名证书指纹，勾选可以使用的服务，再点「允许」或「拒绝」。应用名由开发者填写，包名和证书由系统核实，因此没有配对码。
 
 允许后，它与手动添加的受信应用是同一种记录，下面关于受信应用的规则都适用。**这个应用里运行的任何程序都能使用所选服务**。拒绝、撤销或移出名单后，应用不会自动再次申请。名单里已有同包名、不同证书的应用时，要先移出旧记录才能处理。
 
@@ -495,7 +530,7 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 
 **普通配对**
 
-有 Agent 申请接入时，状态卡片下方会出现提醒。处理申请时会显示自报名称、配对码和系统识别的来源应用，默认不勾选任何服务。名称和来源应用仅供参考，应以配对码为准。申请过期后，已打开的对话框不能再确认，也不会改为批准另一个申请。提交决定后，对话框锁定到 Runtime 答复为止。
+有 Agent 申请接入时，「概览」和「接入」页会出现提醒。处理申请时会显示自报名称、配对码和系统识别的来源应用，默认不勾选任何服务。名称和来源应用仅供参考，应以配对码为准。申请过期后，已打开的对话框不能再确认，也不会改为批准另一个申请。提交决定后，对话框锁定到 Runtime 答复为止。
 
 「智能体接入」列出已允许的 Agent、可用服务和连接状态，也保留最近 64 条尚未恢复的撤销记录。超过上限时，最早的记录不再提供恢复按钮。已允许的 Agent 最多 64 个，满额时要先撤销其他授权才能恢复。重名的 Agent 会附上标识的末 4 位，仍然相同时显示更多位。撤销总是立即生效。如果当时没能写入存储，Runtime 会自动重试，页面在保存成功前一直提示，这段时间不要重启设备。
 
@@ -509,7 +544,9 @@ Runtime 按当前 Android 用户、包名和当前签名证书识别应用。同
 
 独立的 [IRuntimeDiagnostics](contract/src/main/aidl/com/kylinos/ai/capability/api/IRuntimeDiagnostics.aidl) 提供 `getSnapshot(1)`，返回 JSON 字符串，不支持的版本返回 `null`。版本 1 要求 `schemaVersion` 和 `instanceId`，允许增加可选字段，读取端忽略未知字段。破坏性变更需新增版本并保留原版本实现。缺少诊断组件时，管理页提示不兼容，不回退到业务接口。
 
-快照中的 `services`、`issues`、`calls`、`systemUi`、`guests` 和 `events` 分别从内存读取。各部分可能相差一个状态变化。数组超出 Binder 预算时按整条省略，用同名加 `Omitted` 的字段给出省略数。接口不包含请求和结果正文、会话内容、幂等键或异常堆栈。此接口只用于 Android Binder，不改变 Guest 线协议。
+快照中的 `services`、`issues`、`calls`、`connections`、`systemUi`、`guests` 和 `events` 分别从内存读取。各项监控数据的来源和限制见[运行观测](docs/RuntimeService设计.md#18-运行观测)。各部分可能相差一个状态变化。数组超出 Binder 预算时按整条省略，用同名加 `Omitted` 的字段给出省略数。接口不包含请求和结果正文、会话内容、幂等键或异常堆栈。此接口只用于 Android Binder，不改变 Guest 线协议。
+
+`getLog(after)` 返回序号大于 `after` 的日志，从 `0` 开始读。返回的 JSON 含 `instanceId`、`more` 和 `entries`，每条日志有 `sequence`、`time`、`kind` 和 `fields`。`more` 为 `true` 时，用最后一条的 `sequence` 接着读。`instanceId` 变了表示 Runtime 已重启，序号重新计算，要从 `0` 读起。序号不连续表示中间的日志已被覆盖。日志遵守与快照相同的权限和内容限制。没有这个方法的旧 Runtime 返回 `null`。
 
 ## 排查问题
 
@@ -521,7 +558,7 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 
 | 现象 | 检查 |
 |---|---|
-| Service 没有出现在 `discover` 里 | 先在「Runtime 管理」检查应用是否待允许、已停用或提示“标识已被占用”，再核对智能体勾选。诊断信息中的 `isolated` 还会列出描述符错误、SPI 主版本不兼容、缺少 `BIND_CAPABILITY_SERVICE` 权限等原因 |
+| Service 没有出现在 `discover` 里 | 先在「Runtime 管理」检查应用是否待允许、已停用或提示“标识已被占用”，再核对智能体勾选。诊断信息中的 `isolated` 还会列出描述符错误、Runtime 或应用的 SDK 太旧、缺少 `BIND_CAPABILITY_SERVICE` 权限等原因 |
 | 刚装好就调用，返回 `CAPABILITY_UNAVAILABLE` | 能力列表还没更新。等收到目录变更通知，或执行 `runtime-cli discover --refresh` 后再试 |
 | 应用一直没有连上 | 在「Runtime 管理」里检查有没有它的申请。看 `onAccessPending` 和 `onRefused` 收到了哪个，按[授权状态](docs/Service接口参考.md#应用的授权状态)处理。使用共享 UID 或多个签名证书的应用无法接入 |
 | `runtime-cli` 退出码为 2 | 检查 `host-gateway` 或 `guest-bridge` 是否在运行，以及 `RUNTIME_ENDPOINT` 是否正确 |
@@ -540,13 +577,29 @@ adb shell dumpsys activity service com.kylinos.ai.capability/.android.RuntimeSer
 
 构建产物可以放到其他磁盘：Gradle 加 `-PbuildRoot=<目录>`，Rust 设置 `CARGO_TARGET_DIR`。此时前文命令中的产物路径也要相应修改。
 
+### 检查接口有没有被改坏
+
+已发布的接口只能增加，不能删改。下面的命令把当前代码与各模块 `api/` 目录里的快照比较，CI 也会执行：
+
+```sh
+./gradlew checkApi :contract:checkAidl
+```
+
+| 检查 | 快照 | 有意改动后怎么更新 |
+|---|---|---|
+| SDK 的公开接口 | `<模块>/api/<模块>.api` | `./gradlew updateApi` |
+| Binder 接口，只允许在末尾追加 | `contract/api/aidl/` | 发布新版本时执行 `./gradlew :contract:updateAidl` |
+| 权限名、错误码等固定取值，由 `:contract` 的单元测试检查 | `contract/api/names.txt` | `UPDATE_NAMES=1 ./gradlew :contract:testDebugUnitTest` |
+
+1.0 正式版发布后，更新快照时只应出现新增的行。`runtime-service/src/test/resources/stored/` 保存各版本写下的授权、准入和占用记录，用来检查新 Runtime 还能读取它们。记录格式变化时增加目录，不要改已有的文件。
+
 ### 验证 SDK 离线包
 
 准备 JDK 17、Android SDK 35 和 build-tools 34。示例工程自带 Gradle 8.11.1 Wrapper：
 
 ```sh
 ./gradlew sdkZip notesZip
-scripts/test-sdk.sh build/distributions/agent-runtime-sdk-0.8.0.zip
+scripts/test-sdk.sh build/distributions/agent-runtime-sdk-1.0.0-alpha.2.zip
 ```
 
 脚本把同目录的两个 ZIP 解压到临时目录，检查许可证和 POM，只从解压的仓库解析三个构件，编译示例 APK 并运行单测。Gradle、插件和第三方依赖已缓存时，可在脚本命令末尾加 `--offline`。
@@ -587,7 +640,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 
 ### 验证情况
 
-原有模拟器验证见[验证报告](docs/验证报告.md)。麒麟100 真机已验证只读快照、独立升级界面和 Runtime 恢复运行后的自动重连。该固件的前台自启限制见[部署](#部署)。
+原有模拟器验证见[验证报告](docs/验证报告.md)。麒麟100 真机已验证只读快照、独立升级界面和 Runtime 恢复运行后的自动重连。1.0.0-alpha.2 的功能测试也在麒麟100 上跑过（2026-12-31）：57 项通过，AVF 和动态信任 2 项因缺少载荷或参数跳过。该固件的前台自启限制见[部署](#部署)。
 
 ## 项目结构
 
@@ -622,7 +675,7 @@ ORG_GRADLE_PROJECT_avfPayloadDir=$PWD/out/avf python3 scripts/device_tests.py --
 从 `main` 新建分支，通过 PR 合并。提交前请运行：
 
 ```sh
-./gradlew assembleDebug testDebugUnitTest :runtime-service:checkRuntimeDependencies
+./gradlew assembleDebug testDebugUnitTest checkApi :contract:checkAidl :runtime-service:checkRuntimeDependencies
 (cd guest && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test)
 ```
 

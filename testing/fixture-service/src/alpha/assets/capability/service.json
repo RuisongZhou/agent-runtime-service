@@ -1,8 +1,6 @@
 {
-    "descriptorVersion": "1.0",
     "serviceId": "fixture.alpha",
     "serviceVersion": "1.0.0",
-    "spiVersion": "2.0",
     "name": "Fixture fixture.alpha",
     "description": "Test Service without business meaning",
     "capabilities": [

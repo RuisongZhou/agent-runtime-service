@@ -1,6 +1,8 @@
 package com.kylinos.ai.capability.catalog
 
+import com.kylinos.ai.capability.contract.InterfaceVersions
 import com.kylinos.ai.capability.contract.ServiceDeclaration
+import com.kylinos.ai.capability.contract.VersionRange
 
 /** What identifies one installed version of a component. Any difference requires a new validation. */
 data class ComponentIdentity(
@@ -18,8 +20,17 @@ data class CatalogEntry(
     val identity: ComponentIdentity,
     val declaration: ServiceDeclaration,
     val trust: ServiceTrust = ServiceTrust.SAME_SIGNER,
+    /** Interface versions the Service supports. At least one is shared with this Runtime. */
+    val interfaces: VersionRange = InterfaceVersions.SERVICE,
 ) {
     val serviceId: String get() = declaration.serviceId
+
+    /** The version used with this Service. */
+    val interfaceVersion: Int = requireNotNull(InterfaceVersions.SERVICE.highestCommon(interfaces)) { "no common interface version" }
+
+    /** Why [ServiceDeclaration.isolated] capabilities are not understood: the Service knows more, or it is wrong. */
+    val isolationCode: CatalogIssue.Code
+        get() = if (interfaces.max > InterfaceVersions.SERVICE.max) CatalogIssue.Code.RUNTIME_OUTDATED else CatalogIssue.Code.INVALID_DESCRIPTOR
 }
 
 /** Why something was kept out of routing. */
@@ -36,9 +47,13 @@ data class CatalogIssue(
         RESERVED_SERVICE_ID,
         PERMISSION_MISMATCH,
         INVALID_DESCRIPTOR,
-        UNSUPPORTED_SPI,
+
+        /** The Service or one of its capabilities needs a newer Runtime. */
+        RUNTIME_OUTDATED,
+
+        /** The Service was built for an interface this Runtime does not offer any more, or declares none. */
+        SERVICE_OUTDATED,
         DUPLICATE_SERVICE_ID,
-        UNKNOWN_RESOURCE,
         CONTRACT_CONFLICT,
     }
 }

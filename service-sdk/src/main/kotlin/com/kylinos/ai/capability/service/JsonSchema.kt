@@ -118,6 +118,6 @@ class JsonSchema(private val root: JsonObject) {
     }
 
     private companion object {
-        const val MAX_DEPTH = 64
+        private const val MAX_DEPTH = 64
     }
 }

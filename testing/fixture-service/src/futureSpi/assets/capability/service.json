@@ -1,8 +1,6 @@
 {
-    "descriptorVersion": "1.0",
     "serviceId": "fixture.future",
     "serviceVersion": "1.0.0",
-    "spiVersion": "3.0",
     "name": "Fixture fixture.future",
     "description": "Test Service without business meaning",
     "capabilities": [

@@ -130,21 +130,27 @@ open class FixtureService : CapabilityService() {
 
     private fun closeSession(call: CapabilityCall, input: JsonObject) {
         // The answer goes first on purpose: only the notification may free the resource.
-        val lease = SESSIONS.remove(input.string("id"))?.takeIf { it.callerId == call.callerId }
+        val id = input.string("id")!!
+        val lease = SESSIONS.remove(id)?.takeIf { it.callerId == call.callerId }
         call.complete()
         Thread.sleep(input.long("releaseAfterMillis", 0))
-        lease?.release()
+        if (lease == null) return
+        lease.release()
+        finishSession(id)
     }
 
     /** The job and its key are committed together before anything is reported. */
     private fun startJob(call: CapabilityCall, input: JsonObject) {
         val arguments = sha256(BoundedJson.canonical(input))
-        when (val started = jobs.start(scope(call), call.idempotencyKey!!, arguments, call.callerId, input.long("millis", 0))) {
+        val millis = input.long("millis", 0)
+        when (val started = jobs.start(scope(call), call.idempotencyKey!!, arguments, call.callerId, millis)) {
             is JobStore.Started.Conflict -> call.fail("IDEMPOTENCY_CONFLICT", "the key was used with other arguments", Execution.NOT_STARTED)
             is JobStore.Started.Job -> {
                 // Simulates a receipt that never arrives.
                 if (input.flag("loseReceipt") && started.created) Process.killProcess(Process.myPid())
                 call.accept(started.id, "job.get")
+                // Its state follows from the clock. A real job would report this where it ends.
+                if (started.created) thread(name = started.id) { Thread.sleep(millis); finishJob(started.id) }
             }
         }
     }
@@ -161,7 +167,7 @@ open class FixtureService : CapabilityService() {
             lease.release()
             return true
         }
-        return jobs.cancel(jobId, callerId)
+        return jobs.cancel(jobId, callerId).also { if (it) finishJob(jobId) }
     }
 
     /** Uses the resource step by step until it is finished, cancelled or fenced off. */
@@ -183,6 +189,7 @@ open class FixtureService : CapabilityService() {
             } finally {
                 UI_JOBS.remove(id)
                 lease.release()
+                finishJob(id)
             }
         }
         call.accept(id, "job.get", hold = HoldState.ACTIVE)
@@ -204,6 +211,7 @@ open class FixtureService : CapabilityService() {
         thread(name = "screen-watch") {
             while (ActivityHold.read(this) != null) Thread.sleep(50)
             lease.release()
+            finishJob("screen")
         }
     }
 

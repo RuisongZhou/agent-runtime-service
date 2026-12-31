@@ -7,9 +7,9 @@ import com.kylinos.ai.capability.api.IRuntimeConnection
 import com.kylinos.ai.capability.api.IRuntimeEventReceiver
 import com.kylinos.ai.capability.contract.BoundedJson
 import com.kylinos.ai.capability.contract.ContractLimits
-import com.kylinos.ai.capability.contract.ContractVersion
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.Hello
+import com.kylinos.ai.capability.contract.InterfaceVersions
 import com.kylinos.ai.capability.contract.Operation
 import com.kylinos.ai.capability.contract.Welcome
 import com.kylinos.ai.capability.contract.string
@@ -17,7 +17,10 @@ import com.kylinos.ai.capability.contract.toUtf8
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.json.JsonObject
 
-/** The Runtime refused the connection. */
+/**
+ * The Runtime refused the connection. The [code] is one of ErrorCodes. RUNTIME_OUTDATED means that this SDK needs
+ * a newer Runtime, so the user should update it.
+ */
 class ConnectionRefusedException(val code: String, message: String) : Exception(message)
 
 /** One generation of the connection. Never reused after it was lost. */
@@ -69,7 +72,7 @@ internal class RuntimeConnection private constructor(private val remote: IRuntim
                 override fun onEvent(event: ByteArray) = receiver.onEvent(parse(event))
                 override fun onSubscriptionClosed(notice: ByteArray) = receiver.onSubscriptionClosed(parse(notice))
             }
-            val hello = Hello(listOf(ContractVersion.PROTOCOL), clientName, renewAccess).toJson().toUtf8()
+            val hello = Hello(InterfaceVersions.CLIENT.names(), clientName, renewAccess).toJson().toUtf8()
             val result = runtime.connect(hello, callback, events)
             val connection = result.connection
             if (connection == null) {

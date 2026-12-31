@@ -1,7 +1,6 @@
 package com.kylinos.ai.capability.service
 
 import com.kylinos.ai.capability.contract.ContractNames
-import com.kylinos.ai.capability.contract.ContractVersion
 import com.kylinos.ai.capability.contract.DescriptorException
 import com.kylinos.ai.capability.contract.DescriptorParser
 import com.kylinos.ai.capability.contract.InteractionMode
@@ -63,10 +62,8 @@ class DescriptorBuilder(
     }
 
     fun build(): JsonObject = buildJsonObject {
-        put("descriptorVersion", ContractVersion.DESCRIPTOR.toString())
         put("serviceId", serviceId)
         put("serviceVersion", serviceVersion)
-        put("spiVersion", ContractVersion.SPI.toString())
         put("name", name)
         description?.let { put("description", it) }
         put("capabilities", buildJsonArray { capabilities.forEach(::add) })
@@ -80,11 +77,12 @@ class DescriptorBuilder(
         private val PRETTY = Json { prettyPrint = true }
 
         /**
-         * Validates packaged files exactly as the Runtime will. Call it from a unit test of the
-         * Service. Throws [DescriptorException] with the reason.
+         * Validates packaged files like the Runtime will, and also refuses unknown fields and values, which
+         * are most likely typing errors. Call it from a unit test of the Service. Throws [DescriptorException]
+         * with the reason.
          */
         fun validate(assetsDirectory: File, path: String): ServiceDeclaration =
-            DescriptorParser { name, maxBytes ->
+            DescriptorParser(strict = true) { name, maxBytes ->
                 File(assetsDirectory, name).takeIf(File::isFile)?.readBytes()?.also {
                     if (it.size > maxBytes) throw DescriptorException("$name exceeds $maxBytes bytes")
                 }

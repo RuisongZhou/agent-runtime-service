@@ -18,13 +18,13 @@ import com.kylinos.ai.capability.connection.ClientConnection.WakeUp
 import com.kylinos.ai.capability.contract.CancelTarget
 import com.kylinos.ai.capability.contract.CapabilityDeclaration
 import com.kylinos.ai.capability.contract.ContractLimits
-import com.kylinos.ai.capability.contract.ContractVersion
 import com.kylinos.ai.capability.contract.Delivery
 import com.kylinos.ai.capability.contract.DescriptorCheck
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.ErrorCodes
 import com.kylinos.ai.capability.contract.HealthStatus
 import com.kylinos.ai.capability.contract.Hello
+import com.kylinos.ai.capability.contract.InterfaceVersions
 import com.kylinos.ai.capability.contract.InvalidEnvelopeException
 import com.kylinos.ai.capability.contract.Operation
 import com.kylinos.ai.capability.contract.RequestBody
@@ -40,6 +40,7 @@ import com.kylinos.ai.capability.policy.Caller
 import com.kylinos.ai.capability.policy.CallerPolicy
 import com.kylinos.ai.capability.policy.Permit
 import com.kylinos.ai.capability.policy.Pairings
+import com.kylinos.ai.capability.resource.HoldOwner
 import com.kylinos.ai.capability.resource.HoldReconciler
 import com.kylinos.ai.capability.resource.HoldRegistry
 import com.kylinos.ai.capability.resource.HoldStore
@@ -145,10 +146,20 @@ class RuntimeCore(
         class Refused(val code: String, val message: String) : ConnectResult
     }
 
+    /** Why no protocol version suits both sides, or null when there is one. */
+    fun protocolProblem(hello: Hello): ConnectResult.Refused? {
+        if (protocolOf(hello) != null) return null
+        val newer = hello.protocolVersions.isNotEmpty() && hello.protocolVersions.all { (it.toIntOrNull() ?: 0) > InterfaceVersions.CLIENT.max }
+        return ConnectResult.Refused(
+            if (newer) ErrorCodes.RUNTIME_OUTDATED else ErrorCodes.UNSUPPORTED_PROTOCOL,
+            "supported protocol versions: ${InterfaceVersions.CLIENT}",
+        )
+    }
+
+    private fun protocolOf(hello: Hello): String? = InterfaceVersions.CLIENT.names().lastOrNull { it in hello.protocolVersions }
+
     fun connect(hello: Hello, caller: Caller, channel: ClientChannel): ConnectResult {
-        if (ContractVersion.PROTOCOL !in hello.protocolVersions) {
-            return ConnectResult.Refused(ErrorCodes.UNSUPPORTED_PROTOCOL, "supported protocol versions: ${ContractVersion.PROTOCOL}")
-        }
+        val protocol = protocolOf(hello) ?: return protocolProblem(hello)!!
         if (connections.size >= config.maxConnections) {
             return ConnectResult.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connections")
         }
@@ -165,9 +176,9 @@ class RuntimeCore(
             connections.remove(connection.generation)
             return ConnectResult.Refused(ErrorCodes.PERMISSION_DENIED, "the access was withdrawn")
         }
-        telemetry.event("connected", "caller" to caller.callerId, "connection" to connection.generation)
+        telemetry.event("connected", "caller" to caller.callerId, "package" to caller.packageName, "connection" to connection.generation)
         val welcome = Welcome(
-            ContractVersion.PROTOCOL, instanceId, platform.buildId, catalog.snapshot.revision,
+            protocol, instanceId, platform.buildId, catalog.snapshot.revision,
             config.maxInFlightPerConnection, Instant.now(),
         )
         return ConnectResult.Connected(connection, welcome)
@@ -176,7 +187,10 @@ class RuntimeCore(
     fun disconnect(connection: ClientConnection, reason: String) {
         if (!connection.markClosed()) return
         connections.remove(connection.generation)
-        telemetry.event("disconnected", "caller" to connection.caller.callerId, "connection" to connection.generation, "reason" to reason)
+        telemetry.event(
+            "disconnected", "caller" to connection.caller.callerId, "package" to connection.caller.packageName,
+            "connection" to connection.generation, "reason" to reason,
+        )
         connection.channel.close(reason)
         threads.control.execute {
             router.onConnectionClosed(connection)
@@ -567,6 +581,9 @@ class RuntimeCore(
 
         override fun onProcessEnded(serviceId: String) = threads.control.execute { reconciler.onProcessEnded(serviceId) }
 
+        override fun isUsed(entry: CatalogEntry) = router.table.ofService(entry.serviceId).isNotEmpty() ||
+            events.hasAny(entry.serviceId) || holds.ownersOf(entry.serviceId).isNotEmpty()
+
         override fun onOutdated(entry: CatalogEntry) = catalog.refreshPackage(entry.identity.packageName)
 
         override fun onConflict(entry: CatalogEntry, conflict: DescriptorCheck.Conflict) {
@@ -634,10 +651,14 @@ class RuntimeCore(
         val knownBindings = synchronized(bindings) { bindings.toMap() }
         return statusSnapshot(
             platform.buildId, instanceId, (System.nanoTime() - startedNanos) / 1_000_000,
-            snapshot, catalog.ageMillis() != Long.MAX_VALUE, knownBindings, router.table.snapshot(),
+            snapshot, catalog.ageMillis() != Long.MAX_VALUE, knownBindings, { processes.stateOf(HoldOwner(it)) },
+            connections.values, router.table.snapshot(),
             holds.status(), recovered, guests, telemetry.diagnostics(), foreground,
         ).toString()
     }
+
+    /** Entries of the log after a sequence. Kept apart from the snapshot, so that a reader only gets what is new. */
+    fun diagnosticLog(after: Long): String = logChunk(instanceId, telemetry.log(after)).toString()
 
     fun dump(): String = buildString {
         val snapshot = catalog.snapshot
@@ -649,6 +670,10 @@ class RuntimeCore(
         }
         snapshot.issues.forEach { appendLine("  isolated ${it.packageName} ${it.serviceId.orEmpty()} ${it.capabilityId.orEmpty()} ${it.code}: ${it.reason}") }
         appendLine("connections=${connections.size} calls=${router.table.size()} subscriptions=${events.size()}")
+        val now = System.nanoTime()
+        connections.values.sortedBy { it.generation }.forEach {
+            appendLine("  connected ${it.caller.callerId} for ${(now - it.connectedNanos) / 1_000_000_000} s")
+        }
         (holds.describe() + reconciler.describe()).forEach { appendLine("  $it") }
         append(telemetry.dump())
     }

@@ -12,14 +12,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** Static declaration shipped inside a Service APK. */
-data class ServiceDeclaration(
+data class ServiceDeclaration @InternalCapabilityApi constructor(
     val serviceId: String,
     val serviceVersion: String,
-    val spiVersion: ContractVersion,
     val name: String,
     val description: String?,
     val capabilities: List<CapabilityDeclaration>,
-    /** Capabilities left out because they use something this contract version does not know. */
+    /** Capabilities left out because they use a value this contract version does not know. */
     val isolated: List<IsolatedCapability>,
 ) {
     /** Highest declared version of the capability that can serve the request. */
@@ -27,9 +26,9 @@ data class ServiceDeclaration(
         capabilities.firstOrNull { it.id == capabilityId && it.version.serves(version) }
 }
 
-data class IsolatedCapability(val id: String, val version: String, val reason: String)
+data class IsolatedCapability @InternalCapabilityApi constructor(val id: String, val version: String, val reason: String)
 
-data class CapabilityDeclaration(
+data class CapabilityDeclaration @InternalCapabilityApi constructor(
     val id: String,
     val version: ContractVersion,
     val name: String,
@@ -49,8 +48,10 @@ data class CapabilityDeclaration(
     /** Digest of the canonical declaration including resolved schemas. */
     val contractDigest: String,
 ) {
+    @InternalCapabilityApi
     fun summary(): JsonObject = buildJsonObject { putCommon() }
 
+    @InternalCapabilityApi
     fun detail(): JsonObject = buildJsonObject {
         putCommon()
         put("inputSchema", inputSchema)
@@ -77,17 +78,28 @@ data class CapabilityDeclaration(
 class DescriptorException(message: String) : Exception(message)
 
 /** Reads a file of the package that owns the descriptor. Returns null when it does not exist. */
+@InternalCapabilityApi
 fun interface PackageFiles {
     /** Must stop reading and throw [DescriptorException] when the file is larger than [maxBytes]. */
     fun read(path: String, maxBytes: Int): ByteArray?
 }
 
-/** Parses and validates descriptors. Used by the Runtime on discovery and by the Service SDK at build time. */
-class DescriptorParser(private val files: PackageFiles) {
+/**
+ * Parses and validates descriptors. Used by the Runtime on discovery and by the Service SDK at build time.
+ *
+ * A descriptor may have been written for a newer contract. Unknown fields are ignored, and a capability with an
+ * unknown value is left out while the others stay usable. A [strict] parser refuses both, so that a developer
+ * learns about typing errors.
+ */
+@InternalCapabilityApi
+class DescriptorParser(private val strict: Boolean = false, private val files: PackageFiles) {
+    private class UnknownValueException(message: String) : Exception(message)
+
     fun parse(path: String): ServiceDeclaration {
         requirePackagePath(path)
         val json = readObject(path, ContractLimits.MAX_DESCRIPTOR_BYTES)
-        val descriptorVersion = json.version("descriptorVersion")
+        requireKnownFields(json, SERVICE_FIELDS, "the Service")
+        val descriptorVersion = if (json.optionalString("descriptorVersion") == null) ContractVersion.DESCRIPTOR else json.version("descriptorVersion")
         if (descriptorVersion.major != ContractVersion.DESCRIPTOR.major) {
             throw DescriptorException("descriptorVersion $descriptorVersion is not supported")
         }
@@ -104,18 +116,17 @@ class DescriptorParser(private val files: PackageFiles) {
             val id = capability.id("id")
             val version = capability.version("version")
             if (!seen.add(id to version.major)) throw DescriptorException("capability $id declares major version ${version.major} twice")
-            val resource = capability.optionalString("exclusiveResource")
-            val parsed = parseCapability(id, version, capability, directory, resource)
-            if (resource != null && resource !in ContractNames.KNOWN_RESOURCES) {
-                isolated += IsolatedCapability(id, version.toString(), "unknown exclusiveResource $resource")
-            } else {
-                accepted += parsed
+            requireKnownFields(capability, CAPABILITY_FIELDS, id)
+            try {
+                accepted += parseCapability(id, version, capability, directory)
+            } catch (e: UnknownValueException) {
+                if (strict) throw DescriptorException("$id: ${e.message}")
+                isolated += IsolatedCapability(id, version.toString(), e.message!!)
             }
         }
         return ServiceDeclaration(
             serviceId = json.id("serviceId"),
             serviceVersion = json.text("serviceVersion"),
-            spiVersion = json.version("spiVersion"),
             name = json.text("name"),
             description = json.optionalString("description"),
             capabilities = accepted.sortedWith(compareBy<CapabilityDeclaration> { it.id }.thenByDescending { it.version }),
@@ -128,10 +139,9 @@ class DescriptorParser(private val files: PackageFiles) {
         version: ContractVersion,
         json: JsonObject,
         directory: String,
-        resource: String?,
     ): CapabilityDeclaration {
         val encoding = json.text("encoding")
-        if (encoding != ContractNames.ENCODING_JSON) throw DescriptorException("$id: encoding $encoding is not supported")
+        if (encoding != ContractNames.ENCODING_JSON) throw unknown("encoding", encoding)
         val input = readSchema(directory, json.text("inputSchema"))
         val output = json.optionalString("outputSchema")?.let { readSchema(directory, it) }
         val resolved = JsonObject(json + buildMap<String, JsonElement> {
@@ -153,13 +163,23 @@ class DescriptorParser(private val files: PackageFiles) {
             retryPolicy = json.choice<RetryPolicy>("retryPolicy") ?: RetryPolicy.UNSAFE,
             cancellable = json.flag("cancellable"),
             interaction = json.choice<UserInteraction>("interaction") ?: UserInteraction.NONE,
-            exclusiveResource = resource,
+            exclusiveResource = json.optionalString("exclusiveResource")?.also {
+                if (it !in ContractNames.KNOWN_RESOURCES) throw unknown("exclusiveResource", it)
+            },
             details = when (val value = json["details"]) {
                 null, JsonNull -> null
                 else -> value as? JsonObject ?: throw DescriptorException("$id: details must be an object")
             },
             contractDigest = sha256(BoundedJson.canonical(resolved)),
         )
+    }
+
+    private fun unknown(field: String, value: String) = UnknownValueException("$field has the unknown value ${value.take(MAX_ECHO_LENGTH)}")
+
+    private fun requireKnownFields(json: JsonObject, known: Set<String>, owner: String) {
+        if (!strict) return
+        val unknown = json.keys - known
+        if (unknown.isNotEmpty()) throw DescriptorException("$owner has unknown fields: ${unknown.joinToString()}")
     }
 
     private fun readSchema(directory: String, reference: String): JsonObject {
@@ -222,7 +242,7 @@ class DescriptorParser(private val files: PackageFiles) {
 
     private inline fun <reified E> JsonObject.choice(key: String): E? where E : Enum<E>, E : WireEnum {
         val text = optionalString(key) ?: return null
-        return wireValueOrNull<E>(text) ?: throw DescriptorException("$key has the unknown value $text")
+        return wireValueOrNull<E>(text) ?: throw unknown(key, text)
     }
 
     private fun JsonObject.combines(): List<InteractionMode> {
@@ -231,18 +251,26 @@ class DescriptorParser(private val files: PackageFiles) {
             else -> value as? JsonArray ?: throw DescriptorException("combines must be an array")
         }
         return array.map { item ->
-            wireValueOrNull<InteractionMode>((item as? JsonPrimitive)?.content)
-                ?: throw DescriptorException("combines has the unknown value $item")
+            val text = (item as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw DescriptorException("combines must contain strings")
+            wireValueOrNull<InteractionMode>(text) ?: throw unknown("combines", text)
         }
     }
 
     private companion object {
         val PATH = Regex("[A-Za-z0-9_./-]{1,256}")
+        const val MAX_ECHO_LENGTH = 64
+        val SERVICE_FIELDS = setOf("descriptorVersion", "serviceId", "serviceVersion", "name", "description", "capabilities")
+        val CAPABILITY_FIELDS = setOf(
+            "id", "version", "name", "description", "encoding", "inputSchema", "outputSchema", "mode", "combines",
+            "session", "retryPolicy", "cancellable", "interaction", "exclusiveResource", "details",
+        )
         val REFERENCE_KEYS = setOf("\$ref", "\$dynamicRef", "\$recursiveRef")
     }
 }
 
+@InternalCapabilityApi
 fun sha256(text: String): String = sha256(text.toByteArray(Charsets.UTF_8))
 
+@InternalCapabilityApi
 fun sha256(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }

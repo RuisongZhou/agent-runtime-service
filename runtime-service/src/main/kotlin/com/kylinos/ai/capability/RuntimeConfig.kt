@@ -18,6 +18,8 @@ data class RuntimeConfig(
     val syncCallTimeoutMillis: Long = 2_000,
     val bindBackoffMinMillis: Long = 200,
     val bindBackoffMaxMillis: Long = 10_000,
+    /** A Service that was not used for this long is unbound, unless it still has work to do. */
+    val idleReleaseMillis: Long = 5 * 60_000,
 
     val eventWindow: Int = 16,
     val eventBufferPerSubscription: Int = 64,

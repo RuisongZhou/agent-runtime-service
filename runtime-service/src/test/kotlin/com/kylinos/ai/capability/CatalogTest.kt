@@ -1,6 +1,8 @@
 package com.kylinos.ai.capability
 
 import com.kylinos.ai.capability.catalog.CatalogIssue
+import com.kylinos.ai.capability.contract.IsolatedCapability
+import com.kylinos.ai.capability.contract.VersionRange
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.contract.toSpi
 import java.util.concurrent.CountDownLatch
@@ -112,6 +114,24 @@ class CatalogTest {
             client.close()
             harness.installed[old.packageName] = old
             assertEquals("the first client after an idle time sees the current packages", listOf("svc"), harness.local().discover().serviceIds())
+        }
+    }
+
+    @Test
+    fun aNewerServiceKeepsWorkingExceptForWhatThisRuntimeDoesNotKnow() {
+        val unknown = listOf(IsolatedCapability("act", "1.0", "mode has the unknown value later"))
+        val newer = FakeService("newer", capability("read")).also { it.interfaces = VersionRange(1, 3); it.isolated = unknown }
+        val wrong = FakeService("wrong", capability("read")).also { it.isolated = unknown }
+        Harness(newer, wrong).use { harness ->
+            val client = harness.local()
+            val call = client.call("newer", "read")
+            newer.next().complete()
+            assertEquals("ok", client.answer(call).status())
+            assertEquals(1, newer.interfaceVersion)
+            assertEquals("CAPABILITY_UNAVAILABLE", client.answer(client.call("newer", "act")).code())
+            val issues = harness.core.catalog.snapshot.issues.associate { it.serviceId to (it.capabilityId to it.code) }
+            assertEquals("act" to CatalogIssue.Code.RUNTIME_OUTDATED, issues["newer"])
+            assertEquals("an update would not help", "act" to CatalogIssue.Code.INVALID_DESCRIPTOR, issues["wrong"])
         }
     }
 

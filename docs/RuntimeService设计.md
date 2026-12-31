@@ -127,11 +127,56 @@ sequenceDiagram
 | 改包名 | 视为另一个应用，即使用同一证书也不能继承原应用的标识和勾选 |
 | 移除记录 | 清除该应用的允许记录及所有智能体对它的勾选，释放标识 |
 | Service 异常退出 | 保留目录条目，重新绑定时复核契约。涉及独占资源时按 §14.3 核对，其他资源的调用照常处理 |
-| 声明错误、标识已被占用或 SPI 主版本不同 | 说明原因，拒绝启用相应 Service，已有服务不受影响 |
+| 声明错误、标识已被占用或没有共同的接口版本 | 说明原因，拒绝启用相应 Service，已有服务不受影响 |
+| 某项能力用到了当前 Runtime 不认识的取值 | 只停用这一项能力并说明原因，同一 Service 的其他能力照常使用 |
 
 ### 4.4 版本规则
 
-Service 与 Runtime 独立发布，各自覆盖更新，不比较双方的发布版本号。统一 Service 接口（SPI）只检查主版本，不设最低次版本。后续 SPI 扩展只增加可选内容，保持已有字段和执行语义。单项能力与对外调用协议各自管理版本，见 §11.2。
+**承诺。** 用 SDK 1.x 构建的应用，可以在 1.0 起的所有 Runtime 上使用，开发者只需要关心 SDK 版本。Runtime 更新后，旧应用不用重新构建。本节规则从 1.0 正式版起生效，此前的测试版之间互不兼容。
+
+Runtime、Service 和调用方各自更新，不比较发布版本号，只看双方支持的**接口版本**。接口版本是从 1 开始的整数，有两套，分别管理：
+
+| 接口 | 使用双方 | 对方支持的范围从哪里得知 |
+|---|---|---|
+| 服务接口（SPI） | Runtime 和 Service | `service-sdk` 写入应用 Manifest，Runtime 不启动 Service 即可读取 |
+| 客户端协议 | Runtime 和应用、Guest Bridge、接入程序 | 客户端建立连接时在 `hello` 中列出 |
+
+**协商。** 双方各支持一个连续的范围，使用共同支持的最高版本。
+
+| 情况 | 结果 |
+|---|---|
+| SDK 比 Runtime 新，范围有交集 | 使用 Runtime 支持的最高版本，原有功能照常使用 |
+| SDK 比 Runtime 旧 | 使用 SDK 支持的最高版本，Runtime 按旧版本提供服务 |
+| SDK 的最低版本高于 Runtime 的最高版本 | 拒绝并返回 `RUNTIME_OUTDATED`，提示更新 Runtime |
+| SDK 的最高版本低于 Runtime 的最低版本，或没有声明版本 | 拒绝。Service 标为 `SERVICE_OUTDATED`，客户端收到 `UNSUPPORTED_PROTOCOL`。Runtime 一直支持版本 1，因此正式版 SDK 不会遇到 |
+
+**版本范围的变化**
+
+1. Runtime 的最低版本始终是 1，不停止支持已发布的接口版本。
+2. SDK 1.x 的最低版本始终是 1。只有升级 SDK 主版本时才能提高。
+3. 新增内容需要对方配合时，最高版本加 1。只修复问题、不改接口的版本保持不变。
+4. Runtime 先发布支持新版本的更新，SDK 再发布使用它的功能。
+
+**接口只加不改**
+
+- AIDL 的方法和 Parcelable 字段只在末尾追加，不删除、不改类型、不调整顺序。调用对方可能没有的方法前，先检查协商出的版本。
+- Action、权限、组件名、元数据名、错误码和 JSON 字段的名称与含义保持不变。`status` 不再增加新值，新的失败原因用新错误码表示。
+- 大小上限只能放宽，且只对协商到新版本的一方生效。
+- `contractDigest` 的计算方法不变。Service 用自带的 SDK 计算，Runtime 用自己的实现核对，算法不同会使能力停用。
+
+**新功能不能悄悄失效**
+
+- **调用方**：SDK 在新功能的入口检查协商出的版本。不支持时，这次调用返回 `RUNTIME_OUTDATED` 和 `not_started`，其他调用不受影响。
+- **Service**：Runtime 绑定后通过 `setRuntimeCallbacks` 告知协商出的版本，SDK 据此决定能否使用新功能。
+- **描述符**：旧 Runtime 忽略不认识的字段。因此可以忽略的内容用新字段表示，不能忽略的内容用已有字段的新取值表示。旧 Runtime 遇到不认识的取值时只停用那一项能力。应用的 SDK 比 Runtime 新时，原因标为 `RUNTIME_OUTDATED`，否则按描述符错误处理。
+
+**发布前的检查**
+
+- **接口快照**：保存已发布的 AIDL、协议样例和 SDK 公开接口，CI 发现删改即失败。
+- **新旧组合**：保留每个正式版的 Runtime、测试 Service 和测试应用，与新版交叉测试。至少覆盖“新 SDK 配 1.0 Runtime”和“1.0 SDK 配新 Runtime”。
+- **升级**：新 Runtime 能读取 1.0 起保存的授权、准入和占用记录，用户不需要重新授权。
+
+单项能力的版本由 Service 自行管理，见 §11.2。
 
 ### 4.5 Service 设计约束
 
@@ -160,7 +205,7 @@ Service 与 Runtime 独立发布，各自覆盖更新，不比较双方的发布
 | C7 | 每次调用必须答复一次，且只答复一次，包括被取消和出现异常的调用。（SDK 保证不重复答复，`onInvoke` 抛出异常时代为答复） | 没有答复的调用会一直占用名额，到截止时间才以 `unknown` 结束 | 23 |
 | C8 | 必须如实报告执行影响。只有确认没有副作用才报 `not_started`，做了一部分报 `partial`，已经做完但无法正常答复（如结果过大）报 `executed`，不确定就省略。 | 调用方据此决定能否重做 | 10 |
 | C9 | `safe` 能力必须把幂等键和业务结果放在同一事务中保存，并按调用方判重。 | 回执可能丢失，调用方会用原键重提 | 9 |
-| C10 | 长任务必须先持久化，再答复 `accepted`。 | 答复之后进程随时可能退出 | 11 |
+| C10 | 长任务必须先持久化，再答复 `accepted`。任务和业务会话结束时必须向 SDK 报告，不使用 SDK 时在 `getHealth` 中如实填写 `activeWork`。 | 答复之后进程随时可能退出。平台依据报告判断能否断开连接，见 §7.5。漏报结束会让进程多保留一段时间，漏报开始会让任务中途被冻结 | 11 |
 
 **断开、撤权与长期工作**
 
@@ -174,7 +219,7 @@ Service 与 Runtime 独立发布，各自覆盖更新，不比较双方的发布
 
 | 编号 | 约束 | 原因 | 自查 |
 |---|---|---|---|
-| C14 | 必须能在进程随时被杀后恢复。重要状态写入磁盘，多步操作可以继续或撤回，写入失败如实返回。 | 系统会停止后台应用，平台在下次调用时重新绑定 | 17、18、19、21 |
+| C14 | 必须能在进程随时被杀后恢复。重要状态写入磁盘，多步操作可以继续或撤回，写入失败如实返回。 | 平台空闲后会断开连接，系统会停止后台应用。下次调用时重新绑定 | 17、18、19、21 |
 | C15 | `describe`、`getHealth` 和 `getResourceHolds` 必须只读内存。初始化应当快速完成，失败后自动重试。 | 首次绑定和这些方法都有时限，超时后该 Service 会被视为不可用 | 20、22 |
 | C16 | 同一对象最多登记一个重试或唤醒，触发时先确认还有工作。请求结束后立即释放队列位置、计时器和回调。 | 残留的重试和名额会在满负荷时挤掉正常请求 | 23、30 |
 
@@ -206,7 +251,7 @@ Agent 和 Android 应用使用同一套能力，Service 不为两者分别实现
 | describe | 返回当前实际能力，供绑定时与静态声明核对 |
 | invoke | 执行一次调用，通过回调报告进度、完成或错误 |
 | cancel | 取消在途调用或 Service 管理的任务 |
-| getHealth | 报告 ready、busy、not_ready 或 failed |
+| getHealth | 报告 ready、busy、not_ready 或 failed，以及尚未做完的工作数量 |
 
 使用共享资源的 Service 在完成或失败结果中报告占用状态。结果返回之后才发生的释放，通过 §12.4 的 `onResourceReleased(holdId)` 通知，并通过 `getResourceHolds` 提供当前占用快照。管理接口只对 Runtime 开放。业务事件和占用通知均可在一次调用结束后到达，生命周期独立于该调用的终态回调。
 
@@ -391,6 +436,48 @@ Service 在终态回执中报告本次占用状态，平台先更新占用再转
 | 平台重启 | 重建目录，按 §14.3 核对占用。无关能力照常接入 | 保留已受理任务，报告实际占用 | 重新发现，凭 JobRef 或原幂等键找回支持恢复的任务 |
 | 虚拟机停止或 Harness 断开 | 回收连接和订阅，保留尚未确认释放的占用 | 管理业务任务和会话，实际停止使用资源后报告释放 | 从检查点继续，重新订阅并读取当前状态 |
 
+### 7.5 Service 的运行与连接
+
+Service 的运行由它自己负责，平台只管理自己与 Service 的连接，并提供监控。
+
+| 角色 | 负责 |
+|---|---|
+| Service | 自己的工作何时开始和结束，后台工作如何保证完成，进程退出后如何恢复 |
+| 平台 | 有请求时连接，无人使用且 Service 没有未做完的工作时断开。显示运行情况，见 §18。不停止、不挂起 Service，也不结束它的进程 |
+| Android | 进程的启动、冻结和回收。应用的界面往往与 Service 在同一进程 |
+
+断开连接只能由平台完成。绑定由平台建立，存在期间 Android 会一直保留 Service，Service 自己无法解除。如果平台不断开，被调用过一次的 Service 就会一直占用内存。
+
+| 阶段 | 平台的处理 | Service 进程 |
+|---|---|---|
+| 未使用 | 不绑定 | 可能不存在，也可能被 Android 缓存或冻结 |
+| 收到调用、任务取消或健康查询 | 绑定并核对，然后派发 | 由 Android 启动或解冻 |
+| 使用中 | 保持绑定 | 绑定期间不会作为空闲进程冻结 |
+| 空闲达到规定时间 | 断开连接，即解除绑定 | 是否冻结、回收由 Android 决定 |
+
+**使用中的判断。** 下列任一情况成立即为使用中：
+
+1. 平台有该 Service 的在途调用、订阅，或尚未释放、尚未确认的占用。
+2. Service 报告还有未做完的工作，包括调用方已超时但仍在执行的调用、已受理的任务和未结束的业务会话。
+
+第二类情况只有 Service 知道。平台在断开前通过 `getHealth` 查询 `activeWork`，不为 0 就保持绑定，经过一个空闲时间后再问。平台不要求 Service 在工作结束时发通知，因为通知可能丢失，平台重启后也不再记得有哪些任务，而查询得到的总是当前情况。没有得到答复时保持绑定。
+
+**工作的登记。** Service SDK 在答复 `accepted` 或返回业务会话时登记，在 Service 报告结束时注销。每项登记都有期限，任务默认 1 小时，业务会话取其有效期且不超过 1 小时，到期自动注销。因此漏报结束只会推迟断开，不会让 Service 永远保持绑定。运行时间更长的任务须声明最长运行时间。
+
+**空闲断开不是故障。** 平台不为此记录失败原因，也不影响后续调用。下一次调用重新绑定，调用方只会感到多了启动时间。断开与新调用同时发生时，以新调用为准，不能派发到已解除的绑定上。
+
+**平台不保证的情况。** 平台重启后不会主动绑定仍有任务的 Service，任务可能随进程冻结，到下次调用时继续。Service 进程被杀后，未完成的任务由 Service 在下次启动时恢复。必须不间断运行的工作由 Service 自行使用 Android 的前台服务或作业调度。
+
+**调用方等待连接。** Android 客户端 SDK 正在连接平台时，请求在自身时限内等待，连上后按发起顺序发送。没有等到连接时返回 `CONNECTION_LOST` 和 `not_started`。平台已拒绝接入，或正在等待用户允许时，请求立即失败，不占用时限等待用户操作。因此 Service 调用其他 Service 时不需要自己等待连接，也不需要为此保持进程常驻。
+
+**Service 调用其他 Service。** Service 为了答复一次调用而调用其他 Service 时，把收到的调用交给客户端 SDK。下文称收到的调用为外层，新发起的调用为内层。SDK 传递三项内容：
+
+- **时限**。内层最多使用外层的剩余时间，并从中留出十分之一、最多 500 ms，供 Service 答复外层。没有剩余时间时不发送，返回 `DEADLINE_EXCEEDED` 和 `not_started`。
+- **取消**。外层被取消时，SDK 取消内层。外层在发起前已被取消时不发送，返回 `CANCELLED` 和 `not_started`。外层收到取消、内层停止执行，仍分别以两项能力声明的 `cancellable` 为准。
+- **上下文**。内层沿用外层的 `sessionId` 和 `projectId`。
+
+这些由 SDK 完成，不经过平台。平台无法判断一个请求是为哪次调用发起的，必须由 Service 指明，指明后在 SDK 内即可处理，不需要增加接口。平台把两者视为独立的调用，内层的调用方是 Service 自己，授权和幂等判重也按它计算。平台不检测循环调用，但内层不会超过最初的时限，循环因此会按时结束。答复外层之后仍要继续的工作不属于外层，应使用独立的时限。
+
 ## 8. 典型 Service 接入
 
 MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分别覆盖数据读写、搜索与索引、独占操作和持续交互。其余为后续候选。
@@ -443,6 +530,10 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 | 虚拟机由谁托管 | 系统，平台只感知连接的建立和断开 | §1、§16 |
 | 用户如何提交任务 | 用户通过 App 向 Agent 提交，链路另行设计 | §1 |
 | Service 如何接入 | 安装后读取声明，自动启用或经用户允许后按需绑定 | §4.1、§4.3、§11.1 |
+| 谁管理 Service 的运行 | Service 自己负责。平台只管理与它的连接并提供监控，进程的冻结和回收由 Android 决定 | §7.5、§13.2、§18 |
+| 发现 Service 运行异常时平台做什么 | 只在管理页提示，不自动停止、断开或重启 Service | §18 |
+| Service 之间的调用如何传递时限和取消 | 客户端 SDK 按外层调用处理，平台视为两次独立调用 | §7.5 |
+| 如何判断 Service 空闲 | 平台核对调用、订阅和占用，再向 Service 查询未做完的工作 | §7.5、§12.4 |
 | serviceId 冲突时谁能提供服务 | 首个启用者保留标识。智能体的勾选同时绑定标识和当时的包名、签名证书 | §11.2、§19 |
 | Guest Bridge 是否必选 | 必选，内置在虚拟机镜像中 | §2.1、§16 |
 | 本机与 Guest 如何调用 | Runtime 统一代理调用和事件，平台不维护业务队列 | §2、§7.2、§16 |
@@ -482,25 +573,28 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 
 ### 11.1 发现与按需绑定
 
-1. 每个 Service 在 Manifest 中导出实现 SPI 的 Android Service 组件，使用 Contract 定义的统一 Action，并通过组件元数据指向同一 APK 内的静态 JSON 描述符资源。描述符包括 serviceId、显示信息、serviceVersion、支持的 SPI 版本、能力摘要、各 capabilityId 的版本、编码、Schema 引用、可组合模式、共享资源需求、重试规则、交互要求及取消支持。能力详情和 JSON Schema 作为同 APK 的资源随版本发布，引用仅可在该包内解析。
+1. 每个 Service 在 Manifest 中导出实现 SPI 的 Android Service 组件，使用 Contract 定义的统一 Action，并通过组件元数据指向同一 APK 内的静态 JSON 描述符资源。支持的接口版本范围由 `service-sdk` 写入应用级元数据，不需要开发者填写。描述符包括 serviceId、显示信息、serviceVersion、能力摘要、各 capabilityId 的版本、编码、Schema 引用、可组合模式、共享资源需求、重试规则、交互要求及取消支持。能力详情和 JSON Schema 作为同 APK 的资源随版本发布，引用仅可在该包内解析。
 2. Runtime 在 Manifest 的 `queries` 中声明该 Action，用 PackageManager 查询当前用户范围内的 Service。所有组件都须声明 `com.kylinos.ai.capability.permission.BIND_CAPABILITY_SERVICE`。包名、UID 和当前签名证书从系统取得，不能由描述符指定。
 3. Runtime 直接读取 APK 内的元数据、描述符和 Schema，按不可信输入检查大小、格式和包内引用。冷发现、列表和静态详情均不启动 Service 进程。待允许的声明可供管理页核对，不能用于调用、健康查询或占用核对。
-4. `call` 或需要实时状态的 `getHealth` 只选择已启用的条目。每次显式绑定前，重新核对组件身份、准入状态和标识归属。对按勾选授权的智能体，还要比对勾选时的包名和签名证书。绑定后复核包版本和签名，再读取 `describe`，确认 serviceId、SPI 及所需能力版本和静态契约一致。查询与绑定之间包发生变化时重新发现并校验，通过后才转发。静态声明和运行态契约冲突时停止路由，标记异常并在刷新时重新评估。重启后的占用核对见 §14.3。
+4. `call` 或需要实时状态的 `getHealth` 只选择已启用的条目。每次显式绑定前，重新核对组件身份、准入状态和标识归属。对按勾选授权的智能体，还要比对勾选时的包名和签名证书。绑定后复核包版本和签名，再读取 `describe`，确认 serviceId 及所需能力版本和静态契约一致。查询与绑定之间包发生变化时重新发现并校验，通过后才转发。静态声明和运行态契约冲突时停止路由，标记异常并在刷新时重新评估。重启后的占用核对见 §14.3。
 
 ### 11.2 版本字段与异常处置
 
 | 版本 | 用途与兼容规则 |
 |---|---|
 | serviceVersion | 记录 Service 发布版本，供目录变更、诊断与审计使用 |
-| spiVersion | 对下 AIDL 及封套版本。主版本相同则用双方较低的次版本，主版本不同时不启用并报告原因 |
+| 服务接口版本 | 对下 AIDL 版本，按 §4.4 协商。元数据 `com.kylinos.ai.capability.interface.min` 和 `com.kylinos.ai.capability.interface.max` 声明范围。不使用 SDK 的 Service 须自行声明 |
 | capabilityVersion | 按 serviceId、capabilityId 单独发布。兼容范围内允许新增可选字段，破坏性变更发布新主版本 |
-| protocolVersion | 对上 Runtime 调用封套版本，由 Client 与 Runtime 确认，独立于 Service SPI |
+| protocolVersion | 对上调用封套版本，按 §4.4 协商，与服务接口版本相互独立 |
+| descriptorVersion | 描述符格式版本，可省略，省略时为 `1.0`。主版本不是 1 时拒绝 |
 
 - `serviceId` 归第一个符合命名要求并启用它的 Service。Runtime 以系统提供的包名和当前签名证书确定归属。后来声明同一标识的其他应用即使已获允许，也不能启用这项 Service，管理页显示“标识已被占用”。原服务继续工作。第三方使用域名倒写，如 `com.example.ocr`。不含点的短名仅供与 Runtime 同签名或证书已配置为可信的应用使用，检查在分配标识前完成。用户允许不能跳过检查；撤销签名信任时释放相应短名。
 - 停用或卸载不释放标识。不同包名的应用须等原记录移除后才能取得标识。同包换证书按 §4.3 处理。两种情况下均须重新勾选，不能按相同的 `serviceId` 继承智能体授权。
 - 单个描述符内的能力重复 ID 与版本、非法字段或 Schema 引用按描述符校验失败处理。
-- 描述符缺失、超限、解析异常、权限失配及无兼容 SPI 时隔离相应 Service。
-- 确有兼容 SPI 但所请求能力版本不可用时返回 UNSUPPORTED_CAPABILITY_VERSION。组件暂时不可绑定或业务未就绪时返回 SERVICE_UNAVAILABLE 或 Service 的健康状态。
+- 描述符缺失、超限、解析异常、权限失配及没有共同的接口版本时隔离相应 Service。先核对接口版本，再读取描述符。
+- 能力的 `mode`、`combines`、`session`、`retryPolicy`、`interaction`、`encoding` 或 `exclusiveResource` 出现未知取值时，只隔离该能力。其他字段错误仍按描述符校验失败处理。
+- `DescriptorBuilder.validate` 比 Runtime 严格，遇到未知字段或取值时直接报错，让开发者在单元测试中发现拼写错误。
+- 接口版本兼容但所请求能力版本不可用时返回 UNSUPPORTED_CAPABILITY_VERSION。组件暂时不可绑定或业务未就绪时返回 SERVICE_UNAVAILABLE 或 Service 的健康状态。
 
 ### 11.3 能力描述符示例
 
@@ -508,10 +602,8 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 
 ~~~json
 {
-  "descriptorVersion": "1.0",
   "serviceId": "camera",
   "serviceVersion": "1.0.0",
-  "spiVersion": "2.0",
   "name": "相机",
   "capabilities": [{
     "id": "capture",
@@ -531,7 +623,7 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 }
 ~~~
 
-`mode` 表示主要交互模式，取 `unary`、`job`、`session`、`subscription` 或 `batch`。`session` 表示对已有业务会话的要求，取 `none`、`optional` 或 `required`。组合模式及其结果结构由能力详情明确声明。`interaction` 取 `none` 或 `user`，省略时为 `none`。`user` 表示由用户在界面中完成操作，例如拍摄和选图，供 Harness 安排交互流程。Runtime 按资源声明进行仲裁。`exclusiveResource` 省略时不申请共享资源，停止和关闭类能力应省略。目前只支持 `system.ui`，遇到未知资源声明时隔离该能力并报告原因。
+`mode` 表示主要交互模式，取 `unary`、`job`、`session`、`subscription` 或 `batch`。`session` 表示对已有业务会话的要求，取 `none`、`optional` 或 `required`。组合模式及其结果结构由能力详情明确声明。`interaction` 取 `none` 或 `user`，省略时为 `none`。`user` 表示由用户在界面中完成操作，例如拍摄和选图，供 Harness 安排交互流程。Runtime 按资源声明进行仲裁。`exclusiveResource` 省略时不申请共享资源，停止和关闭类能力应省略。目前只支持 `system.ui`，遇到未知资源声明时按 §11.2 隔离该能力。
 
 ## 12. 封套与 AIDL 约定
 
@@ -603,15 +695,15 @@ MemoryService、FusionSearch 和 PhoneUseService 用于首批验证框架，分�
 
 ### 12.3 SPI 回调与错误映射
 
-- invoke 接收通用请求封套、宿主确认的调用方身份，以及已选的 SPI 与能力版本。
+- invoke 接收通用请求封套、宿主确认的调用方身份和已选的能力版本。接口版本在绑定时通过 setRuntimeCallbacks 告知。
 - 回调区分 onProgress、onComplete 与 onError，携带调用关联 ID，每次 invoke 最多接受一个终态回调。onComplete 可报告同步完成，或返回 JobRef、SessionRef、SubscriptionRef 等引用。
 - Runtime 将 SPI 状态和错误映射到对上封套，限制回调频率和消息体积。私有业务 AIDL 留在各 APK 内部。
-- 平台确认未派发时返回 `error`，执行影响为 `not_started`。参数错误、协议不兼容、目标不可用、平台满载、资源冲突、占用待核对分别使用 `INVALID_REQUEST`、`UNSUPPORTED_PROTOCOL`、`CAPABILITY_UNAVAILABLE`、`RESOURCE_EXHAUSTED`、`RESOURCE_BUSY`、`RESOURCE_UNCONFIRMED`。Service 自身忙碌且未执行时返回 `SERVICE_BUSY`。业务错误和执行影响由 Service 报告，Runtime 按统一契约转发。已派发且无权威回执时返回 `unknown`。
+- 平台确认未派发时返回 `error`，执行影响为 `not_started`。参数错误、协议不兼容、Runtime 版本过低、目标不可用、平台满载、资源冲突、占用待核对分别使用 `INVALID_REQUEST`、`UNSUPPORTED_PROTOCOL`、`RUNTIME_OUTDATED`、`CAPABILITY_UNAVAILABLE`、`RESOURCE_EXHAUSTED`、`RESOURCE_BUSY`、`RESOURCE_UNCONFIRMED`。Service 自身忙碌且未执行时返回 `SERVICE_BUSY`。业务错误和执行影响由 Service 报告，Runtime 按统一契约转发。已派发且无权威回执时返回 `unknown`。
 - 取消在途请求时核对主体、会话、项目、目标和当前连接代次。尚未派发时由平台撤销。已派发的调用和任务由 Service 确认。取消与完成并发时，已确定的终态保持不变，取消受理不替代终态或占用释放。
 
 ### 12.4 AIDL 调用及管理回调
 
-以下草案按接口分别发布，省略包名、导入和 Parcelable 定义。`describe` 和 `getHealth` 只读取轻量状态。绑定时 Runtime 注册控制回调和事件回调，普通业务通过 `invoke` 和 `cancel` 进入 Service。
+以下草案按接口分别发布，省略包名、导入和 Parcelable 定义。`describe` 和 `getHealth` 只读取轻量状态。绑定时 Runtime 告知协商出的接口版本，并注册控制回调和事件回调，普通业务通过 `invoke` 和 `cancel` 进入 Service。
 
 ~~~java
 interface ICapabilityService {
@@ -619,7 +711,7 @@ interface ICapabilityService {
     ServiceHealth getHealth();
     oneway void invoke(in InvokeRequest request, ICapabilityCallback callback);
     oneway void cancel(in CancelRequest request, ICancelCallback callback);
-    void setRuntimeCallbacks(IRuntimeControlCallback control, IRuntimeEventCallback events);
+    void setRuntimeCallbacks(int interfaceVersion, IRuntimeControlCallback control, IRuntimeEventCallback events);
     ResourceSnapshot getResourceHolds();
 }
 
@@ -640,10 +732,17 @@ oneway interface IRuntimeControlCallback {
 oneway interface IRuntimeEventCallback {
     void onEvent(in ServiceEvent event);
 }
+
+parcelable ServiceHealth {
+    String status;
+    @nullable String detail;
+    int activeWork;
+}
 ~~~
 
 - **调用入口**。同一 Binder 对象的 `oneway` 事务按顺序串行处理。`invoke` 入口只做轻量校验、登记和提交，随即返回，由工作线程执行实际任务。登记须在 `invoke` 返回前完成，随后到达的 `cancel` 才能找到目标。`cancel` 定位请求并发送停止信号，不能排在耗时业务之后。需要同步体验时由客户端 SDK 等待回调。
 - **占用状态**。对分配了 holdId 的调用，`InvokeResult` 和 `InvokeError` 必须携带 `holdState`，取 `released`、`reserved` 或 `active`，分别表示已释放、为后续操作保留和仍在使用。`onResourceReleased` 只用于终态回调之后发生的释放。
+- **未做完的工作**。`activeWork` 是仍需要进程继续运行的调用、任务和业务会话的数量，缺省为 0。它与 `status` 无关，正在执行后台任务的 Service 仍可报告 `ready`。订阅和占用由平台自己核对，不必计入。
 - **控制与事件分开**。两个回调使用不同的 Binder 对象，避免业务事件让释放通知排队。两者仍共用进程的 Binder 缓冲区，因此事件须按 §13.3 限量。接收端回调只做快速分发。
 - **同步方法**。`describe`、`getHealth`、`setRuntimeCallbacks` 和 `getResourceHolds` 从有界后台线程调用，并设等待上限。Binder 同步调用本身不能中途取消，因此每个 Service 同时最多占用一个线程。超时后将该 Service 标记为不可用，原调用返回前不再发起新的同步调用，其他 Service 不受影响。
 - **占用查询**。只读取内存状态，恢复未完成时明确返回未就绪。无资源需求的 Service 返回空快照。
@@ -662,6 +761,13 @@ Runtime 监听可获得的包安装、替换、卸载和组件启用状态变化
 
 - Service 绑定采用 unbound、binding、bound。调用方连接采用 connecting、connected、disconnected。每次新建连接或绑定分配进程内的新代次，代次随平台重建，无跨重启凭据语义。
 - Service 升级时废弃旧缓存和绑定并增加绑定代次。卸载或在 Android 系统中禁用组件时解除绑定并结束未派发的请求。进程死亡时保留静态条目，将绑定置为 unbound、健康置为未知并增加代次，下一次请求按限流和退避策略重新绑定及校验 describe。未确认释放的资源仍按 §14.3 核对。
+- 空闲断开由每个绑定自己的计时器触发，不扫描全部 Service。绑定完成以及每次请求绑定都更新最近使用时间。计时器到期后依次执行：
+  1. 距最近使用不足一个空闲时间时，按剩余时间重新计时。
+  2. 平台仍有该 Service 的调用、订阅或占用时，视为刚使用过，重新计时。
+  3. 记下当前的使用次数，经该 Service 的同步调用通道查询 `getHealth`。
+  4. `activeWork` 为 0，且查询期间使用次数没有变化时，在绑定状态的锁内置为 unbound，然后解除绑定。否则重新计时。
+- 调用先进入在途表，再请求绑定，因此不会在第 2 步与第 4 步之间漏看。断开时间从最后一次使用算起，通常为一到两个空闲时间。
+- 断开后代次失效，状态为 unbound 且没有失败原因，不进入退避，不触发占用核对。
 - 尚未派发的旧代次请求结束为确定性错误。已派发且收到权威回执的调用按回执结算，否则报告结果未知。晚到回调按原调用和绑定代次隔离。
 - catalogRevision 在同一 Runtime 实例内变化，客户端用连接重建或新实例信号使旧目录失效。
 
@@ -707,6 +813,7 @@ Runtime 监听可获得的包安装、替换、卸载和组件启用状态变化
 | 调用线程池 | 8 个线程，128 个等待启动的连接队列 | 需要启动队列的请求返回 `RESOURCE_EXHAUSTED`。队列已在运行或等待启动的连接仍可接收请求 |
 | 每 Service 等待绑定的操作，由调用、健康查询、`jobRef` 取消和占用核对共用 | 32 | 调用和取消返回 `RESOURCE_EXHAUSTED`。健康查询返回 `ok`，其中 `serviceHealth` 为 `unknown` |
 | 单次绑定 | 5 秒，连续失败后间隔 200 ms 至 10 秒 | `SERVICE_UNAVAILABLE` |
+| Service 空闲 | 5 分钟 | 查询 `activeWork` 后解除绑定，见 §13.2 |
 | 平台等待单次调用 | 请求的剩余时间，最长 10 分钟 | 按到达截止时间处理。Service 收到的仍是请求原来的截止时间，可能更晚 |
 
 默认值是初始设置，按 §20.3 的测量结果调整。发现、健康查询和取消不占在途调用名额，调用占满名额时仍可处理。它们与调用共用连接队列和调用线程池，入队时同样可能被拒绝。
@@ -796,7 +903,27 @@ MemoryService 的 SQLite 记录层保存业务记录、稳定记录 ID、版本�
 
 ## 18. 运行观测
 
-运行事件覆盖目录刷新、条目拒绝、连接、绑定、派发、完成、超时、取消、限流、占用申请、释放与核对，借助 requestId 关联诊断。指标按接口、Service、Capability、协议版本和结果码聚合，关注请求量、绑定等待时间、耗时、活跃连接数、事件积压、资源核对耗时和各类拒绝次数。运行事件用于诊断和指标采集，业务恢复不依赖平台事件，业务审计留在下层。日志省略业务正文、密钥及敏感路径。
+运行事件覆盖目录刷新、条目拒绝、连接、绑定、空闲断开、派发、完成、超时、取消、限流、占用申请、释放与核对，借助 requestId 关联诊断。指标按接口、Service、Capability、协议版本和结果码聚合，关注请求量、绑定等待时间、耗时、活跃连接数、事件积压、资源核对耗时和各类拒绝次数。运行事件用于诊断和指标采集，业务恢复不依赖平台事件，业务审计留在下层。日志省略业务正文、密钥及敏感路径。
+
+**Service 监控。** 诊断快照提供下列内容，由管理页显示。平台只显示和提示，不据此停止、断开或重启 Service。监控只用平台已经掌握的信息，读取快照时不连接 Service，也不向它查询，所以打开管理页不影响 Service 的运行。
+
+| 内容 | 来源 | 限制 |
+|---|---|---|
+| 最近使用 | 平台最近一次为请求取用绑定的时间 | Runtime 重启或 Service 更新后重新记录 |
+| 未做完的工作 | 空闲检查和健康查询得到的 `activeWork`、查询时间，以及连续不为 0 的时长 | 时长从首次查到算到最近一次查到，实际可能更久。Service 一直有人使用时平台不做空闲检查，因此可能没有数据或数据较旧 |
+| 进程 | 最近一次连接到的进程是否仍在 | 本次 Runtime 启动后没有连接过时未知 |
+| 意外退出 | 最近 1 小时内，进程在连接期间退出的次数 | 断开后被 Android 回收属于正常情况，不计入 |
+| 调用方的连接 | 每条连接的调用方、持续时间和在途调用数 | 只列当前连接 |
+
+**日志。** 平台在内存中保留最近 1000 条运行日志，序号在一次运行内逐条加 1。读取端用 `IRuntimeDiagnostics.getLog(after)` 只取新增的部分，管理页据此连续显示。每次调用答复后记一条，含调用方、目标能力、结果和耗时，不含请求和结果正文。派发、开始绑定、开始核对占用和取消答复这几类中间步骤只写入 logcat。管理页发现序号不连续时，标出缺少的条数。Runtime 进程被强行停止时，尚未读取的日志随之丢失。
+
+管理页在两种情况下给出提示：未做完的工作持续超过 30 分钟，可能漏报了结束；1 小时内意外退出达到 3 次。
+
+**Service 作为调用方。** Service 通过客户端 SDK 调用其他 Service 时，对平台来说就是一个调用方，它的连接、进行中的调用和日志都能看到。平台根据 Binder 确认的包名识别应用，再对照目录标出这个应用提供哪些 Service，不采用调用方自报的名称。识别有三处限制：
+
+- 只能确认到应用。同一应用有多个 Service，或由应用界面发起调用时，无法区分具体是哪一个。
+- 内层调用和它所属的外层调用分别列出，平台不记录两者的对应关系，原因见 §7.5。
+- Service 之间不经过平台的直接连接，平台看不到。
 
 ## 19. 准入与安全
 
@@ -884,6 +1011,7 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 
 | 场景 | 验收条件 |
 |---|---|
+| 版本兼容 | 新 SDK 配旧 Runtime、旧 SDK 配新 Runtime 时原有能力可用。范围没有交集时双方得到稳定的原因。未知取值只停用对应能力 |
 | 目录与接口 | 在等价准入条件下，Android 和 Guest 客户端发现并调用同一能力。版本不匹配、目标未知及参数错误有稳定回执 |
 | 连接和健康 | 连接已建立时可观察 Service 报告 busy 或 not_ready。断连重建后，旧代次回执无法影响新请求 |
 | 调度、超时和取消 | 平台满载立即返回 RESOURCE_EXHAUSTED。业务执行阻塞时仍能收到取消信号。派发前超时与派发后未知可区分，取消受理不替代最终结果。 |
@@ -895,6 +1023,10 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 - **请求顺序与取消。** 暂停目录刷新，在同一连接上依次发出调用和取消，恢复后确认调用被撤销且 Service 未收到。在等待期间撤销授权再重新允许，确认原请求被拒绝。
 - **满负荷。** 占满调用线程池后发送请求，确认每个请求都收到一次 `RESOURCE_EXHAUSTED`，已排队的请求全部完成，名额恢复后连接可正常使用。建立并关闭多个有等待请求的连接，确认没有残留的定时任务。
 - **冷启动等待。** 让 Service 停在绑定阶段，占满等待名额后取消、超时或断开这些调用，确认新调用可以等待，绑定完成后已结束的调用不会派发。
+- **空闲断开。** 空闲后解除绑定且没有失败原因，再次调用成功。分别在有在途调用、订阅、占用、已超时仍在执行的调用、未完成的任务和业务会话时确认不断开，结束后确认断开。漏报结束的任务到期后断开。查询 `activeWork` 期间到来的调用必须正常完成。`getHealth` 没有答复时保持绑定。
+- **等待连接。** 创建客户端后立即调用，确认连上后按发起顺序完成。平台更新期间发起的调用在重新连接后完成。没有连上时在时限内返回 `not_started`。等待用户允许和被拒绝时立即失败。
+- **Service 之间的调用。** 外层超时前，内层先结束，外层能答复失败原因。取消外层后内层停止。内层收到外层的 `sessionId`。外层已取消或没有剩余时间时，内层不执行。
+- **监控。** 查看诊断不绑定 Service，也不调用它的 `getHealth`。未做完的工作在查到后显示，结束后清除。连接期间结束进程计为意外退出，断开后结束不计。一个 Service 调用另一个时，管理页能看到它的连接和这次调用，并标出它提供的 Service。快照不含请求和结果正文、会话标识。
 - **并发测试方法。** 用闩锁固定先后，不依赖等待时间。撤掉对应修复后测试须失败。
 - **跨 Service 独占。** 用两个模拟 Service 验证 §6.2。甲持有 h1 时，乙收到 `RESOURCE_BUSY`，下层调用次数不变。甲执行动作取得 h2，期间并发冲突动作被拒。释放 h2 后甲可以立即继续，乙须等 h1 释放才能进入。仅下层忙碌时返回 `SERVICE_BUSY`，本次占用无残留。
 - **旧操作权失效。** 暂停持有资源的模拟任务，让占用核对超时。确认冲突请求返回 `RESOURCE_UNCONFIRMED`，无关查询正常。确认原占用失效后，将资源分配给乙，再恢复旧任务。旧任务不得凭原占用产生新的资源操作，迟到回调不得改变乙的占用。分别覆盖绑定正常但任务阻塞和绑定中断两种情况。
@@ -925,12 +1057,15 @@ Runtime 只读取 v4 格式的 `agents.json`。如果记录损坏、版本缺失
 |---|---|
 | 目录 | 空目录与多 Service 冷发现、单包刷新、全量重扫、详情读取的耗时，扫描时启动的 Service 进程数，描述符缓存占用，包变更到宿主目录及 Guest 工具列表可见的时延 |
 | 调用 | 首次 describe 校验、短同步调用、异步受理和大数据传输的往返次数，端到端 p50/p95/p99，宿主绑定等待与转发耗时，下层执行耗时，吞吐，CPU/内存 |
+| 空闲断开 | 绑定、断开后缓存和进程结束三种状态下的内存占用，进程仍在和冷启动时重新绑定的耗时，用于确定空闲时间 |
 | 并发 | 逐步增加并发时的在飞数、限流、背压、尾延迟，取消响应与资源回收时间，单 Service 故障对其他请求的影响 |
 | 组合下沉 | 使用相同语义和输入，对比组合下沉与逐步 RPC 的次数和耗时 |
 | 事件转发 | 到达时延、缓冲上限、断连回收时间，慢订阅对取消和资源释放通知的影响 |
 | 独占操作 | 资源冲突拒绝时延、占用记录写入耗时、重启核对及确认释放到可重新分配的时延 |
 
 业务等待和传输耗时分别记账。
+
+空闲断开在麒麟100 上的首次测量（2026-12-31，测试用 Service，各 15 次，取中位数）：已绑定时调用一次约 2 ms，断开后进程仍在约 37 ms，进程已结束约 200 ms。测试用 Service 几乎没有初始化工作，真实 Service 冷启动会更慢。该设备关闭了进程冻结（`use_freezer=false`），断开后的进程只作为缓存进程等待回收，在被回收之前仍可运行。空闲时间暂定 5 分钟，待真实 Service 接入后按其冷启动耗时和内存占用调整。
 
 ## 21. 待实机确认的实现事项
 

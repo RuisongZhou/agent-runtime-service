@@ -45,7 +45,8 @@ internal fun parseSnapshot(text: String?): JsonObject? {
     return snapshot.takeIf { version == ContractNames.DIAGNOSTICS_SCHEMA && !it.value("instanceId").isNullOrBlank() }
 }
 
-internal class StatusConnection(private val context: Context, private val publish: (ConsoleState) -> Unit) {
+/** Reads the state and, into [log], what was logged since the last time. */
+internal class StatusConnection(private val context: Context, private val log: LogBuffer, private val publish: (ConsoleState) -> Unit) {
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val component = ComponentName(ContractNames.RUNTIME_PACKAGE, ContractNames.DIAGNOSTICS_COMPONENT)
@@ -57,10 +58,17 @@ internal class StatusConnection(private val context: Context, private val publis
     private var remote: IRuntimeDiagnostics? = null
     private var reading = false
     private var last = ConsoleState(Availability.CONNECTING)
+
+    /** Whether the user watches something that goes on by itself. */
+    var quick = false
+        set(value) {
+            if (value && !field && active) handler.removeCallbacks(periodic).also { handler.post(periodic) }
+            field = value
+        }
     private val periodic = object : Runnable {
         override fun run() {
             refresh()
-            handler.postDelayed(this, POLL_MILLIS)
+            handler.postDelayed(this, if (quick) QUICK_POLL_MILLIS else POLL_MILLIS)
         }
     }
     private val packages = object : BroadcastReceiver() {
@@ -197,11 +205,15 @@ internal class StatusConnection(private val context: Context, private val publis
 
     private fun read(reader: IRuntimeDiagnostics, version: String) {
         reading = true
+        val position = log.position
         worker.execute {
+            var logged: List<LogChunk>? = emptyList()
             val state = try {
                 val snapshot = parseSnapshot(reader.getSnapshot(ContractNames.DIAGNOSTICS_SCHEMA))
-                if (snapshot == null) ConsoleState(Availability.INCOMPATIBLE, version)
-                else ConsoleState(Availability.RUNNING, version, snapshot)
+                if (snapshot == null) ConsoleState(Availability.INCOMPATIBLE, version) else {
+                    logged = readLog(position, reader::getLog)
+                    ConsoleState(Availability.RUNNING, version, snapshot)
+                }
             } catch (_: SecurityException) {
                 ConsoleState(Availability.DENIED, version)
             } catch (_: RemoteException) {
@@ -212,7 +224,10 @@ internal class StatusConnection(private val context: Context, private val publis
             handler.post {
                 reading = false
                 if (!active || remote !== reader) return@post
-                if (state.availability == Availability.RUNNING) observedRunning = true
+                if (state.availability == Availability.RUNNING) {
+                    observedRunning = true
+                    log.add(logged)
+                }
                 if (state.availability == Availability.DISCONNECTED) disconnect()
                 update(state)
             }
@@ -221,6 +236,7 @@ internal class StatusConnection(private val context: Context, private val publis
 
     private companion object {
         const val POLL_MILLIS = 1_000L
+        const val QUICK_POLL_MILLIS = 400L
         const val REBIND_MILLIS = 3_000L
     }
 }

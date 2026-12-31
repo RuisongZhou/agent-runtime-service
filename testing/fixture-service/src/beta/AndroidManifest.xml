@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <!-- Stands for an app that was built with a later SDK. -->
+        <meta-data
+            android:name="com.kylinos.ai.capability.interface.min"
+            android:value="1"
+            tools:replace="android:value" />
+        <meta-data
+            android:name="com.kylinos.ai.capability.interface.max"
+            android:value="2"
+            tools:replace="android:value" />
+    </application>
+</manifest>

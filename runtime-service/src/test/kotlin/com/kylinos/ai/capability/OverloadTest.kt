@@ -107,7 +107,7 @@ class OverloadTest {
                 service.connectGate!!.countDown()
                 assertEquals("closes=$closes", call, service.next().also { it.complete() }.request.requestId)
                 assertEquals("ok", other.answer(call).status())
-                eventually("closes=$closes: no timer is left") { harness.timers() == timers }
+                eventually("closes=$closes: only the idle check of the binding is left") { harness.timers() == timers + 1 }
             }
         }
     }

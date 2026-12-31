@@ -4,12 +4,19 @@ use runtime_mcp::Pairing;
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// Many MCP clients give up after 60 seconds. Answering earlier lets the Agent see an unknown result and the
+/// idempotency key instead of a bare client timeout.
+const DEFAULT_TIMEOUT_MILLIS: u64 = 50_000;
+
 const USAGE: &str = "\
 usage: runtime-mcp [--endpoint ENDPOINT] [--session ID] [--project ID] [--timeout MS]
                    [--pair [--credential PATH] [--name NAME]]
 
 Speaks MCP on standard input and output. --session identifies the Agent and must be unique
 among running Agents. Without it a new one is created for this process.
+
+--timeout limits each tool call, by default to 50000. Keep it below the timeout of the MCP client,
+or the Agent does not learn how the call ended.
 
 --pair is for agents in another app of the device where the Runtime runs. The user has to allow
 them in the app of the Runtime. The secret of the agent is created on first use and kept in
@@ -43,7 +50,7 @@ fn configure() -> Result<(Endpoint, Context, Duration, Option<Pairing>), String>
         session_id: Some(format!("mcp-{}", runtime_client::new_id())),
         project_id: None,
     };
-    let mut timeout = 60_000;
+    let mut timeout = DEFAULT_TIMEOUT_MILLIS;
     let mut arguments = std::env::args().skip(1);
     while let Some(option) = arguments.next() {
         if option == "--pair" {

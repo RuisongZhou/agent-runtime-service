@@ -1,0 +1,41 @@
+{
+  "sha256": "5c469120cbfec4bbfbf196116e61eac0221d7bff68cdf6f419c8692d20458ddb",
+  "record": {
+    "version": 1,
+    "recovery": false,
+    "apps": [
+      {
+        "packageName": "pkg.memory",
+        "certificate": "5e16cc5d00a485b35c9a426feea69bbc6ae3af214a6420ee01582cc8dec151ef",
+        "approval": "AUTO",
+        "ids": [
+          "memory"
+        ]
+      },
+      {
+        "packageName": "pkg.notes",
+        "certificate": "45df55b4743b6c3d55e2c99c521cd67f79ccb38dc4b4587c24e1b87b4dfd9cae",
+        "approval": "ALLOWED",
+        "ids": [
+          "com.example.notes"
+        ]
+      },
+      {
+        "packageName": "pkg.radio",
+        "certificate": "e634d7762d41c455a30c6b76ceb9441565e0aa29af6e7f4e0dc94e78820c49e2",
+        "approval": "DISABLED",
+        "ids": [
+          "com.example.radio"
+        ]
+      },
+      {
+        "packageName": "pkg.clock",
+        "certificate": "f0d97b543586d3095d10f268229b5a4cba6f44b1079161cb29208bcc69c39414",
+        "approval": "REPLACED",
+        "ids": [
+          "com.example.clock"
+        ]
+      }
+    ]
+  }
+}

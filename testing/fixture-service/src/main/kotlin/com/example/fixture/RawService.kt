@@ -48,7 +48,7 @@ class RawService : Service() {
         override fun cancel(request: CancelRequest, callback: ICancelCallback) =
             callback.onCancelResult(CancelResult().also { it.requestId = request.requestId; it.accepted = true })
 
-        override fun setRuntimeCallbacks(control: IRuntimeControlCallback, events: IRuntimeEventCallback) {
+        override fun setRuntimeCallbacks(interfaceVersion: Int, control: IRuntimeControlCallback, events: IRuntimeEventCallback) {
             controls += control
         }
 

@@ -1,8 +1,6 @@
 {
-    "descriptorVersion": "1.0",
     "serviceId": "fixture.untrusted",
     "serviceVersion": "1.0.0",
-    "spiVersion": "2.0",
     "name": "Fixture fixture.untrusted",
     "description": "Test Service without business meaning",
     "capabilities": [

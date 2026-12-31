@@ -41,6 +41,8 @@ internal fun observeDiagnostics(block: (CompletableFuture<IRuntimeDiagnostics>) 
 class DiagnosticsTest {
     @Test
     fun observationDoesNotStartRuntime() {
+        // A fixture left by an earlier test may be a caller itself, and callers start the Runtime again.
+        Device.fixtures.forEach { Device.shell("am force-stop com.example.fixture.$it") }
         Device.shell("am force-stop $RUNTIME")
         observeDiagnostics { result ->
             Thread.sleep(1500)
@@ -65,14 +67,14 @@ class DiagnosticsTest {
                 fun snapshot() = checkNotNull(reader.getSnapshot(1))
                 val initial = json(snapshot())
                 assertEquals("1", initial.text("schemaVersion"))
-                assertEquals(1, initial.getValue("issues").jsonArray.size)
+                assertEquals(1, initial.getValue("issues").fixtureIssues("packageName").size)
                 assertNull(Device.fixturePid("alpha"))
                 val extras = Bundle().apply { putBinder("remote", reader.asBinder()) }
                 assertTrue(Device.control("alpha", "readDiagnostics", extras = extras).getBoolean("denied"))
                 assertOk(app.sdk.health("fixture.alpha").await())
                 assertTrue(snapshot().contains("healthCheckedAt"))
                 assertOk(app.call("alpha", "echo", """{"secret":"private-message"}"""))
-                assertFalse(snapshot().contains("private-message"))
+                assertFalse((snapshot() + reader.getLog(0)).contains("private-message"))
                 TestGuest().use { guest ->
                     assertTrue(snapshot().contains("test-vm"))
                     val millis = InstrumentationRegistry.getArguments().getString("consoleCallMillis")?.toLong() ?: 1500L

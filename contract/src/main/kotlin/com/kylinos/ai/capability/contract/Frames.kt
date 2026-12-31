@@ -14,6 +14,7 @@ import kotlinx.serialization.json.put
  * Framing for stream transports: a big-endian uint32 length followed by a UTF-8 JSON object
  * {"type": ..., "body": {...}}. See contract/wire/README.md.
  */
+@InternalCapabilityApi
 object Frames {
     const val MAX_FRAME_BYTES = ContractLimits.MAX_MESSAGE_BYTES + 4 * 1024
 
@@ -57,11 +58,14 @@ object Frames {
     }
 }
 
+@InternalCapabilityApi
 data class Frame(val type: String, val body: JsonObject)
 
 /** Broken framing cannot be resynchronised, so the stream must be closed. */
+@InternalCapabilityApi
 class FrameException(message: String) : IOException(message)
 
+@InternalCapabilityApi
 class FrameReader(input: InputStream) {
     private val input = DataInputStream(input)
 
