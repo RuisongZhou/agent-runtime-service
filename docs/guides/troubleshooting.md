@@ -1,6 +1,6 @@
 # 排查问题
 
-开发 Service 时接入失败，先查[安装和试调](develop-service.md#安装和试调)里的表。Freehands 的问题见[它的说明](freehands.md#排查问题)。
+开发 Service 时接入失败，先查[安装和试调](develop-service.md#安装和试调)里的表。Freehands 的问题见[它的说明](https://github.com/RuisongZhou/Freehands/blob/main/docs/runtime.md#常见问题)。
 
 其他情况先看 Runtime 的诊断信息，其中列出了已发现的 Service、被拒绝的 Service 及原因，以及最近的事件：
 
