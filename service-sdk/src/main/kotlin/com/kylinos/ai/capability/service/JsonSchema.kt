@@ -17,7 +17,7 @@ class JsonSchema(private val root: JsonObject) {
     /** Description of the first violation, or null. Names fields but never repeats their values. */
     fun firstProblem(value: JsonElement): String? = check(root, value, "$", 0)
 
-    private fun check(schema: JsonElement?, value: JsonElement, path: String, depth: Int): String? {
+    private fun check(schema: JsonElement, value: JsonElement, path: String, depth: Int): String? {
         if (depth > MAX_DEPTH) return "$path is nested too deeply"
         if (schema is JsonPrimitive) return if (schema.booleanOrNull == false) "$path is not allowed" else null
         if (schema !is JsonObject) return null
