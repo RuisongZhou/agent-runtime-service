@@ -180,7 +180,10 @@ object ProtoFrames {
             when (type) {
                 VARINT -> varint()
                 FIXED64 -> advance(8)
-                BYTES -> advance(length())
+                BYTES -> {
+                    val size = length()
+                    at += size
+                }
                 FIXED32 -> advance(4)
                 else -> malformed()
             }

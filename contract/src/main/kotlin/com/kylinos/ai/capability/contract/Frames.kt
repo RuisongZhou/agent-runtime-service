@@ -126,15 +126,15 @@ class FrameReader(input: InputStream) {
         // A stream can carry many callers. One bad message must not end it for the others.
         return try {
             if (ProtoFrames.isProto(bytes)) ProtoFrames.decode(bytes, length)
-            else fromJson(if (large) bytes.copyOf(length) else bytes) ?: MALFORMED
+            else fromJson(if (large) bytes.copyOf(length) else bytes)
         } catch (e: MalformedJsonException) {
             MALFORMED
         }
     }
 
-    private fun fromJson(bytes: ByteArray): Frame? {
+    private fun fromJson(bytes: ByteArray): Frame {
         val json = BoundedJson.parseObject(bytes, Frames.MAX_FRAME_BYTES, ContractLimits.MAX_ENVELOPE_DEPTH + 1)
-        return Frame(json.string("type") ?: return null, json["body"] as? JsonObject ?: return null)
+        return Frame(json.string("type") ?: return MALFORMED, json["body"] as? JsonObject ?: return MALFORMED)
     }
 
     private companion object {
