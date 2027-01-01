@@ -154,23 +154,19 @@ abstract class CapabilityService : Service() {
             } catch (e: MalformedJsonException) {
                 null
             }
-            val problem = when {
-                capability == null -> ErrorCodes.CAPABILITY_UNAVAILABLE to "the capability is not provided"
-                payload == null -> ErrorCodes.INVALID_REQUEST to "the payload is not JSON"
-                capability.retryPolicy == RetryPolicy.SAFE && request.idempotencyKey == null ->
-                    ErrorCodes.INVALID_REQUEST to "idempotencyKey is required"
-                else -> (JsonSchema(capability.inputSchema).firstProblem(payload)
-                    ?: CallFiles.problem(capability.inputSchema, payload, request.files.orEmpty().map { it.name }.toSet()))
-                    ?.let { ErrorCodes.INVALID_REQUEST to it }
+            if (capability == null) return reject(request, callback, ErrorCodes.CAPABILITY_UNAVAILABLE, "the capability is not provided")
+            if (payload == null) return reject(request, callback, ErrorCodes.INVALID_REQUEST, "the payload is not JSON")
+            if (capability.retryPolicy == RetryPolicy.SAFE && request.idempotencyKey == null) {
+                return reject(request, callback, ErrorCodes.INVALID_REQUEST, "idempotencyKey is required")
             }
-            if (problem != null) {
-                reject(request, callback, problem.first, problem.second)
-                return
-            }
+            val problem = JsonSchema(capability.inputSchema).firstProblem(payload)
+                ?: CallFiles.problem(capability.inputSchema, payload, request.files.orEmpty().map { it.name }.toSet())
+            if (problem != null) return reject(request, callback, ErrorCodes.INVALID_REQUEST, problem)
+
             val lease = request.holdId?.let {
-                state.holds.open(it, capability!!.exclusiveResource ?: ContractNames.RESOURCE_SYSTEM_UI, request.callerId, request.sessionId.orEmpty())
+                state.holds.open(it, capability.exclusiveResource ?: ContractNames.RESOURCE_SYSTEM_UI, request.callerId, request.sessionId.orEmpty())
             }
-            val call = CapabilityCall(request, callback, capability!!, payload!!, lease, state.work, ::getCacheDir) { state.calls.remove(it.invocationId, it) }
+            val call = CapabilityCall(request, callback, capability, payload, lease, state.work, ::getCacheDir) { state.calls.remove(it.invocationId, it) }
             state.calls[call.invocationId] = call
             try {
                 state.workers.execute { run(call) }
