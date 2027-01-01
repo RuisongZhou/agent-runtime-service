@@ -16,8 +16,8 @@ internal data class ServiceChoice(
     val id: String,
     val name: String,
     val description: String?,
-    val packageName: String? = null,
-    val certificate: String? = null,
+    val packageName: String,
+    val certificate: String,
 )
 
 /** The Runtime reports it for a virtual machine, which has no UID on the host. */
@@ -42,12 +42,12 @@ internal data class AgentAccess(
     /** A revocation is in effect, but would not survive a restart yet. Null when the Runtime does not tell. */
     val unsaved: Boolean?,
     private val names: Map<String, String>,
-    val revoked: List<RevokedAgent>? = null,
+    val serviceRevision: String,
+    val revoked: List<RevokedAgent> = emptyList(),
     val supportsTrust: Boolean = false,
     val trusted: Map<String, AppChoice> = emptyMap(),
     val paired: Map<String, AppChoice> = emptyMap(),
     val unverified: Set<String> = emptySet(),
-    val serviceRevision: String? = null,
     val serviceError: String? = null,
     val serviceApps: List<ServiceApp> = emptyList(),
     val appRequests: List<AppRequest> = emptyList(),
@@ -76,12 +76,11 @@ internal data class AgentAccess(
     fun serviceName(id: String): String {
         val service = services.find { it.id == id }
         if (service == null) {
-            if (serviceRevision == null) return "$id（未安装）"
             val disabled = serviceApps.filter { it.state == ServiceApp.State.DISABLED }.flatMap { it.services }
                 .singleOrNull { it.id == id && !it.occupied }
             return if (disabled == null) "$id（暂不可用）" else "${disabled.name}（已停用）"
         }
-        return if (service.packageName != null && services.any { it.id != id && it.name == service.name }) {
+        return if (services.any { it.id != id && it.name == service.name }) {
             "${service.name}（${service.packageName}）"
         } else service.name
     }
@@ -107,8 +106,8 @@ internal data class AgentAccess(
         val missing = held.filter { id -> services.none { it.id == id } }.map { Choice(it, serviceName(it), "保留勾选可在服务恢复后继续使用。") }
         val available = services.map { service ->
             val detail = listOfNotNull(service.packageName, service.description,
-                service.certificate?.let { "签名证书 SHA-256  " + it.uppercase().chunked(8).joinToString(" ") }).joinToString("\n")
-            Choice(service.id, service.name, detail.ifBlank { service.id })
+                "签名证书 SHA-256  " + service.certificate.uppercase().chunked(8).joinToString(" ")).joinToString("\n")
+            Choice(service.id, service.name, detail)
         }
         return (available + missing).sortedBy { it.id }
     }
@@ -119,9 +118,9 @@ internal data class AgentAccess(
     /** Whether the user can still decide, and about the same request as when the dialog was opened. */
     fun accepts(decision: Decision) = decision.revision == serviceRevision && when (decision.kind) {
         Decision.Kind.SERVICE_ALLOW, Decision.Kind.SERVICE_DISABLE, Decision.Kind.SERVICE_ENABLE, Decision.Kind.SERVICE_REMOVE ->
-            serviceRevision != null && decision.kind in provider(decision)?.actions.orEmpty()
+            decision.kind in provider(decision)?.actions.orEmpty()
         Decision.Kind.TRUST -> enabled && supportsTrust && decision.app?.packageName == decision.id && trusted.values.none { it.packageName == decision.id }
-        Decision.Kind.RESTORE -> supportsTrust && decision.id in trusted && revoked.orEmpty().any { it.id == decision.id }
+        Decision.Kind.RESTORE -> supportsTrust && decision.id in trusted && revoked.any { it.id == decision.id }
         Decision.Kind.REMOVE -> supportsTrust && decision.id in trusted
         Decision.Kind.ALLOW -> enabled && requests.any { it.id == decision.id && it.code == decision.code }
         Decision.Kind.CHANGE -> enabled && agents.any { it.id == decision.id }
@@ -143,7 +142,7 @@ internal data class Decision(
     val code: String = "",
     val selected: Set<String> = emptySet(),
     val app: AppChoice? = null,
-    val revision: String? = null,
+    val revision: String?,
 ) {
     enum class Kind(val confirm: String, val serviceAction: String? = null) {
         ALLOW("允许"), CHANGE("保存"), REVOKE("撤销接入"), TRUST("设为受信"), REMOVE("移出名单"), RESTORE("恢复接入"),
@@ -169,7 +168,7 @@ internal data class Decision(
     }.toString()
 
     fun isReady(access: AgentAccess?) = access?.accepts(this) == true && (!selectsServices || selected.isNotEmpty()) &&
-        (revision == null || selected.isEmpty() || access.offered(this).map { it.id }.containsAll(selected))
+        (selected.isEmpty() || access.offered(this).map { it.id }.containsAll(selected))
 }
 
 internal fun decodeDecision(text: String): Decision? = runCatching {
@@ -182,23 +181,21 @@ private fun JsonObject.appChoice(field: String = "packageName") = value(field)?.
 
 internal fun parseAccess(text: String?): AgentAccess? = runCatching {
     val json = Json.parseToJsonElement(text ?: return null) as JsonObject
-    val schema = json.number("schemaVersion")
-    require(schema == 1L || schema == 2L || schema == 3L)
-    val managesServices = schema == 3L
+    if (json["schemaVersion"] != JsonPrimitive(ContractNames.AGENT_ACCESS_SCHEMA)) return null
     fun rows(key: String) = (json.getValue(key) as JsonArray).map { it as JsonObject }
     fun JsonObject.id() = value("id")!!
     fun JsonObject.uid() = number("uid")!!.toInt()
     fun JsonObject.serviceIds() = (getValue("services") as JsonArray).map { (it as JsonPrimitive).content }
     val agents = rows("agents")
-    val revoked = json["revoked"]?.let { rows("revoked") }
-    val records = agents + revoked.orEmpty()
+    val revoked = json["revoked"]?.let { rows("revoked") }.orEmpty()
+    val records = agents + revoked
     fun owners(field: String) = records.mapNotNull { agent -> agent.appChoice(field)?.let { agent.id() to it } }.toMap()
-    val supportsTrust = schema >= 2L && json.value("supportsTrust") == "true"
+    val supportsTrust = json.value("supportsTrust") == "true"
     AgentAccess(
         supportsTrust = supportsTrust,
-        serviceRevision = if (managesServices) json.requiredText("serviceRevision") else null,
-        serviceError = if (managesServices) json.value("serviceError") else null,
-        serviceApps = if (managesServices) rows("serviceApps").map { it.serviceApp() } else emptyList(),
+        serviceRevision = json.requiredText("serviceRevision"),
+        serviceError = json.value("serviceError"),
+        serviceApps = rows("serviceApps").map { it.serviceApp() },
         appRequests = json["appRequests"]?.let {
             rows("appRequests").map { request -> AppRequest(request.id(), requireNotNull(request.appChoice())) }
         }.orEmpty(),
@@ -208,13 +205,13 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
         enabled = json.value("enabled") == "true",
         services = rows("services").map {
             ServiceChoice(it.id(), it.value("name")?.displayText()?.ifBlank { null } ?: it.id(), it.value("description")?.displayText(),
-                if (managesServices) it.requiredText("packageName") else null, if (managesServices) it.requiredText("certificate") else null)
+                it.requiredText("packageName"), it.requiredText("certificate"))
         },
         requests = rows("requests").map { AgentRequest(it.id(), it.uid(), it.value("code")!!) },
         agents = agents.map { agent ->
             AllowedAgent(agent.id(), agent.uid(), agent.number("streams")!!.toInt(), agent.serviceIds())
         },
-        revoked = revoked?.map { agent -> RevokedAgent(agent.id(), agent.uid(), agent.serviceIds()) },
+        revoked = revoked.map { agent -> RevokedAgent(agent.id(), agent.uid(), agent.serviceIds()) },
         unsaved = json.value("unsaved")?.toBooleanStrictOrNull(),
         names = (json.getValue("names") as JsonObject).mapValues { (it.value as JsonPrimitive).content },
     )

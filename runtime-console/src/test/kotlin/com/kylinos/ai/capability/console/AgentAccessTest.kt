@@ -9,8 +9,9 @@ import org.junit.Test
 
 class AgentAccessTest {
     private fun access(requests: String = "", agents: String = "", names: String = "") = parseAccess("""{
-        "schemaVersion":1,"enabled":true,"extra":7,
-        "services":[{"id":"memory","name":"记忆","description":"保存和查找"},{"id":"screen","name":"屏幕"}],
+        "schemaVersion":3,"serviceRevision":"r","serviceApps":[],"enabled":true,"extra":7,
+        "services":[{"id":"memory","name":"记忆","description":"保存和查找","packageName":"example.memory","certificate":"aa"},
+            {"id":"screen","name":"屏幕","packageName":"example.screen","certificate":"bb"}],
         "requests":[$requests],"agents":[$agents],"names":{$names}
     }""")!!
 
@@ -18,9 +19,9 @@ class AgentAccessTest {
     private val agent = """{"id":"agent:bb-2222","name":"DSH GO","uid":10127,"streams":1,"services":["memory","gone"]}"""
 
     @Test
-    fun trustNeedsANewRuntimeAndAnExplicitSelectionAndKeepsTheCertificate() {
+    fun trustNeedsSupportAndAnExplicitSelectionAndKeepsTheCertificate() {
         val app = AppChoice("example.agent", 10123, "ab".repeat(32), "Example")
-        val decision = Decision(Decision.Kind.TRUST, app.packageName, app = app)
+        val decision = Decision(Decision.Kind.TRUST, app.packageName, app = app, revision = "r")
         assertFalse(access().accepts(decision))
         val current = access().copy(supportsTrust = true)
         assertFalse(decision.isReady(current))
@@ -29,13 +30,13 @@ class AgentAccessTest {
         assertEquals(selected, OpenDecision.decode(OpenDecision(selected).encode())!!.decision)
         val listed = current.copy(trusted = mapOf("agent:1" to app))
         assertFalse(selected.isReady(listed))
-        assertTrue(Decision(Decision.Kind.REMOVE, "agent:1").isReady(listed))
+        assertTrue(Decision(Decision.Kind.REMOVE, "agent:1", revision = listed.serviceRevision).isReady(listed))
     }
 
     @Test
-    fun versionTwoShowsRevokedAppsAndPinsRestorationToTheirRecord() {
+    fun revokedAppsCanOnlyBeRestoredWithTheirRecord() {
         val state = parseAccess("""{
-            "schemaVersion":2,"supportsTrust":true,"enabled":true,"services":[],"requests":[],"names":{},
+            "schemaVersion":3,"serviceRevision":"r","serviceApps":[],"supportsTrust":true,"enabled":true,"services":[],"requests":[],"names":{},
             "agents":[{"id":"agent:pair","uid":10124,"streams":0,"trusted":false,"name":"other","pairedPackageName":"example.pair","certificate":"ff","services":["memory"]}],
             "revoked":[{"id":"agent:test","uid":10123,"name":"example.app","packageName":"example.app","certificate":"aabb","services":["memory"]}]
         }""")!!
@@ -43,7 +44,7 @@ class AgentAccessTest {
         assertFalse("agent:pair" in state.trusted)
         val app = state.trusted.getValue("agent:test")
         assertEquals("AABB", app.fingerprint)
-        val restore = Decision(Decision.Kind.RESTORE, "agent:test", app = app)
+        val restore = Decision(Decision.Kind.RESTORE, "agent:test", app = app, revision = state.serviceRevision)
         assertTrue(restore.isReady(state))
         assertFalse(restore.isReady(state.copy(revoked = emptyList())))
         assertFalse(restore.isReady(access()))
@@ -71,16 +72,16 @@ class AgentAccessTest {
         assertTrue(listed.isReplacement(request))
         assertFalse(state().isReplacement(request))
         assertFalse(decision.toggle("memory", true).isReady(listed))
-        assertTrue("an earlier Runtime does not report them", access().appRequests.isEmpty())
+        assertTrue(access().appRequests.isEmpty())
     }
 
     @Test
     fun readsRequestsAndAgentsAndRejectsWhatItDoesNotUnderstand() {
         val state = access(request, agent, """"agent:aa-1111":"DSH GO"""")
         assertEquals(AgentRequest("agent:aa-1111", 10127, "012345"), state.requests.single())
-        assertEquals(listOf("记忆", "gone（未安装）"), state.agents.single().services.map(state::serviceName))
+        assertEquals(listOf("记忆", "gone（暂不可用）"), state.agents.single().services.map(state::serviceName))
         assertEquals("012 345", readableCode(state.requests.single().code))
-        for (text in listOf(null, "", "{}", """{"schemaVersion":2}""", """{"schemaVersion":1,"services":[]}""")) assertNull(parseAccess(text))
+        for (text in listOf(null, "", "{}", """{"schemaVersion":3}""", """{"schemaVersion":3,"services":[]}""")) assertNull(parseAccess(text))
     }
 
     @Test
@@ -107,21 +108,23 @@ class AgentAccessTest {
     }
 
     @Test
-    fun onlyANewerRuntimeCanOfferRestoration() {
-        assertNull(access().revoked)
+    fun revokedAgentsKeepTheirNamesAndServicesButCannotBeEdited() {
+        assertTrue(access().revoked.isEmpty())
         val state = parseAccess("""{
-            "schemaVersion":1,"enabled":true,"services":[],"requests":[],"agents":[],"names":{"agent:abc":"Test"},
+            "schemaVersion":3,"serviceRevision":"r","serviceApps":[],"enabled":true,"services":[],"requests":[],"agents":[],"names":{"agent:abc":"Test"},
             "revoked":[{"id":"agent:abc","uid":42,"services":["memory","gone"]}]
         }""")!!
-        assertEquals(RevokedAgent("agent:abc", 42, listOf("memory", "gone")), state.revoked!!.single())
+        assertEquals(RevokedAgent("agent:abc", 42, listOf("memory", "gone")), state.revoked.single())
         assertEquals("Test", state.label("agent:abc"))
-        assertFalse(state.accepts(Decision(Decision.Kind.CHANGE, "agent:abc")))
+        assertFalse(state.accepts(Decision(Decision.Kind.CHANGE, "agent:abc", revision = state.serviceRevision)))
     }
 
     @Test
-    fun anUnsavedRevocationIsReportedByNewerRuntimesOnly() {
+    fun aMissingStorageStatusDoesNotMeanTheRevocationWasSaved() {
         assertNull(access().unsaved)
-        fun reported(value: Boolean) = parseAccess("""{"schemaVersion":1,"enabled":true,"unsaved":$value,"services":[],"requests":[],"agents":[],"names":{}}""")!!.unsaved
+        fun reported(value: Boolean) = parseAccess("""{
+            "schemaVersion":3,"serviceRevision":"r","serviceApps":[],"enabled":true,"unsaved":$value,"services":[],"requests":[],"agents":[],"names":{}
+        }""")!!.unsaved
         assertEquals(true, reported(true))
         assertEquals(false, reported(false))
     }
@@ -149,19 +152,19 @@ class AgentAccessTest {
     @Test
     fun nothingIsSelectedAtFirstAndAtLeastOneServiceIsNeeded() {
         val state = access(request, agent)
-        var decision = Decision(Decision.Kind.ALLOW, "agent:aa-1111", "012345")
+        var decision = Decision(Decision.Kind.ALLOW, "agent:aa-1111", "012345", revision = state.serviceRevision)
         assertFalse(decision.isReady(state))
         decision = decision.toggle("memory", true)
         assertTrue(decision.isReady(state))
         assertFalse("not while the Runtime is away", decision.isReady(null))
         assertFalse(decision.toggle("memory", false).isReady(state))
-        assertTrue(Decision(Decision.Kind.REVOKE, "agent:bb-2222").isReady(state))
-        assertFalse(Decision(Decision.Kind.CHANGE, "agent:bb-2222").isReady(state))
+        assertTrue(Decision(Decision.Kind.REVOKE, "agent:bb-2222", revision = state.serviceRevision).isReady(state))
+        assertFalse(Decision(Decision.Kind.CHANGE, "agent:bb-2222", revision = state.serviceRevision).isReady(state))
     }
 
     @Test
     fun anOpenDialogDoesNotMoveOnToAnotherRequest() {
-        val open = Decision(Decision.Kind.ALLOW, "agent:aa-1111", "012345", setOf("memory"))
+        val open = Decision(Decision.Kind.ALLOW, "agent:aa-1111", "012345", setOf("memory"), revision = "r")
         assertTrue(open.isReady(access(request)))
         assertFalse("expired", open.isReady(access()))
         assertFalse("another code", open.isReady(access(request.replace("012345", "999999"))))

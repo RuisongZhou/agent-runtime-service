@@ -344,9 +344,8 @@ class ConsoleActivity : Activity() {
     }
 
     private fun renderProviders(access: AgentAccess?) {
-        if (access?.serviceRevision == null) {
-            val message = if (access == null) agentAccess.message else "当前 Runtime 仅支持查看。请更新 Runtime 后再管理服务和智能体。"
-            return providers.update(listOf(Item(Row("", message, key = "unavailable"))))
+        if (access == null) {
+            return providers.update(listOf(Item(Row("", agentAccess.message, key = "unavailable"))))
         }
         val items = buildList {
             serviceWarning(access.serviceError)?.let { add(Item(Row(it, warning = true, key = "serviceError"))) }
@@ -364,7 +363,7 @@ class ConsoleActivity : Activity() {
     }
 
     private fun renderAgents(access: AgentAccess?) {
-        val revision = access?.serviceRevision?.takeIf { access.enabled }
+        val revision = access?.takeIf { it.enabled }?.serviceRevision
         val waiting = access?.requests.orEmpty().map { request ->
             val source = "配对码  ${readableCode(request.code)}    ·    ${source(request.uid)}"
             Item(Row("${access!!.label(request.id)}  申请接入", source, true, request.id + request.code), if (revision == null) emptyList() else listOf(Action("处理申请", true) {
@@ -427,7 +426,7 @@ class ConsoleActivity : Activity() {
         access.apps { choices ->
             addTrust.isEnabled = true
             val latest = agentAccess.access ?: return@apps
-            val revision = latest.serviceRevision ?: return@apps
+            val revision = latest.serviceRevision
             if (!access.ready || !latest.supportsPicker || isDestroyed || isFinishing) return@apps
             val listed = latest.trusted.values.map { it.packageName }.toSet()
             picker = pickApp(choices.filterNot { it.packageName in listed }) { app ->

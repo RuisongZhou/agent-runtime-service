@@ -4,7 +4,7 @@
 
 ## 安装和更新
 
-先装 Runtime，再安装它的 APK。两者可分别构建、签名和升级。调试版示例：
+先安装 Runtime，再安装配套的「Runtime 管理」。更新时也请一起更新这两个应用。调试版示例：
 
 ```sh
 ./gradlew :runtime-service:assembleDebug :runtime-console:assembleDebug
@@ -13,7 +13,9 @@ adb install -r runtime-console/build/outputs/apk/debug/runtime-console-debug.apk
 adb shell am start -n com.kylinos.ai.capability.console/.ConsoleActivity
 ```
 
-只更新界面时，单独构建并覆盖安装 `runtime-console` 即可。用 `-PconsoleVersionCode=9` 指定更高版本码，Runtime 的版本码可独立用 `-PruntimeVersionCode=19` 设置。更新界面会关闭旧窗口，重新打开即可查看进行中的调用。更新 Runtime 本身会结束旧进程，应先等调用完成。正式版用 `:runtime-console:assembleRelease` 构建，并按[权限与签名](deploy.md#权限与签名)的要求签名授权。
+更新 Runtime 会结束旧进程，请先等调用完成。构建时可用 `-PruntimeVersionCode=19` 和 `-PconsoleVersionCode=9` 分别提高两个应用的版本码。正式版管理应用用 `:runtime-console:assembleRelease` 构建，并按[权限与签名](deploy.md#权限与签名)的要求签名授权。
+
+如果接入管理快照的[版本](../reference/management-api.md#读取快照)不匹配，界面会显示“接入管理暂不可用”。请确认两个应用都已更新到配套版本。诊断状态和日志使用独立接口。
 
 ## 五个页面
 
