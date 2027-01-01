@@ -2,6 +2,7 @@ package com.kylinos.ai.capability.contract
 
 import java.io.ByteArrayInputStream
 import java.io.File
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -141,6 +142,37 @@ class ContractTest {
     }
 
     @Test
+    fun fileParametersAreMarkedWhereEveryoneLooksForThem() {
+        fun input(properties: String, more: String = "") = "capability/schemas/in.json" to """{"type":"object","properties":{$properties}$more}"""
+        val file = """{"type":"string","x-file":{"accept":[".docx","image/*"],"maxSize":100}}"""
+        val good = input(""""doc":$file,"all":{"type":"array","items":{"type":"string","x-file":{}}},"text":{"type":"string"},"x-file":{"type":"string"}""")
+        val schema = parse(descriptor(capability()), good, strict = true).capabilities.single().inputSchema
+        assertEquals(setOf("doc", "all"), FileRules.parameters(schema))
+        // A value that happens to look like the marker is none.
+        parse(descriptor(capability()), input(""""a":{"const":{"x-file":{}}}"""))
+
+        val wrongPlace = listOf(
+            input(""""a":{"type":"object","properties":{"b":$file}}"""), input(""""a":{"type":"object","x-file":{}}"""),
+            input(""""a":{"x-file":{}}"""), input(""""a":{"anyOf":[$file]}"""), input(""""a":{"type":"array","x-file":{},"items":{"type":"string"}}"""),
+            input(""""a":{"type":"string"}""", ""","x-file":{}"""), input(""""a":{"${'$'}ref":"#/${'$'}defs/f"}""", ""","${'$'}defs":{"f":$file}"""),
+        )
+        for (schema in wrongPlace) assertTrue(schema.second, rejected(descriptor(capability()), schema).contains("only allowed"))
+        val output = descriptor(capability(extra = ""","outputSchema":"schemas/in.json"""")).replace(""""inputSchema":"schemas/in.json"""", """"inputSchema":"schemas/none.json"""")
+        assertTrue(rejected(output, input(""""doc":$file"""), "capability/schemas/none.json" to this.schema).contains("only allowed"))
+        for (marker in listOf("true", """{"accept":[]}""", """{"accept":"docx"}""", """{"accept":["docx"]}""", """{"maxSize":0}""", """{"maxSize":"1"}""")) {
+            rejected(descriptor(capability()), input(""""a":{"type":"string","x-file":$marker}"""))
+        }
+    }
+
+    @Test
+    fun namesAndPathsOfFilesStaySingleComponents() {
+        for (name in listOf("a", "报告.docx", "a b", "..a", "x".repeat(255))) assertTrue(name, FileRules.isName(name))
+        for (name in listOf("", " ", ".", "..", "a/b", "a\u0000", "a\n", "报".repeat(86))) assertFalse(name, FileRules.isName(name))
+        assertTrue(FileRules.isPublicPath("Download/2026/a.pdf"))
+        for (path in listOf("a.pdf", "/Download/a.pdf", "Download/../a", "Download//a", "Download/")) assertFalse(path, FileRules.isPublicPath(path))
+    }
+
+    @Test
     fun oversizedAndDeeplyNestedInputIsRefusedBeforeParsing() {
         rejected(descriptor(capability()), "capability/schemas/in.json" to "{\"a\":\"${"x".repeat(ContractLimits.MAX_SCHEMA_BYTES)}\"}")
         assertThrows(MalformedJsonException::class.java) { BoundedJson.parse(("[".repeat(100_000)).toByteArray()) }
@@ -175,6 +207,26 @@ class ContractTest {
         assertThrows(FrameException::class.java) { FrameReader(ByteArrayInputStream(byteArrayOf(0x7F, 0, 0, 0))).next() }
         assertThrows(FrameException::class.java) { FrameReader(ByteArrayInputStream(byteArrayOf(0, 0, 0, 0))).next() }
         assertThrows(FrameException::class.java) { FrameReader(ByteArrayInputStream(bytes.copyOf(8))).next() }
+    }
+
+    @Test
+    fun aUsedBufferShowsNothingOfTheFrameBefore() {
+        val body = BoundedJson.parseObject("""{"requestId":"r","offset":0}""".toByteArray())
+        val type = Operation.WRITE_FILE.wire
+        val sizes = listOf(ContractLimits.MAX_FILE_CHUNK_BYTES, ContractLimits.MAX_FILE_CHUNK_BYTES / 2, 3, ContractLimits.MAX_FILE_CHUNK_BYTES - 1)
+        val parts = sizes.mapIndexed { index, size -> ByteArray(size) { (it + index).toByte() } }
+        val text = BoundedJson.parseObject("{\"a\":\"${"x".repeat(200_000)}\"}".toByteArray())
+        val stream = ByteArrayInputStream(
+            parts.map { Frames.encode(type, body, compact = true, it) }.reduce(ByteArray::plus) + Frames.encode("event", text),
+        )
+        val reader = FrameReader(stream)
+        val kept = reader.next()!!.part!!
+        for (part in parts.drop(1)) reader.next()!!.part!!.let {
+            assertArrayEquals(part, it.toByteArray())
+            it.release()
+        }
+        assertEquals(Frame("event", text), reader.next())
+        assertArrayEquals("a buffer in use is not given to anybody else", parts[0], kept.toByteArray())
     }
 
     @Test

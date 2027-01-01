@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the guest scenarios end to end: CLI or MCP, Guest Bridge, transport, RuntimeService, Service.
 
-The same scenarios run over four transports:
+The same scenarios run over several transports:
 
   tcp       Bridge on the Android side in a network namespace of its own, connected like a virtual machine under
             AVF: a network that exists only while the machine runs, and a user who allows the machine once.
@@ -9,6 +9,8 @@ The same scenarios run over four transports:
   loopback  Bridge on the Android side, vsock loopback. Same kernel, still no virtual machine.
   vm        Bridge in a Linux virtual machine with its own kernel, virtio-vsock to the Android host.
             QEMU emulates the CPU in software, because the emulator offers no KVM. This is not AVF.
+  avf       Bridge in a Linux virtual machine that an app already runs with AVF, connected over TCP. See CONTRIBUTING.md.
+            Only runs when it is asked for, with the CID of the machine.
 
 Needs a device with `adb root`, the test app and the fixtures that device_tests.py leaves behind and, for vm,
 network access on the device for the first run. Large downloads stay on the device. tcp refuses to run while a real
@@ -59,6 +61,15 @@ nsenter -t $! -n ip link set eth0 up
 # Android looks up routes in tables of its own, one of them for local networks.
 PLUG = f"ip link set {INTERFACE} up; ip route add 11.99.3.0/28 dev {INTERFACE} proto static scope link table local_network; true"
 PLUG_MACHINE = f"nsenter -t $(cat {WORK}/machine.pid) -n ip route replace default via {HOST} dev eth0"
+# AVF picks other addresses each time the device starts, unless its vendor has changed that.
+AVF_NETWORK = f"""
+if ip -4 addr | grep -q ' {HOST}/'; then exit; fi
+interface=$(ip -o link | grep -o 'avf_tap[^:]*' | head -1)
+ip addr add {HOST}/28 dev $interface && ip route add 11.99.3.0/28 dev $interface proto static scope link table $interface
+"""
+# Resets the connection with the next packet. The `ss` of Android 17 crashes when it is asked to do that.
+AVF_BREAK = f"INPUT -s {MACHINE} -p tcp --dport {PORT} -j REJECT --reject-with tcp-reset"
+AVF_MACHINE = f"ip -4 addr | grep -q ' {MACHINE}/' || ip addr add {MACHINE}/28 dev eth0; ip route replace default via {HOST} dev eth0"
 UNPLUG = f"ip link set {INTERFACE} down; ss -K dst {MACHINE}; nsenter -t $(cat {WORK}/machine.pid) -n -- ss -K dst {HOST}"
 
 
@@ -94,19 +105,26 @@ def expect(actual, expected, what=""):
 class Guest:
     """One way to run guest programs, with the Bridge between them and the host."""
 
-    def __init__(self, transport):
+    def __init__(self, transport, cid=CID):
         self.transport = transport
-        self.identity = {"tcp": "agent:[0-9a-f-]{36}", "unix": "guest:local-test", "loopback": "guest:cid-1", "vm": f"guest:cid-{CID}"}[transport]
-        self.endpoint = f"unix:{LOCAL}" if transport != "vm" else "unix:/run/agent-runtime/bridge.sock"
+        self.machine = transport in ("vm", "avf")
+        self.tcp = transport in ("tcp", "avf")
+        self.cid = cid
+        self.identity = "agent:[0-9a-f-]{36}" if self.tcp else {"unix": "guest:local-test", "loopback": "guest:cid-1", "vm": f"guest:cid-{CID}"}[transport]
+        self.endpoint = f"unix:{LOCAL}" if not self.machine else "unix:/run/agent-runtime/bridge.sock"
+        self.credential, self.log = ("/tmp/ars-credential", "/tmp/ars-bridge.log") if transport == "avf" else (CREDENTIAL, f"{WORK}/bridge.log")
 
     def connect_transport(self):
         if self.transport == "tcp":
             return shell(f"{PLUG}; {PLUG_MACHINE}")
+        if self.transport == "avf":
+            shell(f"while iptables -D {AVF_BREAK} 2>/dev/null; do :; done; {AVF_NETWORK}")
+            return self.inside(AVF_MACHINE, check=True)
         listen = f"unix:{GATEWAY} --guest local-test" if self.transport == "unix" else f"vsock:any:{PORT}"
         shell(f"nohup {BIN}/host-gateway --listen {listen} >{WORK}/gateway.log 2>&1 &")
 
     def break_transport(self):
-        shell(UNPLUG if self.transport == "tcp" else "pkill -9 host-gateway", check=False)
+        shell({"tcp": UNPLUG, "avf": f"iptables -I {AVF_BREAK}"}.get(self.transport, "pkill -9 host-gateway"), check=False)
 
     def start(self):
         self.stop()
@@ -115,15 +133,27 @@ class Guest:
             shell(NETWORK_UP)
         self.connect_transport()
         if self.transport == "vm":
+            # The Download directory of the first user. It is only mounted while it is needed, so that deleting the
+            # directory of these tests cannot delete it as well.
+            shell(f"mkdir -p {WORK}/shared && mount -o bind /data/media/0/Download {WORK}/shared")
+            # The sandbox and the file handles of virtiofsd need more than the chroot has.
+            shell(f"PATH=/usr/bin:/bin chroot {ALPINE} /usr/bin/virtiofsd --socket-path=/ars/shared.sock --shared-dir=/ars/shared "
+                  f"--sandbox=none --inode-file-handles=never </dev/null >{WORK}/shared.log 2>&1 &")
+            eventually("the directory can be shared", lambda: shell(f"ls {WORK}/shared.sock", check=False).startswith("/"))
             shell(f"PATH=/usr/bin:/bin chroot {ALPINE} /usr/bin/qemu-system-aarch64 -M virt -cpu cortex-a72 -accel tcg,thread=multi "
+                  f"-object memory-backend-memfd,id=memory,size=256M,share=on -numa node,memdev=memory "
+                  f"-chardev socket,id=shared,path=/ars/shared.sock -device vhost-user-fs-pci,chardev=shared,tag=Download "
                   f"-smp 2 -m 256 -nographic -no-reboot -kernel /boot/vmlinuz-virt -initrd /ars/guest.cpio.gz "
                   f"-append 'console=ttyAMA0 quiet panic=1' -device vhost-vsock-pci,guest-cid={CID} </dev/null >{WORK}/vm.log 2>&1 &")
+        elif self.transport == "avf":
+            self.inside(f"nohup guest-bridge --connect tcp:gateway:{PORT} --credential {self.credential} "
+                        f"--name test-machine --listen {self.endpoint} >{self.log} 2>&1 &", check=True)
         else:
-            connect = {"tcp": f"tcp:gateway:{PORT} --credential {CREDENTIAL} --name test-machine", "unix": f"unix:{GATEWAY}",
+            connect = {"tcp": f"tcp:gateway:{PORT} --credential {self.credential} --name test-machine", "unix": f"unix:{GATEWAY}",
                        "loopback": f"vsock:1:{PORT}"}[self.transport]
             place = f"nsenter -t $(cat {WORK}/machine.pid) -n -- " if self.transport == "tcp" else ""
-            shell(f"nohup {place}{BIN}/guest-bridge --connect {connect} --listen unix:{LOCAL} >{WORK}/bridge.log 2>&1 &")
-        if self.transport == "tcp":
+            shell(f"nohup {place}{BIN}/guest-bridge --connect {connect} --listen unix:{LOCAL} >{self.log} 2>&1 &")
+        if self.tcp:
             self.pair()
         eventually("the Bridge serves clients", lambda: self.cli("info")[0] == 0, 60)
 
@@ -131,7 +161,9 @@ class Guest:
         """The user compares the code and allows the machine, unless that has happened before."""
         def asked():
             result = subprocess.run(self.command("runtime-cli", "info"), text=True, capture_output=True)
-            return "allowed" if result.returncode == 0 else re.search(r"pairing code (\d+)", result.stderr)
+            # guest-testkit does not pass on what runtime-cli says about it.
+            told = self.inside(f"tail -1 {self.log}") if self.machine else result.stderr
+            return "allowed" if result.returncode == 0 else re.search(r"pairing code (\d+)", told)
 
         if (answer := eventually("the machine asks for access", asked)) != "allowed":
             output = shell(f"am instrument -w -r -e class {TEST_APP}.MachineAccess -e machineCode {answer[1]} "
@@ -140,16 +172,27 @@ class Guest:
                 raise RuntimeError(f"cannot allow the machine: {output[-2000:]}")
 
     def stop(self):
-        shell("pkill -9 guest-bridge; pkill -9 qemu-system; pkill -9 host-gateway", check=False)
+        shell(f"pkill -9 guest-bridge; pkill -9 qemu-system; pkill -9 host-gateway; pkill -9 virtiofsd; rm -f {WORK}/shared.sock; "
+              f"while umount {WORK}/shared 2>/dev/null; do :; done", check=False)
         if self.transport == "tcp":
             shell(NETWORK_DOWN, check=False)
+        if self.transport == "avf":
+            self.inside("pkill -9 guest-bridge")
+
+    def inside(self, script, check=False):
+        """Runs a script where the Bridge runs."""
+        return host(*self.command("sh", "-c", script), check=check) if self.machine else shell(script, check=check)
 
     def command(self, *words):
         """The adb command line that runs a program inside the guest."""
         program = " ".join(quote(w) for w in words)
-        if self.transport == "vm":
-            return ["adb", "shell", f"{BIN}/guest-testkit run vsock:{CID}:{COMMAND_PORT} {program}"]
+        if self.machine:
+            return ["adb", "shell", f"{BIN}/guest-testkit run vsock:{self.cid}:{COMMAND_PORT} {program}"]
         return ["adb", "shell", f"RUNTIME_ENDPOINT={self.endpoint} {BIN}/{program}"]
+
+    def digest(self, path):
+        """What the Agent finds under a path that it was given."""
+        return self.inside(f"sha256sum {quote(path)}").split(" ")[0]
 
     def cli(self, *arguments):
         """Returns the exit code and the printed JSON objects."""
@@ -206,8 +249,8 @@ class Mcp:
             raise AssertionError(message["error"])
         return message["result"]
 
-    def request(self, method, params):
-        return self.result(self.begin(method, params))
+    def request(self, method, params, seconds=30):
+        return self.result(self.begin(method, params), seconds)
 
     def tools(self):
         return {tool["name"]: tool for tool in self.request("tools/list", {})["tools"]}
@@ -334,6 +377,50 @@ def mcp_cancel_progress_and_keys(guest):
         mcp.close()
 
 
+def files_through_mcp(guest):
+    """An Agent gets files and hands them over, by paths on its own system."""
+    options = [] if guest.machine else ["--files", f"{WORK}/files"]
+    mcp = Mcp(guest, *options)
+
+    def call(tool, arguments):
+        return mcp.request("tools/call", {"name": f"fixture_alpha__{tool}", "arguments": arguments}, 60)["structuredContent"]
+
+    try:
+        accepted = mcp.tools()["fixture_alpha__file_put"]["inputSchema"]["properties"]["doc"]
+        expect(("x-file" in accepted, "Accepted: .bin, .txt." in accepted["description"]), (False, True))
+        for size in (0, 1, 262_144, 262_145, 64 * 1024 * 1024):
+            started = time.monotonic()
+            answer = call("file_get", {"bytes": size, "name": "报告 1.bin"})
+            [file] = answer["files"]
+            path, digest = file.get("path"), answer["result"]["data"]["sha256"]
+            expect((file["name"], file["size"], file["original"]), ("报告 1.bin", size, False), file)
+            received = time.monotonic()
+            expect(guest.digest(path), digest, f"{size} bytes received")
+            sending = time.monotonic()
+            sent = call("file_put", {"doc": path, "more": [path]})["result"]["data"]
+            expect([(f["name"], f["size"], f["sha256"]) for f in sent["doc"] + sent["more"]],
+                   [("报告 1.bin", size, digest), ("报告 1-2.bin", size, digest)], f"{size} bytes sent")
+            print(f"         {size} bytes: received in {received - started:.2f} s, sent twice in {time.monotonic() - sending:.2f} s")
+
+        refused = call("file_put", {"doc": path.replace(".bin", ".pdf")})
+        expect((refused["error"]["code"], refused["error"]["execution"]), ("INVALID_REQUEST", "not_started"))
+        # Another name each time, because the media database of Android remembers files that root deleted.
+        name = f"ars-{time.time_ns()}.bin"
+        shared = call("file_get", {"bytes": 1000, "name": name, "public": True})
+        expect(shared["files"][0]["original"], guest.transport == "vm")
+        if guest.transport == "vm":
+            expect(shared["files"][0]["path"], f"/mnt/shared files/{name}")
+        expect(guest.digest(shared["files"][0]["path"]), shared["result"]["data"]["sha256"])
+    finally:
+        mcp.close()
+    kept = not guest.machine
+    eventually("copies end with the session, unless the user chose their place", lambda: (guest.digest(path) == digest) == kept)
+    if guest.transport == "vm":
+        expect(guest.digest(f"/mnt/shared files/{name}"), shared["result"]["data"]["sha256"], "the original stays")
+    shell(f"rm -rf {WORK}/files")
+    shell(f"rm /sdcard/Download/{name}")
+
+
 def transport_loss(guest):
     """A broken transport leaves sent calls unknown. The Bridge reconnects and repeats nothing."""
     before = invocations("alpha")
@@ -368,15 +455,15 @@ def runtime_restart(guest):
 
 def machine_sleeps(guest):
     """A machine that sleeps is offline. After it wakes up, it is served at once and its old calls are settled."""
-    if guest.transport != "tcp":
+    if not guest.tcp:
         return "needs heartbeats over TCP"
     running = guest.background("call", "fixture.alpha", "work", "1.0", '{"millis":60000,"steps":1}', "--timeout", "90000")
     eventually("the call is running", lambda: "calls=1" in runtime_dump())
-    shell("pkill -STOP guest-bridge")
+    guest.inside("pkill -STOP guest-bridge")
     slept = time.monotonic()
     eventually("the Runtime noticed", lambda: "connections=0 " in runtime_dump(), 30)
     expect(10 < time.monotonic() - slept < 20, True, f"offline after {time.monotonic() - slept:.1f} s")
-    shell("pkill -CONT guest-bridge")
+    guest.inside("pkill -CONT guest-bridge")
     woken = time.monotonic()
     answer = json.loads(running.stdout.readline())
     expect((answer["status"], answer["error"]["code"]), ("unknown", "CONNECTION_LOST"))
@@ -384,14 +471,14 @@ def machine_sleeps(guest):
     expect(time.monotonic() - woken < 5, True, f"served after {time.monotonic() - woken:.1f} s")
 
     old = runtime_dump().count("connections=1 ")
-    shell("pkill -STOP guest-bridge; sleep 6; pkill -CONT guest-bridge")
+    guest.inside("pkill -STOP guest-bridge; sleep 6; pkill -CONT guest-bridge")
     time.sleep(3)
     expect((old, runtime_dump().count("connections=1 ")), (1, 1), "a short nap does not end the connection")
 
 
 def stranger_on_the_port(guest):
     """A program that takes the port while the Runtime is away learns nothing and is not believed."""
-    if guest.transport != "tcp":
+    if not guest.tcp:
         return "needs a port that others can take"
     shell(f"am force-stop {RUNTIME}")
     lie = json.dumps({"type": "pairResult", "body": {"status": "allowed"}})
@@ -399,9 +486,9 @@ def stranger_on_the_port(guest):
           f"echo 'cat {WORK}/lie; cat >>{WORK}/heard' >{WORK}/stranger.sh; "
           f"nohup nc -s {HOST} -p {PORT} -L sh {WORK}/stranger.sh >/dev/null 2>&1 &")
     try:
-        eventually("the Bridge talked to it", lambda: "could not prove" in shell(f"tail -1 {WORK}/bridge.log"))
+        eventually("the Bridge talked to it", lambda: "could not prove" in guest.inside(f"tail -1 {guest.log}"))
         eventually("it heard something", lambda: shell(f"grep -ac identify {WORK}/heard", check=False) not in ("", "0"))
-        secret = shell(f"cat {CREDENTIAL}")
+        secret = guest.inside(f"cat {guest.credential}")
         expect((len(secret), shell(f"grep -ac {secret} {WORK}/heard", check=False)), (64, "0"), "the secret")
         expect(guest.cli("info")[0] == 0, False, "a local client is served")
     finally:
@@ -412,8 +499,10 @@ def stranger_on_the_port(guest):
 
 def guest_stops(guest):
     """The host only notices the disconnect, keeps holds and accepts the next machine."""
-    if guest.transport != "vm":
+    if not guest.machine:
         return "needs a virtual machine"
+    if guest.transport == "avf":
+        return "only the app that runs the machine can start it again"
     expect(guest.call("alpha", "session.open", {}, "--session", "A")[0], 0)
     shell("pkill -9 qemu-system")
     eventually("the Runtime noticed", lambda: "connections=0 " in runtime_dump())
@@ -426,7 +515,7 @@ def guest_stops(guest):
 
 
 SCENARIOS = [discover_and_call, stable_receipts, events_in_order, exclusive_between_agents, lost_receipt, mcp_tools_follow_the_catalog,
-             mcp_cancel_progress_and_keys, transport_loss, runtime_restart, machine_sleeps, stranger_on_the_port, guest_stops]
+             mcp_cancel_progress_and_keys, files_through_mcp, transport_loss, runtime_restart, machine_sleeps, stranger_on_the_port, guest_stops]
 
 
 def prepare(options):
@@ -452,7 +541,7 @@ def prepare(options):
 def reset(guest):
     guest.stop()
     # The Runtime forgets the machine below.
-    shell(f"rm -f {CREDENTIAL} {CREDENTIAL}.new")
+    guest.inside(f"rm -f {guest.credential} {guest.credential}.new")
     for name in ("alpha", "beta", "raw"):
         shell(f"pm uninstall com.example.fixture.{name}", check=False)
     shell(f"pm clear {RUNTIME}")
@@ -461,35 +550,40 @@ def reset(guest):
     time.sleep(1)
     install("alpha")
     install("beta")
+    eventually("both Services are known", lambda: ": 2 services" in runtime_dump())
     guest.start()
 
 
 def measure(guest):
     reset(guest)
-    report = {"machine": {"tcp": "none", "unix": "none", "loopback": "none", "vm": "QEMU TCG, 2 cores, 256 MiB"}[guest.transport]}
+    report = {"machine": {"vm": "QEMU TCG, 2 cores, 256 MiB", "avf": "AVF"}.get(guest.transport, "none")}
     report["warm"] = guest.bench("bench", "fixture.alpha", 1000, 1)
     report["warm16KiB"] = guest.bench("bench", "fixture.alpha", 300, 1, 16384)
     report["parallel8"] = guest.bench("bench", "fixture.alpha", 300, 8)
     report["parallel32"] = guest.bench("bench", "fixture.alpha", 100, 32)
     report["events"] = guest.bench("bench-events", "fixture.alpha", 1000)
+    report["files64MiB"] = guest.bench("bench-files", "fixture.alpha", 10, 64 * 1024 * 1024)
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--transport", action="append", choices=["tcp", "unix", "loopback", "vm"], help="may be repeated, default all")
+    parser.add_argument("--transport", action="append", choices=["tcp", "unix", "loopback", "vm", "avf"], help="may be repeated, default all but avf")
+    parser.add_argument("--cid", type=int, help="for avf: the machine, from /apex/com.android.virt/bin/vm list")
     parser.add_argument("--scenario", help="run only this scenario")
     parser.add_argument("--measure", action="store_true", help="measure latencies instead of running the scenarios")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--report", type=pathlib.Path)
     options = parser.parse_args()
+    if "avf" in (options.transport or []) and options.cid is None:
+        parser.error("avf needs --cid")
     options.transport = options.transport or ["tcp", "unix", "loopback", "vm"]
     options.report = options.report or ROOT / ("out/guest-performance.json" if options.measure else "out/guest-tests.json")
     prepare(options)
 
     results, measurements = [], {}
     for transport in options.transport:
-        guest = Guest(transport)
+        guest = Guest(transport, options.cid if transport == "avf" else CID)
         try:
             if options.measure:
                 measurements[transport] = measure(guest)

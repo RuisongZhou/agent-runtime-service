@@ -2,6 +2,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::content::Content;
+
 pub const PROTOCOL_VERSION: &str = "1";
 
 pub mod code {
@@ -10,6 +12,7 @@ pub mod code {
     pub const CONNECTION_LOST: &str = "CONNECTION_LOST";
     pub const DEADLINE_EXCEEDED: &str = "DEADLINE_EXCEEDED";
     pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
+    pub const FILE_UNAVAILABLE: &str = "FILE_UNAVAILABLE";
     pub const PERMISSION_DENIED: &str = "PERMISSION_DENIED";
     pub const RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
     /// The other side only speaks versions this one does not know yet.
@@ -72,10 +75,12 @@ pub enum Status {
 }
 
 /// A response that satisfies the contract. `body` is the complete envelope.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct Response {
     pub status: Status,
     pub body: Map<String, Value>,
+    /// The part of a file that came with the envelope.
+    pub part: Option<Content>,
 }
 
 impl Response {
@@ -101,7 +106,11 @@ impl Response {
         if status == Status::Accepted && !body.get("jobRef").is_some_and(Value::is_object) {
             return Err("accepted requires a jobRef".into());
         }
-        Ok(Self { status, body })
+        Ok(Self {
+            status,
+            body,
+            part: None,
+        })
     }
 
     /// Nothing was sent to a Service.
@@ -123,7 +132,11 @@ impl Response {
         let Value::Object(body) = json!({"requestId": request_id, "status": name, "error": error}) else {
             unreachable!()
         };
-        Self { status, body }
+        Self {
+            status,
+            body,
+            part: None,
+        }
     }
 
     pub fn error_code(&self) -> Option<&str> {

@@ -1,5 +1,6 @@
 package com.kylinos.ai.capability
 
+import android.os.ParcelFileDescriptor
 import com.kylinos.ai.capability.binding.BindOutcome
 import com.kylinos.ai.capability.binding.BindingState
 import com.kylinos.ai.capability.binding.BoundService
@@ -22,6 +23,7 @@ import com.kylinos.ai.capability.contract.Delivery
 import com.kylinos.ai.capability.contract.DescriptorCheck
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.ErrorCodes
+import com.kylinos.ai.capability.contract.FramePart
 import com.kylinos.ai.capability.contract.HealthStatus
 import com.kylinos.ai.capability.contract.Hello
 import com.kylinos.ai.capability.contract.InterfaceVersions
@@ -35,6 +37,10 @@ import com.kylinos.ai.capability.contract.sendOneway
 import com.kylinos.ai.capability.contract.toUtf8
 import com.kylinos.ai.capability.contract.wireValueOrNull
 import com.kylinos.ai.capability.event.EventHub
+import com.kylinos.ai.capability.file.FileStorage
+import com.kylinos.ai.capability.file.FileTable
+import com.kylinos.ai.capability.file.NamedFile
+import com.kylinos.ai.capability.file.closeAll
 import com.kylinos.ai.capability.observe.Telemetry
 import com.kylinos.ai.capability.policy.Caller
 import com.kylinos.ai.capability.policy.CallerPolicy
@@ -44,6 +50,7 @@ import com.kylinos.ai.capability.resource.HoldOwner
 import com.kylinos.ai.capability.resource.HoldReconciler
 import com.kylinos.ai.capability.resource.HoldRegistry
 import com.kylinos.ai.capability.resource.HoldStore
+import com.kylinos.ai.capability.spi.AttachedFile
 import com.kylinos.ai.capability.spi.IEventCredit
 import com.kylinos.ai.capability.spi.IRuntimeControlCallback
 import com.kylinos.ai.capability.spi.IRuntimeEventCallback
@@ -68,6 +75,7 @@ class RuntimePlatform(
     val scanner: PackageScanner,
     val binder: ServiceBinder,
     val holdStore: HoldStore,
+    val fileStorage: FileStorage,
     val buildId: String,
     /** UID of the process whose Binder call is being handled. */
     val callingUid: () -> Int,
@@ -102,8 +110,9 @@ class RuntimeCore(
         catalog.snapshot.entries[serviceId]?.let(::bindingOf)
     }
     private val events = EventHub(config, telemetry) { router.cancelSubscription(it) }
+    private val files = FileTable(config, threads, platform.fileStorage)
     private val router: CallRouter = CallRouter(
-        config, threads, telemetry, catalog, holds, reconciler, events, ::bindingOf, platform.callingUid,
+        config, threads, telemetry, catalog, holds, reconciler, events, files, ::bindingOf, platform.callingUid,
         { bound ->
             synchronized(bindings) { bindings[bound.entry.serviceId] }?.boundOrNull() === bound ||
                 draining.any { it.boundOrNull() === bound }
@@ -119,6 +128,7 @@ class RuntimeCore(
             holds.staleServices(config.holdStaleMillis).forEach(reconciler::checkRoutine)
             holds.servicesToCheck().forEach(reconciler::checkUncertain)
         }
+        threads.every(config.fileIdleMillis / 10) { files.closeIdle() }
         telemetry.event("runtime_started", "instance" to instanceId, "build" to platform.buildId)
     }
 
@@ -195,6 +205,7 @@ class RuntimeCore(
         threads.control.execute {
             router.onConnectionClosed(connection)
             events.closeConnection(connection)
+            files.closeConnection(connection)
         }
         // Lets go of requests that wait, or leaves that to their wake-up. One that starts to wait after this does so in its own run.
         if (connection.hasWaiting) tryHandleWaiting(connection)
@@ -210,6 +221,7 @@ class RuntimeCore(
             // In this order nothing slips through: calls start subscriptions, and subscriptions queue events.
             router.withhold(connection, withdrawn)
             events.closeServices(connection, withdrawn, ErrorCodes.PERMISSION_DENIED)
+            files.closeServices(connection, withdrawn)
             connection.channel.withhold(withdrawn)
             if (platform.policy.admits(connection.caller)) connection.channel.catalogChanged(catalog.snapshot.revision)
             else closeWhenIdle(connection)
@@ -230,19 +242,22 @@ class RuntimeCore(
 
     // Requests. These methods only hand over to a pool and are safe to call from Binder threads.
 
-    fun submit(connection: ClientConnection, operation: Operation, message: ByteArray) =
-        submit(connection, operation) { EnvelopeCodec.decodeRequest(operation, message) }
+    /** Takes over the descriptors of the [attached] files. */
+    fun submit(connection: ClientConnection, operation: Operation, message: ByteArray, attached: Array<out AttachedFile?>? = null) =
+        submit(connection, operation, files.receive(attached)) { EnvelopeCodec.decodeRequest(operation, message) }
 
-    fun submit(connection: ClientConnection, operation: Operation, message: JsonObject) =
-        submit(connection, operation) { EnvelopeCodec.decodeRequest(operation, message) }
+    /** [content] is the part of a file that came in the same frame. */
+    fun submit(connection: ClientConnection, operation: Operation, message: JsonObject, content: FramePart? = null) =
+        submit(connection, operation, emptyList()) { EnvelopeCodec.decodeRequest(operation, message, content) }
 
-    private fun submit(connection: ClientConnection, operation: Operation, decode: () -> RuntimeRequest) {
-        if (!connection.open) return
+    private fun submit(connection: ClientConnection, operation: Operation, attached: List<NamedFile>, decode: () -> RuntimeRequest) {
+        if (!connection.open) return attached.closeAll()
         // Before the request waits for anything, because the access may end and return in the meantime.
         val permit = catalog.permit(platform.policy.permit(connection.caller))
         // Nothing on the lane blocks, so a cancellation in the same order is quick as well.
         val limit = config.maxUnreadPerConnection + if (operation == Operation.CANCEL) config.maxControlPerConnection else 0
         if (connection.unread.incrementAndGet() > limit) {
+            attached.closeAll()
             return refuse(connection, decode, "too many unread requests")
         }
         try {
@@ -251,15 +266,19 @@ class RuntimeCore(
                 var waits = false
                 try {
                     decoded(connection, decode) { request ->
-                        connection.waiting.addLast { handle(connection, request, permit) }
+                        connection.waiting.addLast(ClientConnection.Waiting(attached) { handle(connection, request, permit, attached) })
                         waits = true
                     }
                 } finally {
-                    if (!waits) connection.unread.decrementAndGet()
+                    if (!waits) {
+                        connection.unread.decrementAndGet()
+                        attached.closeAll()
+                    }
                 }
                 handleWaiting(connection)
             }
         } catch (e: RejectedExecutionException) {
+            attached.closeAll()
             refuse(connection, decode, "too many requests at once")
         }
     }
@@ -298,13 +317,14 @@ class RuntimeCore(
                     return
                 }
                 connection.unread.addAndGet(-connection.waiting.size)
+                connection.waiting.forEach { it.files.closeAll() }
                 connection.waiting.clear()
                 break
             }
-            val handle = connection.waiting.removeFirst()
+            val next = connection.waiting.removeFirst()
             connection.unread.decrementAndGet()
             try {
-                handle()
+                next.handle()
             } catch (e: Exception) {
                 // The ones behind it have no other run.
                 telemetry.failure("task", e)
@@ -350,43 +370,54 @@ class RuntimeCore(
         action(request)
     }
 
-    private fun handle(connection: ClientConnection, request: RuntimeRequest, permit: Permit) {
+    private fun handle(connection: ClientConnection, request: RuntimeRequest, permit: Permit, attached: List<NamedFile>) {
         when (val body = request.body) {
-            is RequestBody.Call -> router.call(connection, request, body, permit)
+            is RequestBody.Call -> router.call(connection, request, body, permit, attached)
             is RequestBody.Discover -> control(connection, request) { reply, _ -> discover(connection.caller, request, permit, body, reply) }
             is RequestBody.GetHealth -> control(connection, request) { reply, wanted -> health(request, permit, body, wanted, reply) }
             is RequestBody.Cancel -> control(connection, request) { reply, _ -> cancel(connection, request, permit, body, reply) }
+            is RequestBody.ReadFile -> fileOperation(connection, request) { reply -> files.read(connection, request.requestId, body, reply) }
+            is RequestBody.WriteFile -> fileOperation(connection, request) { reply -> files.write(connection, request.requestId, body, reply) }
         }
     }
 
+    private fun control(connection: ClientConnection, request: RuntimeRequest, action: (reply: (RuntimeResponse) -> Unit, wanted: () -> Boolean) -> Unit) =
+        bounded(connection, request, connection.controlOperations, config.maxControlPerConnection) { reply, wanted -> action({ reply(it, null) }, wanted) }
+
+    private fun fileOperation(connection: ClientConnection, request: RuntimeRequest, action: (reply: (RuntimeResponse, FramePart?) -> Unit) -> Unit) =
+        bounded(connection, request, connection.fileOperations, config.maxFileOperationsPerConnection) { reply, _ -> action(reply) }
+
     /**
-     * Bounds control operations per connection and answers each exactly once, at the deadline at the latest.
+     * Bounds operations per connection by [running] and answers each exactly once, at the deadline at the latest.
      * [action] receives how to answer, and whether anybody still waits for that.
      */
-    private fun control(connection: ClientConnection, request: RuntimeRequest, action: (reply: (RuntimeResponse) -> Unit, wanted: () -> Boolean) -> Unit) {
+    private fun bounded(
+        connection: ClientConnection, request: RuntimeRequest, running: AtomicInteger, limit: Int,
+        action: (reply: (RuntimeResponse, FramePart?) -> Unit, wanted: () -> Boolean) -> Unit,
+    ) {
         val remaining = request.deadline.toEpochMilli() - Instant.now().toEpochMilli()
         if (remaining <= 0) {
             connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "the deadline has passed"))
             return
         }
-        if (connection.controlOperations.incrementAndGet() > config.maxControlPerConnection) {
-            connection.controlOperations.decrementAndGet()
-            connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.RESOURCE_EXHAUSTED, "too many control operations"))
+        if (running.incrementAndGet() > limit) {
+            running.decrementAndGet()
+            connection.respond(RuntimeResponse.notStarted(request.requestId, ErrorCodes.RESOURCE_EXHAUSTED, "too many operations at once"))
             return
         }
         val answered = AtomicBoolean()
-        val reply = { response: RuntimeResponse ->
+        val reply = { response: RuntimeResponse, content: FramePart? ->
             if (answered.compareAndSet(false, true)) {
-                connection.controlOperations.decrementAndGet()
-                connection.respond(response)
+                running.decrementAndGet()
+                connection.respond(response, content)
             }
         }
         val timer = threads.after(remaining.coerceAtMost(config.maxCallMillis)) {
-            reply(RuntimeResponse.unknown(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "no result was received before the deadline"))
+            reply(RuntimeResponse.unknown(request.requestId, ErrorCodes.DEADLINE_EXCEEDED, "no result was received before the deadline"), null)
         }
-        action({ response ->
+        action({ response, content ->
             timer.cancel(false)
-            reply(response)
+            reply(response, content)
         }) { connection.open && !answered.get() }
     }
 
@@ -524,6 +555,9 @@ class RuntimeCore(
     fun dropSubscription(connection: ClientConnection, serviceId: String, subscriptionId: String) =
         events.drop(connection, EventHub.Key(serviceId, subscriptionId))
 
+    /** A descriptor of its own for an app on this device, or null when the file is not available. */
+    fun openFile(connection: ClientConnection, fileId: String): ParcelFileDescriptor? = files.open(connection, fileId)
+
     // Bindings
 
     /** The binding of an entry that is still in the catalog. An outdated entry has none. */
@@ -619,6 +653,7 @@ class RuntimeCore(
                 router.withhold(connection, change.stopped)
                 events.closeServices(connection, change.stopped, ErrorCodes.PERMISSION_DENIED)
             }
+            files.closeServices(connection, withdrawn)
             connection.channel.withhold(withdrawn)
         }
         for (entry in change.removed + change.changed) {
@@ -669,7 +704,7 @@ class RuntimeCore(
             appendLine("  ${entry.serviceId} ${entry.declaration.serviceVersion} ${entry.identity.packageName} ${state.wire}")
         }
         snapshot.issues.forEach { appendLine("  isolated ${it.packageName} ${it.serviceId.orEmpty()} ${it.capabilityId.orEmpty()} ${it.code}: ${it.reason}") }
-        appendLine("connections=${connections.size} calls=${router.table.size()} subscriptions=${events.size()}")
+        appendLine("connections=${connections.size} calls=${router.table.size()} subscriptions=${events.size()} files=${files.size()}")
         val now = System.nanoTime()
         connections.values.sortedBy { it.generation }.forEach {
             appendLine("  connected ${it.caller.callerId} for ${(now - it.connectedNanos) / 1_000_000_000} s")

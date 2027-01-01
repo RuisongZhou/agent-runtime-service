@@ -119,6 +119,7 @@ class MonitoringTest {
         Harness(service, outer).use { harness ->
             val caller = Caller("android:u0:${outer.packageName}", Caller.Kind.LOCAL, diagnostics = false, packageName = outer.packageName)
             val client = TestClient(harness, caller)
+            client.discover() // Waits for the first scan.
             val connection = harness.rows("connections").single()
             assertEquals(outer.packageName, connection.string("callerPackage"))
             assertEquals("local", connection.string("kind"))

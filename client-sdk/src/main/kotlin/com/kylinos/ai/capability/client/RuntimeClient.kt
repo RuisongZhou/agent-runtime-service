@@ -6,12 +6,14 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.RemoteException
 import com.kylinos.ai.capability.api.IRuntime
 import com.kylinos.ai.capability.contract.CancelTarget
 import com.kylinos.ai.capability.contract.ContractLimits
 import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.ContractVersion
+import com.kylinos.ai.capability.contract.DescriptorInputStream
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.ErrorCodes
 import com.kylinos.ai.capability.contract.JobReference
@@ -19,11 +21,14 @@ import com.kylinos.ai.capability.contract.Operation
 import com.kylinos.ai.capability.contract.ParentCall
 import com.kylinos.ai.capability.contract.Payload
 import com.kylinos.ai.capability.contract.RequestBody
+import com.kylinos.ai.capability.contract.RuntimeFile
 import com.kylinos.ai.capability.contract.RuntimeRequest
 import com.kylinos.ai.capability.contract.RuntimeResponse
 import com.kylinos.ai.capability.contract.Welcome
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.contract.toUtf8
+import java.io.FileNotFoundException
+import java.io.InputStream
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
@@ -100,6 +105,7 @@ class RuntimeClient(
         /** The request for a protocol version, which is only known once there is a connection. */
         val encode: (protocolVersion: String) -> ByteArray,
         val onProgress: ((JsonObject) -> Unit)?,
+        val files: List<CallFile>,
     ) {
         val future = CompletableFuture<RuntimeResponse>()
 
@@ -109,6 +115,8 @@ class RuntimeClient(
 
         @Volatile
         var timer: ScheduledFuture<*>? = null
+
+        fun closeFiles() = files.forEach { it.content.close() }
     }
 
     private val app = context.applicationContext
@@ -214,6 +222,8 @@ class RuntimeClient(
     /**
      * Calls a capability. For a "safe" capability create and store [idempotencyKey] before the first
      * attempt, and repeat an unknown result with the same key and the same [payload].
+     *
+     * The [files] are for parameters that are marked as files. Their value in the [payload] is the name of the file.
      */
     fun call(
         serviceId: String,
@@ -224,10 +234,11 @@ class RuntimeClient(
         timeout: Duration = DEFAULT_TIMEOUT,
         idempotencyKey: String? = null,
         onProgress: ((JsonObject) -> Unit)? = null,
+        files: List<CallFile> = emptyList(),
     ): PendingCall {
         val parsed = requireNotNull(ContractVersion.parse(version)) { "version must be major.minor" }
         val body = RequestBody.Call(serviceId, capabilityId, parsed, idempotencyKey, Payload(ContractNames.ENCODING_JSON, payload))
-        return send(Operation.CALL, body, context, timeout, onProgress)
+        return send(Operation.CALL, body, context, timeout, onProgress, files)
     }
 
     /**
@@ -246,22 +257,41 @@ class RuntimeClient(
         timeout: Duration? = null,
         idempotencyKey: String? = null,
         onProgress: ((JsonObject) -> Unit)? = null,
+        files: List<CallFile> = emptyList(),
     ): PendingCall {
         val limit = timeWithin(Duration.between(Instant.now(), parent.deadline), timeout)
-        if (parent.isCancelled) return refuse(ErrorCodes.CANCELLED, "the call it belongs to is cancelled")
-        if (limit <= Duration.ZERO) return refuse(ErrorCodes.DEADLINE_EXCEEDED, "the call it belongs to has no time left")
+        if (parent.isCancelled) return refuse(ErrorCodes.CANCELLED, "the call it belongs to is cancelled", files)
+        if (limit <= Duration.ZERO) return refuse(ErrorCodes.DEADLINE_EXCEEDED, "the call it belongs to has no time left", files)
         val context = CallContext(parent.sessionId, parent.projectId)
-        val pending = call(serviceId, capabilityId, version, payload, context, limit, idempotencyKey, onProgress)
+        val pending = call(serviceId, capabilityId, version, payload, context, limit, idempotencyKey, onProgress, files)
         // The parent keeps the action until it is answered, so it must not hold on to the result.
         val requestId = pending.requestId
         parent.onCancel { if (waiting.containsKey(requestId)) cancel(requestId, context) }
         return pending
     }
 
-    private fun refuse(code: String, message: String): PendingCall {
+    private fun refuse(code: String, message: String, files: List<CallFile>): PendingCall {
+        files.forEach { it.content.close() }
         val requestId = UUID.randomUUID().toString()
         return PendingCall(requestId, CompletableFuture.completedFuture(RuntimeResponse.notStarted(requestId, code, message)))
     }
+
+    /**
+     * Opens a [file] of a response for reading. Files are available for some minutes after they were last opened, and
+     * no longer than the connection. Waits for the Runtime, and for the storage of the Service when it is read, so
+     * use a background thread. Throws [FileNotFoundException] when the file is not available any more.
+     */
+    fun openFile(file: RuntimeFile): InputStream = DescriptorInputStream(openFileDescriptor(file), closesDescriptor = true)
+
+    /**
+     * Like [openFile], for a [file] that is [writable][RuntimeFile.writable] or that is passed on. Read and write at
+     * explicit positions, because all descriptors of the file share theirs. Close the descriptor in the end.
+     */
+    fun openFileDescriptor(file: RuntimeFile): ParcelFileDescriptor = try {
+        connection?.openFile(file.fileId)
+    } catch (e: RemoteException) {
+        null
+    } ?: throw FileNotFoundException("${file.name} is not available any more")
 
     fun health(serviceId: String, timeout: Duration = DEFAULT_TIMEOUT): PendingCall =
         send(Operation.GET_HEALTH, RequestBody.GetHealth(serviceId), CallContext(), timeout)
@@ -288,12 +318,13 @@ class RuntimeClient(
         context: CallContext,
         timeout: Duration,
         onProgress: ((JsonObject) -> Unit)? = null,
+        files: List<CallFile> = emptyList(),
     ): PendingCall {
         val requestId = UUID.randomUUID().toString()
         val deadline = Instant.now().plus(timeout)
         val entry = Waiting(requestId, operation, { protocolVersion ->
             EnvelopeCodec.encodeRequest(RuntimeRequest(requestId, deadline, context.sessionId, context.projectId, body, protocolVersion)).toUtf8()
-        }, onProgress)
+        }, onProgress, files)
         waiting[requestId] = entry
         val problem: Pair<String, String>?
         val current = synchronized(unsent) {
@@ -320,10 +351,13 @@ class RuntimeClient(
         }
         entry.connection = target
         return try {
-            target.send(entry.operation, message)
+            target.send(entry.operation, message, entry.files)
             null
         } catch (e: RemoteException) {
             RuntimeResponse.notStarted(entry.requestId, ErrorCodes.CONNECTION_LOST, "the request was not delivered")
+        } finally {
+            // The Runtime has descriptors of its own now, or will not get any.
+            entry.closeFiles()
         }
     }
 
@@ -362,6 +396,8 @@ class RuntimeClient(
     private fun finish(requestId: String, response: RuntimeResponse) {
         val entry = waiting.remove(requestId) ?: return
         entry.timer?.cancel(false)
+        // Otherwise deliver() does it, which may still be busy with them on another thread.
+        if (entry.connection == null) entry.closeFiles()
         entry.future.complete(response)
     }
 

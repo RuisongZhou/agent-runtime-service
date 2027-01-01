@@ -1,5 +1,7 @@
 package com.kylinos.ai.capability.spi;
 
+import com.kylinos.ai.capability.spi.AttachedFile;
+
 parcelable InvokeRequest {
     /** Assigned by the Runtime, unique across callers. Correlates callbacks and cancellation. */
     String invocationId;
@@ -27,4 +29,9 @@ parcelable InvokeRequest {
     /** True only for a nonempty name from an approved pairing. False for an app label or no name.
      * False does not authenticate the label. */
     boolean callerNameSelfReported;
+    /**
+     * Files the caller hands over with this call, at most 8. The host has checked the names, the kind of file and
+     * the access mode. The Service checks that they fit the parameters marked with "x-file".
+     */
+    @nullable AttachedFile[] files;
 }

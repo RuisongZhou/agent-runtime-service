@@ -15,12 +15,15 @@ internal object Retry {
         timer.schedule(action, millis, TimeUnit.MILLISECONDS)
     }
 
-    /** [onGone] runs when the receiver no longer exists or did not take the message for seconds. */
-    fun send(target: IInterface, what: String, attempt: Int = 1, onGone: () -> Unit = {}, call: () -> Unit) {
+    /**
+     * [onGone] runs when the receiver no longer exists or did not take the message for seconds. [onEnd] runs once
+     * the message is not needed any more, whatever became of it.
+     */
+    fun send(target: IInterface, what: String, attempt: Int = 1, onGone: () -> Unit = {}, onEnd: () -> Unit = {}, call: () -> Unit) {
         when (sendOneway(target, call)) {
             Delivery.SENT -> Unit
             Delivery.BUSY ->
-                if (attempt < MAX_ATTEMPTS) later(DELAY_MILLIS * attempt) { send(target, what, attempt + 1, onGone, call) }
+                if (attempt < MAX_ATTEMPTS) return later(DELAY_MILLIS * attempt) { send(target, what, attempt + 1, onGone, onEnd, call) }
                 else {
                     Log.w("CapabilityService", "$what was not taken by the Runtime")
                     onGone()
@@ -30,6 +33,7 @@ internal object Retry {
                 onGone()
             }
         }
+        onEnd()
     }
 
     const val DELAY_MILLIS = 20L

@@ -4,10 +4,16 @@ use std::io::{self, Read, Write};
 
 use serde_json::{Map, Value, json};
 
+use crate::bytes::{Bytes, LARGE};
+use crate::content::Content;
 use crate::proto;
+use crate::transport::Stream;
 
 /// Largest content of a frame, matching the Runtime.
 pub const MAX_FRAME_BYTES: usize = 260 * 1024;
+
+/// Largest part of a file in a frame.
+pub const MAX_PART_BYTES: usize = 256 * 1024;
 
 pub const HELLO: &str = "hello";
 pub const WELCOME: &str = "welcome";
@@ -15,6 +21,8 @@ pub const DISCOVER: &str = "discover";
 pub const CALL: &str = "call";
 pub const GET_HEALTH: &str = "getHealth";
 pub const CANCEL: &str = "cancel";
+pub const READ_FILE: &str = "readFile";
+pub const WRITE_FILE: &str = "writeFile";
 pub const RESPONSE: &str = "response";
 pub const PROGRESS: &str = "progress";
 pub const EVENT: &str = "event";
@@ -85,6 +93,62 @@ pub fn hello(client: &str) -> Frame {
 pub struct Frame {
     pub kind: String,
     pub body: Map<String, Value>,
+    /// `None` when the frame carries no part of a file, which differs from an empty one.
+    pub part: Option<Bytes>,
+}
+
+/// A frame as it goes over the stream.
+#[derive(Debug)]
+pub struct Encoded {
+    head: Vec<u8>,
+    /// Large content stays where it is instead of being copied.
+    rest: Content,
+}
+
+impl Encoded {
+    /// Puts the length in front of the content, which consists of `head` and `rest`.
+    pub fn new(head: &[u8], rest: Content) -> Self {
+        let length = head.len() + rest.len();
+        let mut bytes = Vec::with_capacity(4 + if length < LARGE { length } else { head.len() });
+        bytes.extend_from_slice(&(length as u32).to_be_bytes());
+        bytes.extend_from_slice(head);
+        if length >= LARGE {
+            return Self { head: bytes, rest };
+        }
+        // One copy costs less than another write.
+        rest.write(&mut bytes).expect("only large content is not in memory");
+        Self {
+            head: bytes,
+            rest: Content::default(),
+        }
+    }
+
+    /// Whether the receiver takes a frame of this length.
+    pub fn fits(&self) -> bool {
+        self.head.len() + self.rest.len() <= 4 + MAX_FRAME_BYTES
+    }
+
+    pub fn write(self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(&self.head)?;
+        self.rest.write(output)?;
+        output.flush()
+    }
+
+    /// The same without copying large content.
+    pub fn send(self, stream: &mut Stream) -> io::Result<()> {
+        stream.write_all(&self.head)?;
+        self.rest.send(stream)
+    }
+}
+
+impl From<(&str, Map<String, Value>)> for Frame {
+    fn from((kind, body): (&str, Map<String, Value>)) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            body,
+            part: None,
+        }
+    }
 }
 
 impl Frame {
@@ -93,31 +157,35 @@ impl Frame {
         let Value::Object(body) = body else {
             panic!("a frame body is an object")
         };
-        Self {
-            kind: kind.to_owned(),
-            body,
-        }
+        (kind, body).into()
     }
 
     pub fn text(&self, key: &str) -> Option<&str> {
         self.body.get(key)?.as_str()
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        with_length(json!({"type": self.kind, "body": self.body}).to_string().as_bytes())
+    /// JSON has no place for a part of a file. The receiver notices that it is missing.
+    pub fn encode(&self) -> Encoded {
+        let content = json!({"type": self.kind, "body": self.body}).to_string();
+        Encoded::new(content.as_bytes(), Content::default())
     }
 
     /// In JSON as well when the frame has no other form.
-    pub fn encode_as(&self, encoding: Encoding) -> Vec<u8> {
-        match encoding {
-            Encoding::Json => self.encode(),
-            Encoding::Protobuf => proto::encode(self).map_or_else(|| self.encode(), |content| with_length(&content)),
-        }
+    pub fn encode_as(&self, encoding: Encoding) -> Encoded {
+        self.encode_with(encoding, self.part.clone().map(Content::from))
+    }
+
+    /// With this part of a file instead of its own.
+    pub fn encode_with(&self, encoding: Encoding, part: Option<Content>) -> Encoded {
+        let head = match encoding {
+            Encoding::Json => None,
+            Encoding::Protobuf => proto::encode(self, part.as_ref().map(Content::len)),
+        };
+        head.map_or_else(|| self.encode(), |head| Encoded::new(&head, part.unwrap_or_default()))
     }
 
     pub fn write(&self, output: &mut impl Write) -> io::Result<()> {
-        output.write_all(&self.encode())?;
-        output.flush()
+        self.encode().write(output)
     }
 
     /// Returns `None` when the stream ends between two frames. After an error the stream cannot be
@@ -128,13 +196,13 @@ impl Frame {
     }
 
     /// Reads the content of a frame in either form.
-    pub fn parse(content: &[u8]) -> Self {
+    pub fn parse(content: &Bytes) -> Self {
         let frame = if proto::is_proto(content) {
             proto::decode(content)
         } else {
             match serde_json::from_slice(content) {
                 Ok(Value::Object(mut frame)) => match (frame.remove("type"), frame.remove("body")) {
-                    (Some(Value::String(kind)), Some(Value::Object(body))) => Some(Self { kind, body }),
+                    (Some(Value::String(kind)), Some(Value::Object(body))) => Some((kind.as_str(), body).into()),
                     _ => None,
                 },
                 _ => None,
@@ -153,16 +221,51 @@ impl Frame {
     }
 }
 
-/// Puts the length in front of the content.
-pub fn with_length(content: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(4 + content.len());
-    bytes.extend_from_slice(&(content.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(content);
-    bytes
+/// A frame as it arrived.
+pub enum Packet {
+    Whole(Bytes),
+    /// A frame with a large part of a file, which has not been looked at.
+    Split {
+        frame: Frame,
+        /// Everything before the part.
+        head: Bytes,
+        part: Content,
+    },
+}
+
+/// Enough for everything that comes before a part.
+const START: usize = 1024;
+
+impl Packet {
+    /// The next frame, see [`Frame::read`].
+    pub fn read(stream: &mut Stream) -> io::Result<Option<Self>> {
+        let Some(length) = read_length(stream)? else {
+            return Ok(None);
+        };
+        if length < LARGE {
+            return Bytes::read(stream, length).map(|content| Some(Self::Whole(content)));
+        }
+        let start = Bytes::read(stream, START)?;
+        Ok(Some(match proto::decode_start(&start, length) {
+            Some((frame, at)) => Self::Split {
+                frame,
+                head: start.share(&start[..at]),
+                part: Content::receive(start.share(&start[at..]), stream, length - at)?,
+            },
+            None => Self::Whole(Bytes::read(&mut (&*start).chain(stream), length)?),
+        }))
+    }
 }
 
 /// The content of the next frame, see [`Frame::read`].
-pub fn read_content(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+pub fn read_content(input: &mut impl Read) -> io::Result<Option<Bytes>> {
+    match read_length(input)? {
+        Some(length) => Bytes::read(input, length).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn read_length(input: &mut impl Read) -> io::Result<Option<usize>> {
     let mut length = [0u8; 4];
     let first = loop {
         match input.read(&mut length[..1]) {
@@ -179,9 +282,7 @@ pub fn read_content(input: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     if length == 0 || length > MAX_FRAME_BYTES {
         return Err(invalid("invalid frame length"));
     }
-    let mut content = vec![0u8; length];
-    input.read_exact(&mut content)?;
-    Ok(Some(content))
+    Ok(Some(length))
 }
 
 /// Whether objects and lists are nested at most this many levels deep.
@@ -201,11 +302,17 @@ fn invalid(message: &str) -> io::Error {
 mod tests {
     use super::*;
 
+    fn written(frame: &Frame) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        frame.write(&mut bytes).unwrap();
+        bytes
+    }
+
     #[test]
     fn frames_survive_a_round_trip_and_end_cleanly() {
         let frame = Frame::new(EVENT, json!({"n": 1, "text": "示例"}));
-        let mut bytes = frame.encode();
-        bytes.extend(Frame::new(PING, json!({})).encode());
+        let mut bytes = written(&frame);
+        bytes.extend(written(&Frame::new(PING, json!({}))));
         let mut input = bytes.as_slice();
         assert_eq!(Frame::read(&mut input).unwrap(), Some(frame));
         assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, PING);
@@ -220,7 +327,7 @@ mod tests {
         for content in ["[]", "{}", "{\"type\":\"event\",\"body\":NaN}"] {
             let mut bytes = (content.len() as u32).to_be_bytes().to_vec();
             bytes.extend(content.as_bytes());
-            bytes.extend(Frame::new(PING, json!({})).encode());
+            bytes.extend(written(&Frame::new(PING, json!({}))));
             let mut input = bytes.as_slice();
             assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, MALFORMED, "{content}");
             assert_eq!(Frame::read(&mut input).unwrap().unwrap().kind, PING, "the stream goes on");
@@ -233,7 +340,7 @@ mod tests {
         let mut bytes = (text.len() as u32).to_be_bytes().to_vec();
         bytes.extend(text.as_bytes());
         let frame = Frame::read(&mut bytes.as_slice()).unwrap().unwrap();
-        let written = String::from_utf8(frame.encode()[4..].to_vec()).unwrap();
+        let written = String::from_utf8(written(&frame)[4..].to_vec()).unwrap();
         for number in ["12345678901234567890123", "0.10", "1e+999"] {
             assert!(written.contains(number), "{written}");
         }

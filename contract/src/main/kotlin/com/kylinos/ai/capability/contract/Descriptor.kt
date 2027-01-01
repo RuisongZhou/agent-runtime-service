@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
 /** Static declaration shipped inside a Service APK. */
@@ -144,6 +145,7 @@ class DescriptorParser(private val strict: Boolean = false, private val files: P
         if (encoding != ContractNames.ENCODING_JSON) throw unknown("encoding", encoding)
         val input = readSchema(directory, json.text("inputSchema"))
         val output = json.optionalString("outputSchema")?.let { readSchema(directory, it) }
+        requireFileMarkers(id, input, output)
         val resolved = JsonObject(json + buildMap<String, JsonElement> {
             put("inputSchema", input)
             output?.let { put("outputSchema", it) }
@@ -220,6 +222,38 @@ class DescriptorParser(private val strict: Boolean = false, private val files: P
         }
     }
 
+    /** Everybody who handles calls looks for file parameters, so there are only two simple places for the marker. */
+    private fun requireFileMarkers(id: String, input: JsonObject, output: JsonObject?) {
+        val name = ContractNames.SCHEMA_FILE
+        val markers = (input["properties"] as? JsonObject).orEmpty().values.mapNotNull { FileRules.marked(it)?.get(name) }
+        if (countFileMarkers(input) + (output?.let { countFileMarkers(it) } ?: 0) != markers.size) {
+            throw DescriptorException("$id: $name is only allowed at a string parameter, or at the items of an array of strings")
+        }
+        for (marker in markers) {
+            if (marker !is JsonObject) throw DescriptorException("$id: $name must be an object")
+            requireKnownFields(marker, setOf("accept", "maxSize"), "$id: $name")
+            val accept = marker["accept"]
+            val valid = accept == null || accept is JsonArray && accept.isNotEmpty() && accept.all { it is JsonPrimitive && it.isString && ACCEPT.matches(it.content) }
+            if (!valid) throw DescriptorException("$id: accept lists extensions such as .docx or media types such as image/*")
+            val size = marker["maxSize"] ?: continue
+            if (size !is JsonPrimitive || size.isString || (size.longOrNull ?: 0) <= 0) throw DescriptorException("$id: maxSize must be a number of bytes")
+        }
+    }
+
+    /** With [names] the keys are names that the Service chose, not keywords. */
+    private fun countFileMarkers(element: JsonElement, names: Boolean = false): Int = when (element) {
+        is JsonObject -> element.entries.sumOf { (key, value) ->
+            when {
+                names -> countFileMarkers(value)
+                key == ContractNames.SCHEMA_FILE -> 1
+                key in VALUE_KEYS -> 0
+                else -> countFileMarkers(value, names = key in NAMING_KEYS)
+            }
+        }
+        is JsonArray -> element.sumOf { countFileMarkers(it) }
+        else -> 0
+    }
+
     private fun JsonObject.optionalString(key: String): String? = when (val value = this[key]) {
         null, JsonNull -> null
         else -> (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw DescriptorException("$key must be a string")
@@ -264,6 +298,11 @@ class DescriptorParser(private val strict: Boolean = false, private val files: P
             "id", "version", "name", "description", "encoding", "inputSchema", "outputSchema", "mode", "combines",
             "session", "retryPolicy", "cancellable", "interaction", "exclusiveResource", "details",
         )
+        val ACCEPT = Regex("""\.[A-Za-z0-9._+-]{1,32}|[a-z]+/(\*|[A-Za-z0-9.+-]{1,80})""")
+
+        /** Keywords with arbitrary values, and keywords with schemas by name. */
+        val VALUE_KEYS = setOf("const", "enum", "default", "examples")
+        val NAMING_KEYS = setOf("properties", "patternProperties", "dependentSchemas", "\$defs", "definitions")
         val REFERENCE_KEYS = setOf("\$ref", "\$dynamicRef", "\$recursiveRef")
     }
 }

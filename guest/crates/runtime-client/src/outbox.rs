@@ -1,9 +1,11 @@
 //! Bounded outgoing queue of a connection. Urgent frames overtake ordinary ones.
 
 use std::collections::VecDeque;
-use std::io::Write;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
+
+use crate::frame::Encoded;
+use crate::transport::Stream;
 
 pub struct Outbox<T> {
     state: Mutex<State<T>>,
@@ -106,11 +108,11 @@ impl<T> Outbox<T> {
     }
 }
 
-impl Outbox<Vec<u8>> {
+impl Outbox<Encoded> {
     /// Writes until the queue is closed or the stream breaks.
-    pub fn drain_to(&self, output: &mut impl Write) {
-        while let Some(bytes) = self.pop() {
-            if output.write_all(&bytes).and_then(|()| output.flush()).is_err() {
+    pub fn drain_to(&self, output: &mut Stream) {
+        while let Some(frame) = self.pop() {
+            if frame.send(output).is_err() {
                 self.abort();
                 return;
             }

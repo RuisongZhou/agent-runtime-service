@@ -104,7 +104,7 @@ class ControlProvider : ContentProvider() {
             "pause" -> FixtureControl.setPaused(arg.toBoolean())
             "crash" -> Process.killProcess(Process.myPid())
             "raw.received" -> result.putStringArrayList("holds", ArrayList(RawService.RECEIVED.map { it.request.holdId.orEmpty() }))
-            "raw.complete" -> RawService.complete(arg!!.toInt(), extras?.getString("hold"))
+            "raw.complete" -> RawService.complete(context!!, arg!!.toInt(), extras?.getString("hold"), extras?.getString("file"))
             "raw.fail" -> RawService.fail(arg!!.toInt(), extras?.getString("hold"))
             // Optionally through the callback of an earlier binding.
             "raw.release" -> RawService.controls.let { it[extras?.getInt("binding", it.size - 1) ?: (it.size - 1)] }.onResourceReleased(arg)

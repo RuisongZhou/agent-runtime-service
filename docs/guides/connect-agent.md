@@ -125,6 +125,7 @@ Agent 随后自动连接，不需要重启。
 | `--session ID` | 标识是哪个 Agent 在调用，同时运行的 Agent 不能相同。省略时每个进程自动生成一个 |
 | `--project ID` | 可选，标识当前项目，随调用传给 Service |
 | `--timeout MS` | 每次工具调用最多等待的毫秒数，默认 50000 |
+| `--files DIR` | 存放文件的目录，其中的文件不会自动删除。省略时用临时目录，退出时删除，见[文件](#文件) |
 | `--endpoint ADDR` | Runtime 的地址，[写法](../reference/cli.md#连接地址)与命令行相同 |
 
 安装新的 Service 后，工具列表会自动更新。工具名由 `serviceId` 和 `capabilityId` 组成，例如 `com_example_notes__search`。工具说明包含 Service 和能力的说明、返回格式及补充说明，见 [Agent 实际看到什么](../reference/service-api.md#agent-实际看到什么)。
@@ -132,6 +133,24 @@ Agent 随后自动连接，不需要重启。
 **超时。** 许多 MCP 客户端等 60 秒就会放弃，所以 `--timeout` 要比客户端的超时短几秒，否则 Agent 只看到客户端超时，收不到 `unknown` 和幂等键。
 
 **重试。** 对声明为 `safe` 的能力，调用方应在首次调用前保存幂等键，通过 `tools/call` 的 `params._meta["com.kylinos.ai.capability/idempotencyKey"]` 传入。遇到结果不明时，保留原会话、项目、参数和幂等键重试。省略时适配器会生成键并在结果的 `_meta` 中返回，丢失整个响应后调用方就无法取回这个键。
+
+## 文件
+
+Agent 只使用本地路径，不需要知道文件怎么传递。
+
+**收到文件。** 工具结果的 `files` 列出每个文件：
+
+```json
+{"name": "报告.docx", "size": 48213, "path": "/tmp/agent-runtime-4f2c91aa/1/报告.docx", "original": false}
+```
+
+- `original` 为 `true` 时是虚拟机共享目录里的原文件，修改会直接生效。
+- `original` 为 `false` 时是副本，修改不会影响原文件。要保存，就把副本的路径交给这个 Service 接收文件的工具。
+- 没有 `path` 时，`problem` 说明原因，例如文件超过 64 MiB。操作已经执行，不要因此重做。
+
+**交出文件。** 工具说明要求填本地文件的绝对路径时，`runtime-mcp` 读取并上传这个文件。它以启动自己的用户的权限读取，路径会显示在工具参数里，Harness 请用户确认时能看到。上传失败时工具没有执行。
+
+上传和下载都计入 `--timeout`。临时目录取自环境变量 `TMPDIR`，默认为 `/tmp`。没有这个目录的环境要设置它，或使用 `--files`。
 
 ## 操作手机界面
 

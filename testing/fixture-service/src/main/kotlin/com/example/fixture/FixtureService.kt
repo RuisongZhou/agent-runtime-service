@@ -1,5 +1,6 @@
 package com.example.fixture
 
+import android.os.Environment
 import android.os.Process
 import com.kylinos.ai.capability.contract.BoundedJson
 import com.kylinos.ai.capability.contract.Execution
@@ -14,6 +15,9 @@ import com.kylinos.ai.capability.service.HoldLease
 import com.kylinos.ai.capability.service.HoldReleasedException
 import com.kylinos.ai.capability.spi.ServiceDescriptor
 import com.kylinos.ai.capability.spi.SessionRef
+import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -64,6 +68,17 @@ open class FixtureService : CapabilityService() {
                 closeStream(input.string("subscriptionId")!!, "UNSUBSCRIBED")
                 call.complete()
             }
+            "file.get" -> getFile(call, input)
+            "file.put" -> call.complete(buildJsonObject {
+                for (parameter in listOf("doc", "more")) put(parameter, buildJsonArray {
+                    for (file in call.files(parameter)) add(buildJsonObject {
+                        put("name", file.name)
+                        put("mimeType", file.mimeType)
+                        put("size", file.size)
+                        put("sha256", file.inputStream().use(::digest))
+                    })
+                })
+            })
             "reverse" -> call.complete(buildJsonObject { put("text", input.string("text")!!.reversed()) })
             else -> error("undeclared capability ${call.capability.id}")
         }
@@ -94,6 +109,21 @@ open class FixtureService : CapabilityService() {
             if (input.flag("progress")) call.progress(buildJsonObject { put("step", step) })
         }
         call.complete(describe(call) { put("steps", steps) })
+    }
+
+    /** Creates a file of the given size, or returns the one with this name as it is now. */
+    private fun getFile(call: CapabilityCall, input: JsonObject) {
+        val name = input.string("name") ?: "file.bin"
+        val bytes = (input["bytes"] as? JsonPrimitive)?.longOrNull?.let { size -> ByteArray(size.toInt()) { (it * 31L % 251).toByte() } }
+        if (input.flag("memory")) {
+            call.attach(name, bytes!!, "application/octet-stream")
+            return call.complete(buildJsonObject { put("sha256", digest(bytes.inputStream())) })
+        }
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val file = File(if (input.flag("public")) downloads else filesDir, name)
+        bytes?.let(file::writeBytes)
+        call.attach(file, writable = input.flag("writable"))
+        call.complete(buildJsonObject { put("sha256", file.inputStream().use(::digest)) })
     }
 
     /** Items named "bad" fail. The result always lists every item. */
@@ -237,6 +267,13 @@ open class FixtureService : CapabilityService() {
 
         /** Every access to the exclusive resource, by the session that made it. */
         val ACTIONS: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+
+        private fun digest(input: InputStream): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            while (true) digest.update(buffer, 0, input.read(buffer).takeIf { it >= 0 } ?: break)
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
 
         private fun JsonObject.long(key: String, default: Long) = (this[key] as? JsonPrimitive)?.longOrNull ?: default
         private fun JsonObject.flag(key: String) = (this[key] as? JsonPrimitive)?.booleanOrNull == true

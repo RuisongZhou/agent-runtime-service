@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use runtime_client::envelope::{PROTOCOL_VERSION, Response, code, protocol_problem};
-use runtime_client::frame::{self, Encoding, Frame};
+use runtime_client::frame::{self, Encoded, Encoding, Frame};
 use runtime_client::outbox::Outbox;
 use runtime_client::{Link, Listener, Stream};
 use serde_json::{Map, Value, json};
@@ -66,7 +66,7 @@ impl Default for Config {
 type ClientId = u64;
 
 struct Outgoing {
-    bytes: Vec<u8>,
+    frame: Encoded,
     /// Set for requests, to record that writing has started.
     request_id: Option<String>,
 }
@@ -79,7 +79,7 @@ struct Upstream {
 }
 
 struct LocalClient {
-    outbox: Arc<Outbox<Vec<u8>>>,
+    outbox: Arc<Outbox<Encoded>>,
     encoding: Encoding,
     stream: Stream,
 }
@@ -232,7 +232,7 @@ impl Bridge {
             if slept || sent.elapsed() >= self.config.heartbeat {
                 sent = Instant::now();
                 let _ = outbox.push_urgent(Outgoing {
-                    bytes: Frame::new(frame::PING, json!({})).encode(),
+                    frame: Frame::new(frame::PING, json!({})).encode(),
                     request_id: None,
                 });
             }
@@ -252,7 +252,7 @@ impl Bridge {
             {
                 route.sent = true;
             }
-            if io::Write::write_all(output, &item.bytes).is_err() {
+            if item.frame.send(output).is_err() {
                 outbox.close();
                 return;
             }
@@ -308,15 +308,14 @@ impl Bridge {
         match frame.kind.as_str() {
             frame::PING => {
                 let _ = outbox.push_urgent(Outgoing {
-                    bytes: Frame::new(frame::PONG, json!({})).encode(),
+                    frame: Frame::new(frame::PONG, json!({})).encode(),
                     request_id: None,
                 });
                 // Local clients follow the host clock as well.
                 if let (Some(upstream), Some(time)) = (&mut state.upstream, frame.body.get("time")) {
                     upstream.welcome.insert("time".to_owned(), time.clone());
                     upstream.since = Instant::now();
-                    let notice = frame.encode();
-                    state.clients.values().for_each(|client| deliver(client, notice.clone()));
+                    state.clients.values().for_each(|client| deliver(client, frame.encode()));
                 }
             }
             frame::RESPONSE => {
@@ -330,7 +329,7 @@ impl Bridge {
                     .and_then(subscription_key);
                 match state.clients.get(&route.client) {
                     Some(client) => {
-                        deliver(client, packet.into_bytes(client.encoding));
+                        deliver(client, packet.encode_as(client.encoding));
                         if let Some(key) = subscription {
                             state.subscriptions.insert(key, route.client);
                         }
@@ -345,7 +344,7 @@ impl Bridge {
                     .and_then(|id| state.requests.get(id))
                     .map(|route| route.client);
                 if let Some(client) = client.and_then(|id| state.clients.get(&id)) {
-                    deliver(client, packet.into_bytes(client.encoding));
+                    deliver(client, packet.encode_as(client.encoding));
                 }
             }
             frame::EVENT | frame::SUBSCRIPTION_CLOSED => {
@@ -355,7 +354,7 @@ impl Bridge {
                     state.subscriptions.remove(&key);
                 }
                 if let Some(client) = owner.and_then(|id| state.clients.get(&id)) {
-                    deliver(client, packet.into_bytes(client.encoding));
+                    deliver(client, packet.encode_as(client.encoding));
                 }
             }
             frame::CATALOG_CHANGED => {
@@ -364,8 +363,7 @@ impl Bridge {
                 {
                     upstream.welcome.insert("catalogRevision".to_owned(), revision.clone());
                 }
-                let notice = frame.encode();
-                state.clients.values().for_each(|client| deliver(client, notice.clone()));
+                state.clients.values().for_each(|client| deliver(client, frame.encode()));
             }
             _ => {}
         }
@@ -440,7 +438,7 @@ impl Bridge {
         id: ClientId,
         stream: &Stream,
         encoding: Encoding,
-        outbox: &Arc<Outbox<Vec<u8>>>,
+        outbox: &Arc<Outbox<Encoded>>,
     ) -> io::Result<Result<(), (&'static str, String)>> {
         let stream = stream.try_clone()?;
         let (mut state, _) = self
@@ -477,7 +475,7 @@ impl Bridge {
         let packet = packet.readable_in(encoding);
         let frame = &packet.frame;
         match frame.kind.as_str() {
-            frame::DISCOVER | frame::CALL | frame::GET_HEALTH | frame::CANCEL => {
+            frame::DISCOVER | frame::CALL | frame::GET_HEALTH | frame::CANCEL | frame::READ_FILE | frame::WRITE_FILE => {
                 let Some(request_id) = frame.text("requestId").map(str::to_owned) else {
                     return deliver(
                         client,
@@ -492,15 +490,17 @@ impl Bridge {
                     Some((code::INVALID_REQUEST, "requestId is already in use"))
                 } else if let Some(upstream) = &state.upstream {
                     let cancel = frame.kind == frame::CANCEL;
-                    let bytes = packet.into_bytes(encoding);
-                    if bytes.len() > 4 + frame::MAX_FRAME_BYTES {
+                    let parts = matches!(frame.kind.as_str(), frame::READ_FILE | frame::WRITE_FILE);
+                    let item = Outgoing {
+                        frame: packet.encode_as(encoding),
+                        request_id: Some(request_id.clone()),
+                    };
+                    if parts && [client.encoding, encoding].contains(&Encoding::Json) {
+                        Some((code::INVALID_REQUEST, "parts of files need the protobuf encoding"))
+                    } else if !item.frame.fits() {
                         // The Runtime would end the connection of every client.
                         Some((code::INVALID_REQUEST, "the request is too large"))
                     } else {
-                        let item = Outgoing {
-                            bytes,
-                            request_id: Some(request_id.clone()),
-                        };
                         let queued = match cancel {
                             true => upstream.outbox.push_reserved(item),
                             false => upstream.outbox.push(item),
@@ -523,7 +523,7 @@ impl Bridge {
                 if let (Some(key), Some(upstream)) = (owned, &state.upstream) {
                     let dropped = frame.kind == frame::DROP_SUBSCRIPTION;
                     let _ = upstream.outbox.push_urgent(Outgoing {
-                        bytes: packet.into_bytes(encoding),
+                        frame: packet.encode_as(encoding),
                         request_id: None,
                     });
                     if dropped {
@@ -560,26 +560,18 @@ fn is_valid_id(id: &str) -> bool {
     (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:@/-".contains(&b))
 }
 
-fn welcome_frame(mut body: Map<String, Value>, encoding: Encoding) -> Vec<u8> {
+fn welcome_frame(mut body: Map<String, Value>, encoding: Encoding) -> Encoded {
     encoding.choose(&mut body);
-    Frame {
-        kind: frame::WELCOME.to_owned(),
-        body,
-    }
-    .encode()
+    Frame::from((frame::WELCOME, body)).encode()
 }
 
-fn response_frame(response: Response) -> Vec<u8> {
-    Frame {
-        kind: frame::RESPONSE.to_owned(),
-        body: response.body,
-    }
-    .encode()
+fn response_frame(response: Response) -> Encoded {
+    Frame::from((frame::RESPONSE, response.body)).encode()
 }
 
 /// Queues without blocking. A client that lets its queue fill up is disconnected.
-fn deliver(client: &LocalClient, bytes: Vec<u8>) {
-    if client.outbox.push(bytes).is_err() {
+fn deliver(client: &LocalClient, frame: Encoded) {
+    if client.outbox.push(frame).is_err() {
         client.outbox.abort();
         client.stream.shutdown();
     }
@@ -589,7 +581,7 @@ fn drop_subscription(outbox: &Outbox<Outgoing>, (service, subscription): &(Strin
     let body = json!({"serviceId": service, "subscriptionId": subscription});
     // When the queue is full the Runtime ends the subscription itself, because nobody acknowledges.
     let _ = outbox.push_urgent(Outgoing {
-        bytes: Frame::new(frame::DROP_SUBSCRIPTION, body).encode(),
+        frame: Frame::new(frame::DROP_SUBSCRIPTION, body).encode(),
         request_id: None,
     });
 }

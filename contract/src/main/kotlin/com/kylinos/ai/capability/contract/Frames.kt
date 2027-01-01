@@ -46,26 +46,60 @@ object Frames {
     /** Type of a frame whose content is not a valid message. Its length was fine, so the stream goes on. */
     const val MALFORMED = "malformed"
 
-    /** [compact] when the peer has agreed to it. Not every frame has a compact form. */
-    fun encode(type: String, body: JsonObject, compact: Boolean = false): ByteArray {
-        val content = (if (compact) ProtoFrames.encode(type, body) else null) ?: buildJsonObject {
+    /** [compact] when the peer has agreed to it. Not every frame has a compact form, and no other form has room for a [part]. */
+    fun encode(type: String, body: JsonObject, compact: Boolean = false, part: ByteArray? = null): ByteArray =
+        encodeHead(type, body, compact, part?.size).let { if (part == null) it else it + part }
+
+    /** The same without the part, of which [partSize] bytes have to follow. */
+    fun encodeHead(type: String, body: JsonObject, compact: Boolean, partSize: Int?): ByteArray {
+        val head = (if (compact) ProtoFrames.encode(type, body, partSize) else null) ?: buildJsonObject {
+            require(partSize == null) { "only the compact form carries files" }
             put("type", type)
             put("body", body)
         }.toUtf8()
-        val frame = ByteArray(4 + content.size)
-        for (i in 0 until 4) frame[i] = (content.size ushr (24 - 8 * i)).toByte()
-        content.copyInto(frame, 4)
+        val size = head.size + (partSize ?: 0)
+        val frame = ByteArray(4 + head.size)
+        for (i in 0 until 4) frame[i] = (size ushr (24 - 8 * i)).toByte()
+        head.copyInto(frame, 4)
         return frame
     }
 
-    fun write(output: OutputStream, type: String, body: JsonObject) {
-        output.write(encode(type, body))
+    /** A buffer for a [FramePart] of any size. It can still have content of an earlier one. */
+    fun partBuffer(): ByteArray = LargeBuffers.take()
+
+    fun write(output: OutputStream, type: String, body: JsonObject, part: ByteArray? = null) {
+        output.write(encode(type, body, compact = part != null, part))
         output.flush()
     }
 }
 
+/** [part] is a part of a file. Null when the frame carries none, which differs from an empty one. */
 @InternalCapabilityApi
-data class Frame(val type: String, val body: JsonObject)
+data class Frame(val type: String, val body: JsonObject, val part: FramePart? = null)
+
+/** A part of a file, which is only a section of the [buffer]. */
+@InternalCapabilityApi
+class FramePart(val buffer: ByteArray, val offset: Int = 0, val size: Int = buffer.size) {
+    /** Only for the last one who uses it. The next part gets the buffer. Without this it goes to the garbage collector. */
+    fun release() = LargeBuffers.give(buffer)
+
+    fun toByteArray(): ByteArray = buffer.copyOfRange(offset, offset + size)
+}
+
+/** Parts come in quick succession, and new memory for each of them would keep the garbage collector busy. */
+private object LargeBuffers {
+    /** Frames of this size and above. */
+    const val MIN_BYTES = 128 * 1024
+    private const val MAX_SPARE = 8
+    private val spare = ArrayDeque<ByteArray>()
+
+    fun take(): ByteArray = synchronized(spare) { spare.removeLastOrNull() } ?: ByteArray(Frames.MAX_FRAME_BYTES)
+
+    fun give(buffer: ByteArray) = synchronized(spare) {
+        // Two frames in one buffer would mix files of different callers.
+        if (buffer.size == Frames.MAX_FRAME_BYTES && spare.size < MAX_SPARE && spare.none { it === buffer }) spare.addLast(buffer)
+    }
+}
 
 /** Broken framing cannot be resynchronised, so the stream must be closed. */
 @InternalCapabilityApi
@@ -82,15 +116,17 @@ class FrameReader(input: InputStream) {
         val length = (first shl 24) or (input.readUnsignedByte() shl 16) or
             (input.readUnsignedByte() shl 8) or input.readUnsignedByte()
         if (length <= 0 || length > Frames.MAX_FRAME_BYTES) throw FrameException("invalid frame length")
-        val bytes = ByteArray(length)
+        val large = length >= LargeBuffers.MIN_BYTES
+        val bytes = if (large) LargeBuffers.take() else ByteArray(length)
         try {
-            input.readFully(bytes)
+            input.readFully(bytes, 0, length)
         } catch (e: EOFException) {
             throw FrameException("stream ended inside a frame")
         }
         // A stream can carry many callers. One bad message must not end it for the others.
         return try {
-            if (ProtoFrames.isProto(bytes)) ProtoFrames.decode(bytes) else fromJson(bytes) ?: MALFORMED
+            if (ProtoFrames.isProto(bytes)) ProtoFrames.decode(bytes, length)
+            else fromJson(if (large) bytes.copyOf(length) else bytes) ?: MALFORMED
         } catch (e: MalformedJsonException) {
             MALFORMED
         }

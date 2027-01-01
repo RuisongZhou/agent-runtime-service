@@ -31,7 +31,7 @@ SDK、Bridge 和 Runtime 都不会自动重试。每项能力在描述符里用 
 
 | 错误码 | 原因 |
 |---|---|
-| `INVALID_REQUEST` | 参数不符合格式，或缺少 `sessionId`、幂等键 |
+| `INVALID_REQUEST` | 参数或文件不符合要求，或缺少 `sessionId`、幂等键 |
 | `CAPABILITY_UNAVAILABLE` | 没有这个能力，或 Service 未安装、已禁用 |
 | `UNSUPPORTED_CAPABILITY_VERSION` | 没有兼容的版本 |
 | `RUNTIME_OUTDATED` | 设备上的 Runtime 太旧，不支持这个 SDK 或用到的新功能，需要更新 Runtime |
@@ -40,7 +40,8 @@ SDK、Bridge 和 Runtime 都不会自动重试。每项能力在描述符里用 
 | `SERVICE_BUSY` | Service 正忙，本次没有执行 |
 | `RESOURCE_BUSY` | 界面正被其他操作占用 |
 | `RESOURCE_UNCONFIRMED` | 正在确认界面是否已空闲，稍后再试 |
-| `RESOURCE_EXHAUSTED` | 同时进行的请求太多 |
+| `RESOURCE_EXHAUSTED` | 同时进行的请求太多，或上传的文件超过额度 |
+| `FILE_UNAVAILABLE` | 文件不存在、已过期、不属于这条连接或授权已撤销。`runtime-mcp` 上传失败时也返回它，本次没有执行 |
 | `IDEMPOTENCY_CONFLICT` | 这个幂等键已用于另一份参数。由 Service 判断，换一个键再试 |
 | `DEADLINE_EXCEEDED` | 超时。`status` 为 `unknown` 时可能已经执行 |
 | `CANCELLED` | 调用已取消。是否产生影响看 `error.execution` |

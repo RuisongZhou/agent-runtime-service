@@ -6,6 +6,7 @@ import com.kylinos.ai.capability.connection.ClientConnection
 import com.kylinos.ai.capability.contract.CapabilityDeclaration
 import com.kylinos.ai.capability.contract.RequestBody
 import com.kylinos.ai.capability.contract.RuntimeRequest
+import com.kylinos.ai.capability.file.NamedFile
 import com.kylinos.ai.capability.policy.Permit
 import java.util.concurrent.ScheduledFuture
 
@@ -22,6 +23,8 @@ class Invocation(
     val permit: Permit,
     /** Monotonic, so a step of the wall clock does not affect calls under way. */
     private val expiresNanos: Long,
+    /** Handed over by the caller. Closed with the answer, so that uploads count for as long as the Service may read them. */
+    val files: List<NamedFile>,
 ) {
     enum class Phase {
         /** Nothing has been sent. The platform can end the call with certainty. */

@@ -218,7 +218,7 @@ impl Agent {
         let endpoint = endpoint.clone();
         std::thread::spawn(move || {
             let reader = BufReader::new(server.try_clone().unwrap());
-            runtime_mcp::serve_paired(reader, server, endpoint, Context::default(), SOON, pairing);
+            runtime_mcp::serve_paired(reader, server, endpoint, Context::default(), SOON, None, pairing);
         });
         let (sender, lines) = channel();
         let output = BufReader::new(input.try_clone().unwrap());

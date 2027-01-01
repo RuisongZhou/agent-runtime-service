@@ -11,7 +11,7 @@ cp "$binaries"/* "$root/bin/"
 cp "$(dirname "$0")/init" "$root/init"
 chmod 755 "$root/init" "$root"/bin/*
 ln -s busybox "$root/bin/sh"
-for module in virtio_pci vmw_vsock_virtio_transport; do
+for module in virtio_pci vmw_vsock_virtio_transport virtiofs; do
     modprobe -S "$kernel" --show-depends "$module" | awk '$1 == "insmod" { print $2 }' | while read -r file; do
         mkdir -p "$root$(dirname "$file")"
         cp "$file" "$root$file"

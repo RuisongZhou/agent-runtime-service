@@ -1,5 +1,6 @@
 package com.kylinos.ai.capability.service
 
+import android.os.ParcelFileDescriptor
 import com.kylinos.ai.capability.contract.CallStatus
 import com.kylinos.ai.capability.contract.CapabilityDeclaration
 import com.kylinos.ai.capability.contract.ContractLimits
@@ -18,6 +19,7 @@ import com.kylinos.ai.capability.spi.JobRef
 import com.kylinos.ai.capability.spi.ProgressEvent
 import com.kylinos.ai.capability.spi.SessionRef
 import com.kylinos.ai.capability.spi.SubscriptionRef
+import java.io.File
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,6 +38,7 @@ class CapabilityCall internal constructor(
     /** Present when the capability declares an exclusive resource. */
     val lease: HoldLease?,
     private val work: ActiveWork,
+    cacheDir: () -> File,
     private val onAnswered: (CapabilityCall) -> Unit,
 ) : ParentCall {
     val invocationId: String get() = request.invocationId
@@ -55,6 +58,8 @@ class CapabilityCall internal constructor(
     val idempotencyKey: String? get() = request.idempotencyKey
     override val deadline: Instant get() = Instant.ofEpochMilli(request.deadlineEpochMillis)
 
+    private val files = CallFiles(request.files, capability.inputSchema, payload)
+    private val cacheDir by lazy(cacheDir)
     private val answered = AtomicBoolean()
     private val progressSequence = AtomicLong()
     private val cancelActions = mutableListOf<() -> Unit>()
@@ -76,6 +81,39 @@ class CapabilityCall internal constructor(
         }
         actions.forEach { it() }
         return true
+    }
+
+    /** The file for a parameter marked with "x-file". Use [files] when the parameter is optional or takes several. */
+    fun file(parameter: String): ReceivedFile = files(parameter).single()
+
+    /** The files for a parameter marked with "x-file", empty when the caller left it out. */
+    fun files(parameter: String): List<ReceivedFile> = files.received(parameter)
+
+    /**
+     * Sends [file] with the result. Refer to it there by its name, which has to be unique within the call. The caller
+     * reads it whenever it wants, so do not change a file after it was attached. A private file may be deleted once the
+     * call is answered. One in shared storage has to stay, because it cannot be read any more without its name.
+     *
+     * With [writable] the caller may change the file itself. The Service does not learn when that is finished. Keep the
+     * file read-only and offer a capability that saves a new version when the content needs a check, or when the
+     * Service writes the file as well.
+     *
+     * Files are only sent by [complete] and [accept].
+     */
+    fun attach(file: File, mimeType: String? = null, writable: Boolean = false) =
+        files.attach(file.name, mimeType, writable, CallFiles.publicPath(file)) {
+            ParcelFileDescriptor.open(file, if (writable) ParcelFileDescriptor.MODE_READ_WRITE else ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+
+    /** Sends [bytes] as a file. Nothing is left behind in the storage of the Service. */
+    fun attach(name: String, bytes: ByteArray, mimeType: String? = null) = files.attach(name, mimeType, writable = false, publicPath = null) {
+        val file = File.createTempFile("attached", null, cacheDir)
+        try {
+            file.writeBytes(bytes)
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        } finally {
+            file.delete()
+        }
     }
 
     /** Best effort. The Runtime limits rate and size. */
@@ -159,12 +197,14 @@ class CapabilityCall internal constructor(
         }
         if (!answered.compareAndSet(false, true)) return
         val state = lease?.settle(hold)
+        val attached = files.finish()
         val answer = InvokeResult().also {
             it.invocationId = invocationId
             it.status = status.wire
             it.encoding = bytes?.let { ContractNames.ENCODING_JSON }
             it.result = bytes
             it.holdState = state?.wire
+            it.files = attached
             fill(it)
         }
         // After fill, so that there is no moment in which neither the call nor its job counts.
@@ -174,8 +214,9 @@ class CapabilityCall internal constructor(
 
     /**
      * Without an answer the caller gets "unknown" from the Runtime, or finds a job again with its key.
-     * A release that was only part of the answer is announced to the Runtime that runs now.
+     * A release that was only part of the answer is announced to the Runtime that runs now. Files stay open until
+     * the answer has left, because it is sent again while the Runtime is busy.
      */
     private fun sendAnswer(call: () -> Unit) =
-        Retry.send(callback, "answer of $invocationId", onGone = { lease?.announceIfReleased() }, call = call)
+        Retry.send(callback, "answer of $invocationId", onGone = { lease?.announceIfReleased() }, onEnd = files::close, call = call)
 }

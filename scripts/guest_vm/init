@@ -7,6 +7,10 @@
 /bin/busybox --install -s /bin
 modprobe virtio_pci
 modprobe vmw_vsock_virtio_transport || echo "GUEST: no vsock transport"
+# Tagged with the name of the directory on Android, as on the target device.
+modprobe virtiofs
+mkdir -p "/mnt/shared files"
+mount -t virtiofs Download "/mnt/shared files" || echo "GUEST: no shared directory"
 echo "GUEST: kernel $(uname -r), booted after $(cut -d' ' -f1 /proc/uptime) s"
 # Started by init and restarted when it ends, as a guest image would do.
 while true; do /bin/guest-bridge --connect vsock:2:7100; sleep 1; done &

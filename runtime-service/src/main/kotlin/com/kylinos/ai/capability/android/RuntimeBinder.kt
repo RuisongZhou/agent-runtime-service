@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.os.RemoteException
 import com.kylinos.ai.capability.RuntimeCore
 import com.kylinos.ai.capability.api.ConnectResult
@@ -18,6 +19,7 @@ import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.Delivery
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.ErrorCodes
+import com.kylinos.ai.capability.contract.FramePart
 import com.kylinos.ai.capability.contract.Hello
 import com.kylinos.ai.capability.contract.MalformedJsonException
 import com.kylinos.ai.capability.contract.Operation
@@ -27,6 +29,7 @@ import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.contract.toUtf8
 import com.kylinos.ai.capability.policy.Caller
 import com.kylinos.ai.capability.policy.Pairings
+import com.kylinos.ai.capability.spi.AttachedFile
 import java.io.Closeable
 import kotlinx.serialization.json.JsonObject
 
@@ -84,6 +87,14 @@ abstract class RuntimeBinder(private val core: RuntimeCore) : IRuntime.Stub() {
         override fun getHealth(request: ByteArray?) = submit(Operation.GET_HEALTH, request)
         override fun cancel(request: ByteArray?) = submit(Operation.CANCEL, request)
 
+        override fun callWithFiles(request: ByteArray?, files: Array<out AttachedFile?>?) {
+            if (Binder.getCallingUid() == ownerUid && request != null) core.submit(connection, Operation.CALL, request, files)
+            else files?.forEach { it?.content?.close() }
+        }
+
+        override fun openFile(fileId: String?): ParcelFileDescriptor? =
+            if (Binder.getCallingUid() == ownerUid && fileId != null) core.openFile(connection, fileId) else null
+
         override fun ackEvents(serviceId: String?, subscriptionId: String?, count: Int) {
             if (Binder.getCallingUid() == ownerUid && serviceId != null && subscriptionId != null) {
                 core.acknowledgeEvents(connection, serviceId, subscriptionId, count)
@@ -130,7 +141,7 @@ abstract class RuntimeBinder(private val core: RuntimeCore) : IRuntime.Stub() {
 
         override fun binderDied() = disconnect("the client process ended")
 
-        override fun response(message: JsonObject) = message.toUtf8().let { reply { callback.onResponse(it) } }
+        override fun response(message: JsonObject, content: FramePart?) = message.toUtf8().let { reply { callback.onResponse(it) } }
         override fun event(message: JsonObject) {
             val serviceId = message.string("serviceId") ?: return
             val bytes = message.toUtf8()

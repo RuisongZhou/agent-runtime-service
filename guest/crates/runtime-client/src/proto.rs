@@ -7,6 +7,7 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Value};
 
+use crate::bytes::Bytes;
 use crate::frame::{self, Frame};
 
 /// Name of this form in the handshake.
@@ -28,6 +29,10 @@ enum Kind {
     /// JSON text with this much nesting.
     Json(usize),
     Message(&'static Message),
+    /// The field is repeated for every item.
+    List(&'static Message),
+    /// Raw bytes of a file, which have no place in the JSON object.
+    Part,
 }
 
 struct Field {
@@ -43,26 +48,67 @@ struct Message {
     fields: &'static [Field],
 }
 
-/// `None` when the frame has something that this form has no field for. It is sent as JSON then.
-pub fn encode(frame: &Frame) -> Option<Vec<u8>> {
+/// Everything before a part of a file with `part` bytes, which comes last. `None` when the frame has something that
+/// this form has no field for. It is sent as JSON then.
+pub fn encode(frame: &Frame, part: Option<usize>) -> Option<Vec<u8>> {
     let field = FRAME.fields.iter().find(|field| field.key == frame.kind)?;
     let Kind::Message(message) = field.kind else { return None };
     let mut content = Vec::new();
-    message.write(&frame.body, &mut content).then(|| {
-        let mut output = Vec::with_capacity(content.len() + 8);
-        field.write_bytes(&content, &mut output);
-        output
-    })
+    if !message.write(&frame.body, &mut content) {
+        return None;
+    }
+    if let Some(part) = part {
+        let field = message.fields.iter().find(|field| matches!(field.kind, Kind::Part))?;
+        field.write_head(part, &mut content);
+    }
+    let mut output = Vec::with_capacity(content.len() + 8);
+    field.write_head(content.len() + part.unwrap_or(0), &mut output);
+    output.extend_from_slice(&content);
+    Some(output)
 }
 
 /// Reads a frame. Content that is not valid JSON is left out, so that a request can still be answered.
-pub fn decode(bytes: &[u8]) -> Option<Frame> {
+pub fn decode(bytes: &Bytes) -> Option<Frame> {
     read_frame(bytes, true)
 }
 
 /// The same without the JSON content, for a frame that is passed on as it is.
-pub fn decode_head(bytes: &[u8]) -> Option<Frame> {
+pub fn decode_head(bytes: &Bytes) -> Option<Frame> {
     read_frame(bytes, false)
+}
+
+/// Reads a frame of `length` bytes of which only `start` has arrived. Returns where the part of a file begins, which
+/// is the only thing that may be missing. `None` when the whole frame is needed.
+pub fn decode_start(start: &[u8], length: usize) -> Option<(Frame, usize)> {
+    let mut input = Input(start);
+    let position = |input: &Input| start.len() - input.0.len();
+    let tag = input.varint()?;
+    let field = FRAME
+        .fields
+        .iter()
+        .find(|field| (field.number, BYTES) == (tag >> 3, tag & 7))?;
+    let Kind::Message(message) = field.kind else { return None };
+    let size = input.varint()?;
+    let begin = position(&input);
+    if size != length.checked_sub(begin)? as u64 {
+        return None;
+    }
+    loop {
+        let end = position(&input);
+        let tag = input.varint()?;
+        let is_part = |field: &&Field| field.number == tag >> 3 && matches!(field.kind, Kind::Part);
+        if !message.fields.iter().any(|field| is_part(&field)) {
+            input.skip(tag)?;
+            continue;
+        }
+        let size = input.varint()?;
+        let at = position(&input);
+        if tag & 7 != BYTES || size != length.checked_sub(at)? as u64 {
+            return None;
+        }
+        let body = Input(&start[begin..end]).read(message, true, &mut None)?;
+        return Some(((field.key, body).into(), at));
+    }
 }
 
 /// Whether a frame is in this form. None of its fields starts with one of the bytes a JSON object can start with.
@@ -70,10 +116,12 @@ pub fn is_proto(content: &[u8]) -> bool {
     !matches!(content.first(), None | Some(b'{' | b' ' | b'\n' | b'\r' | b'\t'))
 }
 
-fn read_frame(bytes: &[u8], content: bool) -> Option<Frame> {
-    let mut bodies = Input(bytes).read(&FRAME, content)?.into_iter();
+fn read_frame(bytes: &Bytes, content: bool) -> Option<Frame> {
+    let mut part = None;
+    let mut bodies = Input(bytes).read(&FRAME, content, &mut part)?.into_iter();
+    let part = part.map(|part| bytes.share(part));
     match (bodies.next(), bodies.next()) {
-        (Some((kind, Value::Object(body))), None) => Some(Frame { kind, body }),
+        (Some((kind, Value::Object(body))), None) => Some(Frame { kind, body, part }),
         _ => None,
     }
 }
@@ -110,6 +158,19 @@ impl Field {
                 }
                 Cow::Owned(content)
             }
+            (Kind::List(message), Value::Array(items)) => {
+                let mut contents = Vec::with_capacity(items.len());
+                for item in items {
+                    let mut content = Vec::new();
+                    if !item.as_object().is_some_and(|item| message.write(item, &mut content)) {
+                        return false;
+                    }
+                    contents.push(content);
+                }
+                contents.iter().for_each(|content| self.write_bytes(content, output));
+                // An empty list would be lost.
+                return !contents.is_empty();
+            }
             _ => return false,
         };
         self.write_bytes(&content, output);
@@ -123,9 +184,13 @@ impl Field {
     }
 
     fn write_bytes(&self, content: &[u8], output: &mut Vec<u8>) {
-        write_varint(self.number << 3 | BYTES, output);
-        write_varint(content.len() as u64, output);
+        self.write_head(content.len(), output);
         output.extend_from_slice(content);
+    }
+
+    fn write_head(&self, length: usize, output: &mut Vec<u8>) {
+        write_varint(self.number << 3 | BYTES, output);
+        write_varint(length as u64, output);
     }
 }
 
@@ -141,7 +206,7 @@ fn write_varint(mut value: u64, output: &mut Vec<u8>) {
 struct Input<'a>(&'a [u8]);
 
 impl<'a> Input<'a> {
-    fn read(mut self, message: &Message, content: bool) -> Option<Map<String, Value>> {
+    fn read(mut self, message: &Message, content: bool, part: &mut Option<&'a [u8]>) -> Option<Map<String, Value>> {
         let mut body = Map::new();
         while !self.0.is_empty() {
             let tag = self.varint()?;
@@ -153,7 +218,17 @@ impl<'a> Input<'a> {
                 (Kind::Number, VARINT) => Value::from(self.varint()? as i64),
                 (Kind::Flag, VARINT) => Value::from(self.varint()? != 0),
                 (Kind::Text, BYTES) => Value::from(std::str::from_utf8(self.bytes()?).ok()?),
-                (Kind::Message(message), BYTES) => Value::Object(Input(self.bytes()?).read(message, content)?),
+                (Kind::Message(message), BYTES) => Value::Object(Input(self.bytes()?).read(message, content, part)?),
+                (Kind::List(message), BYTES) => {
+                    let item = Value::Object(Input(self.bytes()?).read(message, content, part)?);
+                    let items = body.entry(field.key).or_insert_with(|| Value::Array(Vec::new()));
+                    items.as_array_mut()?.push(item);
+                    continue;
+                }
+                (Kind::Part, BYTES) => match part.replace(self.bytes()?) {
+                    None => continue,
+                    Some(_) => return None,
+                },
                 (Kind::Json(depth), BYTES) => {
                     let text = self.bytes()?;
                     if !content {
@@ -250,6 +325,21 @@ const fn message(number: u64, key: &'static str, message: &'static Message) -> F
     }
 }
 
+const fn list(number: u64, key: &'static str, message: &'static Message) -> Field {
+    Field {
+        number,
+        key,
+        kind: Kind::List(message),
+    }
+}
+const fn part(number: u64) -> Field {
+    Field {
+        number,
+        key: "part",
+        kind: Kind::Part,
+    }
+}
+
 /// The keys are the kinds of frames.
 static FRAME: Message = Message {
     name: "Frame",
@@ -264,6 +354,8 @@ static FRAME: Message = Message {
         message(9, frame::ACK_EVENTS, &ACK_EVENTS),
         message(10, frame::DROP_SUBSCRIPTION, &DROP_SUBSCRIPTION),
         message(11, frame::SUBSCRIPTION_CLOSED, &SUBSCRIPTION_CLOSED),
+        message(12, frame::READ_FILE, &REQUEST),
+        message(13, frame::WRITE_FILE, &REQUEST),
     ],
 };
 static REQUEST: Message = Message {
@@ -285,6 +377,10 @@ static REQUEST: Message = Message {
         text(14, "detail"),
         flag(15, "refresh"),
         flag(16, "diagnostics"),
+        list(17, "files", &FILE),
+        text(18, "fileId"),
+        number(19, "offset"),
+        part(20),
     ],
 };
 static RESPONSE: Message = Message {
@@ -298,6 +394,8 @@ static RESPONSE: Message = Message {
         message(6, "sessionRef", &SESSION),
         message(7, "subscriptionRef", &SUBSCRIPTION),
         message(8, "error", &ERROR),
+        list(9, "files", &FILE),
+        part(10),
     ],
 };
 static PROGRESS: Message = Message {
@@ -339,6 +437,17 @@ static FILTER: Message = Message {
     name: "Filter",
     fields: &[text(1, "serviceId"), text(2, "capabilityId")],
 };
+static FILE: Message = Message {
+    name: "File",
+    fields: &[
+        text(1, "fileId"),
+        text(2, "name"),
+        number(3, "size"),
+        text(4, "mimeType"),
+        flag(5, "writable"),
+        text(6, "publicPath"),
+    ],
+};
 static JOB: Message = Message {
     name: "JobRef",
     fields: &[text(1, "serviceId"), text(2, "jobId"), text(3, "queryCapability")],
@@ -379,20 +488,60 @@ mod tests {
     }
 
     fn frame(fixture: &Value) -> Frame {
-        Frame::new(fixture["type"].as_str().unwrap(), fixture["body"].clone())
+        let mut frame = Frame::new(fixture["type"].as_str().unwrap(), fixture["body"].clone());
+        frame.part = fixture["part"].as_str().map(from_hex);
+        frame
     }
 
-    fn bytes(fixture: &Value) -> Vec<u8> {
-        let hex = fixture["protobuf"].as_str().unwrap();
+    fn bytes(fixture: &Value) -> Bytes {
+        from_hex(fixture["protobuf"].as_str().unwrap())
+    }
+
+    fn from_hex(hex: &str) -> Bytes {
         let byte = |at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
-        (0..hex.len()).step_by(2).map(byte).collect()
+        (0..hex.len()).step_by(2).map(byte).collect::<Vec<_>>().into()
+    }
+
+    fn written(frame: &Frame) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        frame.encode_as(Encoding::Protobuf).write(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn the_start_of_a_frame_is_enough_when_only_a_part_is_missing() {
+        let mut found = 0;
+        for fixture in fixtures("frames") {
+            let (whole, bytes) = (frame(&fixture), bytes(&fixture));
+            let begin = bytes.len() - whole.part.as_ref().map_or(0, |part| part.len());
+            for end in 0..=bytes.len() {
+                let expected = (whole.part.is_some() && end >= begin).then(|| {
+                    (
+                        Frame {
+                            part: None,
+                            ..whole.clone()
+                        },
+                        begin,
+                    )
+                });
+                assert_eq!(
+                    decode_start(&bytes[..end], bytes.len()),
+                    expected,
+                    "{} {end}",
+                    fixture["name"]
+                );
+                found += usize::from(expected.is_some());
+            }
+            assert_eq!(decode_start(&bytes, bytes.len() + 1), None, "a wrong length");
+        }
+        assert!(found > 0);
     }
 
     /// The fixtures have been made by the official compiler. The Runtime reads the same file.
     #[test]
     fn frames_are_read_and_written_like_the_official_compiler_does() {
         for fixture in fixtures("frames") {
-            assert_eq!(encode(&frame(&fixture)), Some(bytes(&fixture)), "{}", fixture["name"]);
+            assert_eq!(written(&frame(&fixture))[4..], *bytes(&fixture), "{}", fixture["name"]);
             assert_eq!(decode(&bytes(&fixture)), Some(frame(&fixture)), "{}", fixture["name"]);
         }
         for fixture in fixtures("readable") {
@@ -404,9 +553,8 @@ mod tests {
     fn a_frame_without_a_compact_form_is_sent_as_json() {
         for fixture in fixtures("jsonOnly") {
             let frame = frame(&fixture);
-            assert_eq!(encode(&frame), None, "{}", fixture["name"]);
-            let sent = frame.encode_as(Encoding::Protobuf);
-            assert_eq!(Frame::read(&mut sent.as_slice()).unwrap(), Some(frame));
+            assert_eq!(encode(&frame, None), None, "{}", fixture["name"]);
+            assert_eq!(Frame::read(&mut written(&frame).as_slice()).unwrap(), Some(frame));
         }
     }
 
@@ -437,7 +585,7 @@ mod tests {
                 expected.insert(current.clone(), BTreeSet::new());
             }
             if let (Some(at @ 2..), Some(fields)) = (words.iter().position(|word| *word == "="), expected.get_mut(&current)) {
-                fields.insert(words[at - 2..at + 2].join(" "));
+                fields.insert(words[..at + 2].join(" ").replace("optional ", ""));
             }
         }
         let mut actual = BTreeMap::new();
@@ -461,8 +609,9 @@ mod tests {
                 Kind::Text => "string",
                 Kind::Number => "int64",
                 Kind::Flag => "bool",
-                Kind::Json(_) => "bytes",
+                Kind::Json(_) | Kind::Part => "bytes",
                 Kind::Message(message) => message.name,
+                Kind::List(message) => &format!("repeated {}", message.name),
             };
             if (kind, name.as_str()) == ("bytes", "result") {
                 name = "result_json".to_owned();
@@ -471,7 +620,7 @@ mod tests {
         };
         messages.insert(message.name.to_owned(), message.fields.iter().map(describe).collect());
         for field in message.fields {
-            if let Kind::Message(message) = &field.kind {
+            if let Kind::Message(message) | Kind::List(message) = &field.kind {
                 collect(message, messages);
             }
         }

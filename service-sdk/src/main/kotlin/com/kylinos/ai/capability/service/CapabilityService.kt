@@ -20,6 +20,7 @@ import com.kylinos.ai.capability.contract.MalformedJsonException
 import com.kylinos.ai.capability.contract.RetryPolicy
 import com.kylinos.ai.capability.contract.ServiceDeclaration
 import com.kylinos.ai.capability.contract.toSpi
+import com.kylinos.ai.capability.service.CallFiles.Companion.close
 import com.kylinos.ai.capability.spi.CancelRequest
 import com.kylinos.ai.capability.spi.CancelResult
 import com.kylinos.ai.capability.spi.ICapabilityCallback
@@ -144,7 +145,7 @@ abstract class CapabilityService : Service() {
         }
 
         override fun invoke(request: InvokeRequest, callback: ICapabilityCallback) {
-            if (!isRuntime()) return
+            if (!isRuntime()) return request.files.orEmpty().asList().close()
             val capability = ContractVersion.parse(request.capabilityVersion)?.let { version ->
                 declaration.capabilities.firstOrNull { it.id == request.capabilityId && it.version == version }
             }
@@ -158,7 +159,9 @@ abstract class CapabilityService : Service() {
                 payload == null -> ErrorCodes.INVALID_REQUEST to "the payload is not JSON"
                 capability.retryPolicy == RetryPolicy.SAFE && request.idempotencyKey == null ->
                     ErrorCodes.INVALID_REQUEST to "idempotencyKey is required"
-                else -> JsonSchema(capability.inputSchema).firstProblem(payload)?.let { ErrorCodes.INVALID_REQUEST to it }
+                else -> (JsonSchema(capability.inputSchema).firstProblem(payload)
+                    ?: CallFiles.problem(capability.inputSchema, payload, request.files.orEmpty().map { it.name }.toSet()))
+                    ?.let { ErrorCodes.INVALID_REQUEST to it }
             }
             if (problem != null) {
                 reject(request, callback, problem.first, problem.second)
@@ -167,7 +170,7 @@ abstract class CapabilityService : Service() {
             val lease = request.holdId?.let {
                 state.holds.open(it, capability!!.exclusiveResource ?: ContractNames.RESOURCE_SYSTEM_UI, request.callerId, request.sessionId.orEmpty())
             }
-            val call = CapabilityCall(request, callback, capability!!, payload!!, lease, state.work) { state.calls.remove(it.invocationId, it) }
+            val call = CapabilityCall(request, callback, capability!!, payload!!, lease, state.work, ::getCacheDir) { state.calls.remove(it.invocationId, it) }
             state.calls[call.invocationId] = call
             try {
                 state.workers.execute { run(call) }
@@ -221,6 +224,7 @@ abstract class CapabilityService : Service() {
             it.execution = Execution.NOT_STARTED.wire
             it.holdState = request.holdId?.let { HoldState.RELEASED.wire }
         }
+        request.files.orEmpty().asList().close()
         Retry.send(callback, "rejection") { callback.onError(error) }
     }
 

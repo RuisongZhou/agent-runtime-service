@@ -7,6 +7,8 @@ data class RuntimeConfig(
     val maxInFlightPerService: Int = 32,
     /** Separate budget so that cancellation and health checks still work when calls are saturated. */
     val maxControlPerConnection: Int = 16,
+    /** Reads and uploads of files, apart from the others, so that a cancellation never waits behind them. */
+    val maxFileOperationsPerConnection: Int = 16,
     val maxConnections: Int = 64,
     /** Requests of one connection that were received but not looked at yet. */
     val maxUnreadPerConnection: Int = 64,
@@ -43,6 +45,17 @@ data class RuntimeConfig(
 
     val catalogMaxAgeMillis: Long = 5 * 60_000,
     val catalogRescanMillis: Long = 15 * 60_000,
+
+    /** Files that Services returned or callers uploaded. The ones that were not used for the longest time go first. */
+    val maxFilesPerConnection: Int = 32,
+    val maxFiles: Int = 256,
+    val fileIdleMillis: Long = 10 * 60_000,
+    /** For one look at a file, which may live on a file system that never answers. */
+    val fileTimeoutMillis: Long = 10_000,
+    /** Only uploads take space of the Runtime. */
+    val maxUploadBytes: Long = 64L * 1024 * 1024,
+    val maxUploadBytesPerConnection: Long = 256L * 1024 * 1024,
+    val maxUploadBytesTotal: Long = 1024L * 1024 * 1024,
 
     /** How long another app may take to say who it is and to receive the answer. */
     val presentMillis: Long = 3_000,

@@ -2,7 +2,9 @@ package com.kylinos.ai.capability.devicetests
 
 import android.os.Bundle
 import com.kylinos.ai.capability.client.SubscriptionListener
+import com.kylinos.ai.capability.contract.ContractLimits
 import java.io.File
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -61,6 +63,7 @@ class PerformanceTest {
             concurrency(app)
             composition(app)
             events(app)
+            files(app)
             resources(app)
             report["runtimeProcess"] = buildJsonObject {
                 val pss = Device.shell("dumpsys meminfo $RUNTIME").lines().first { "TOTAL PSS:" in it }
@@ -223,6 +226,47 @@ class PerformanceTest {
         app.sdk.listen(app.call("beta", "watch", """{"intervalMillis":0,"count":1000000}""").subscriptionRef!!, slow)
         record("events.cancelWhileASubscriberIsSlow", cancelSamples())
         assertEquals("SLOW_CONSUMER", slow.closed.poll(60, TimeUnit.SECONDS))
+    }
+
+    /** Whole files of 64 MiB. Guests ask for several parts at once, as runtime-mcp does. */
+    private fun files(app: TestApp) {
+        val size = 64 * 1024 * 1024
+        val chunk = ContractLimits.MAX_FILE_CHUNK_BYTES
+        val offsets = 0L until size step chunk.toLong()
+        fun record(name: String, more: JsonObjectBuilder.() -> Unit = {}, transfer: () -> Unit) {
+            val samples = List(10) { micros(transfer) }
+            record("files.$name", samples) {
+                put("mebibytesPerSecond", 64 * 1_000_000L / samples.sorted()[samples.size / 2])
+                more()
+            }
+        }
+        val input = """{"bytes":$size,"name":"large.bin"}"""
+        val file = app.call("alpha", "file.get", input, timeout = 60_000).files.single()
+        val buffer = ByteArray(chunk)
+        record("openedByAnApp") { app.sdk.openFile(file).use { while (it.read(buffer) >= 0) Unit } }
+        TestGuest().use { guest ->
+            val remote = guest.call("alpha", "file.get", """{"name":"large.bin"}""", timeout = 60_000).files.single()
+            val part = ByteArray(chunk)
+            for (window in listOf(1, 4)) {
+                fun transfer(offsets: Iterable<Long>, ask: (Long) -> CompletableFuture<*>) {
+                    val parts = ArrayDeque<CompletableFuture<*>>()
+                    for (offset in offsets) {
+                        if (parts.size == window) parts.removeFirst().get(10, TimeUnit.SECONDS)
+                        parts += ask(offset)
+                    }
+                    parts.forEach { it.get(10, TimeUnit.SECONDS) }
+                }
+                record("readByAGuest.$window", { put("partsAtOnce", window) }) {
+                    transfer(offsets) { guest.startRead(remote.fileId, it) }
+                }
+                record("writtenByAGuest.$window", { put("partsAtOnce", window) }) {
+                    val id = guest.write(part).result!!.text("fileId")
+                    transfer(offsets.drop(1)) { guest.request("writeFile", """"fileId":"$id","offset":$it""", part = part).second.thenAccept(::assertOk) }
+                    // The file only goes away with a call that takes it, and the space is limited.
+                    guest.call("alpha", "nothing", extra = ""","files":[{"fileId":"$id","name":"a","size":$size}]""")
+                }
+            }
+        }
     }
 
     private fun resources(app: TestApp) {

@@ -3,12 +3,13 @@
 //! `serve` runs commands for whoever connects, which lets a test script drive a virtual machine that
 //! has no shell. `run` is the other end. `bench` measures calls through the Bridge.
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use runtime_client::{Call, Client, Context, Endpoint, Frame, Notice, Stream};
+use runtime_client::{Call, Client, Context, Endpoint, Frame, Notice, Stream, Upload};
 use serde_json::{Value, json};
 
 const USAGE: &str = "\
@@ -16,6 +17,7 @@ usage: guest-testkit serve ENDPOINT
        guest-testkit run ENDPOINT COMMAND [ARGUMENT...]
        guest-testkit bench ENDPOINT SERVICE COUNT THREADS [BYTES]
        guest-testkit bench-events ENDPOINT SERVICE COUNT
+       guest-testkit bench-files ENDPOINT SERVICE COUNT BYTES
 ";
 
 fn main() -> ExitCode {
@@ -28,6 +30,7 @@ fn main() -> ExitCode {
             bench(endpoint, service, count, threads, rest.first().unwrap_or(&"0"))
         }
         ["bench-events", endpoint, service, count] => bench_events(endpoint, service, count),
+        ["bench-files", endpoint, service, count, bytes] => bench_files(endpoint, service, count, bytes),
         _ => Err(USAGE.into()),
     };
     result.unwrap_or_else(|error| {
@@ -119,6 +122,7 @@ fn request(service: &str, capability: &str, data: Value) -> Call {
         data,
         context: Context::default(),
         idempotency_key: None,
+        files: Vec::new(),
         timeout: Duration::from_secs(30),
     }
 }
@@ -187,6 +191,50 @@ fn bench_events(endpoint: &str, service: &str, count: &str) -> Outcome {
     }
     let mut report = summary(samples, started.elapsed());
     report["gaps"] = json!(gaps);
+    println!("{report}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Transfers a whole file again and again. Only the transfer counts, not what the Service does with the file.
+fn bench_files(endpoint: &str, service: &str, count: &str, bytes: &str) -> Outcome {
+    let (count, bytes): (usize, u64) = (count.parse()?, bytes.parse()?);
+    let (client, _notices) = open(endpoint)?;
+    let until = || Instant::now() + Duration::from_secs(120);
+    let mut report = json!({"bytes": bytes});
+    let mut record = |name: &str, samples: Vec<Duration>| {
+        let total = samples.iter().sum();
+        report[name] = summary(samples, total);
+        report[name]["mebibytesPerSecond"] = json!((bytes as f64 * count as f64 / 1_048_576.0 / total.as_secs_f64()).round());
+    };
+    let answer = client.call(request(service, "file.get", json!({"bytes": bytes}))).wait();
+    let file = answer.body["files"][0]["fileId"].as_str().ok_or("no file")?.to_owned();
+    // From file to file, like an Agent.
+    let path = std::env::temp_dir().join(runtime_client::new_id());
+    let mut copy = File::options().read(true).write(true).create_new(true).open(&path)?;
+    std::fs::remove_file(&path)?;
+    let mut samples = Vec::with_capacity(count);
+    for _ in 0..count {
+        let started = Instant::now();
+        client.download(&file, bytes, &mut copy, until())?;
+        samples.push(started.elapsed());
+    }
+    record("received", samples);
+    let mut samples = Vec::with_capacity(count);
+    for _ in 0..count {
+        let started = Instant::now();
+        let file = client.upload(&copy, bytes, until())?;
+        samples.push(started.elapsed());
+        // An upload only goes away with a call that takes it, and the space is limited.
+        let mut call = request(service, "nothing", json!({}));
+        call.files.push(Upload {
+            file_id: file,
+            name: "a".to_owned(),
+            size: bytes,
+            mime_type: None,
+        });
+        client.call(call).wait();
+    }
+    record("sent", samples);
     println!("{report}");
     Ok(ExitCode::SUCCESS)
 }

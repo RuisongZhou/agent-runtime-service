@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use guest_bridge::{Bridge, Config};
-use runtime_client::frame::{self, Encoding, Frame};
-use runtime_client::{Call, Client, Context, Endpoint, Listener, Notice, Status, Stream, proto};
+use runtime_client::frame::{self, Encoded, Encoding, Frame};
+use runtime_client::{Call, Client, Content, Context, Endpoint, Listener, Notice, Status, Stream, proto};
 use serde_json::{Value, json};
 
 const SHORT: Duration = Duration::from_secs(3);
@@ -123,6 +123,7 @@ fn call(name: &str) -> Call {
             project_id: None,
         },
         idempotency_key: None,
+        files: Vec::new(),
         timeout: SHORT,
     }
 }
@@ -331,7 +332,7 @@ fn clients_and_runtimes_with_and_without_the_compact_form_work_together() {
         let mut client = raw_client(&setup, inside);
         // Sends a frame and returns how it arrives on the other side.
         let pass = |from: &mut Stream, to: &mut Stream, sent: &Frame, encoding| {
-            std::io::Write::write_all(from, &sent.encode_as(encoding)).unwrap();
+            sent.encode_as(encoding).write(from).unwrap();
             let content = frame::read_content(to).unwrap().unwrap();
             assert_eq!(&Frame::parse(&content), sent, "{inside:?} {host:?}");
             proto::is_proto(&content)
@@ -381,7 +382,7 @@ fn compact_content_is_not_touched_and_only_the_runtime_judges_it() {
     let mut client = raw_client(&setup, Encoding::Protobuf);
     let request = |content: &str| {
         let body = json!({"requestId": "r", "payload": {"encoding": "application/json", "data": "?".repeat(content.len() - 2)}});
-        let bytes = proto::encode(&Frame::new(frame::CALL, body)).unwrap();
+        let bytes = proto::encode(&Frame::new(frame::CALL, body), None).unwrap();
         let placeholder = format!("\"{}\"", "?".repeat(content.len() - 2));
         let at = bytes
             .windows(content.len())
@@ -391,8 +392,8 @@ fn compact_content_is_not_touched_and_only_the_runtime_judges_it() {
     };
     for content in [r#" {"b" : 1e999, "a":[ ] } "#, "{\"a\":NaN}"] {
         let sent = request(content);
-        std::io::Write::write_all(&mut client, &frame::with_length(&sent)).unwrap();
-        assert_eq!(frame::read_content(&mut runtime.0).unwrap().unwrap(), sent);
+        Encoded::new(&sent, Content::default()).write(&mut client).unwrap();
+        assert_eq!(*frame::read_content(&mut runtime.0).unwrap().unwrap(), sent);
         runtime.send(frame::RESPONSE, json!({"requestId": "r", "status": "ok"}));
         assert_eq!(Frame::read(&mut client).unwrap().unwrap().kind, frame::RESPONSE);
     }
@@ -405,9 +406,9 @@ fn a_request_that_only_fits_in_the_compact_form_does_not_end_the_connection() {
     let mut client = raw_client(&setup, Encoding::Protobuf);
     let data = "x".repeat(frame::MAX_FRAME_BYTES - 64);
     let large = Frame::new(frame::CALL, json!({"requestId": "large", "payload": {"data": data}}));
-    let bytes = large.encode_as(Encoding::Protobuf);
-    assert!(bytes.len() <= 4 + frame::MAX_FRAME_BYTES && large.encode().len() > 4 + frame::MAX_FRAME_BYTES);
-    std::io::Write::write_all(&mut client, &bytes).unwrap();
+    let compact = large.encode_as(Encoding::Protobuf);
+    assert!(compact.fits() && !large.encode().fits());
+    compact.write(&mut client).unwrap();
     let refusal = Frame::read(&mut client).unwrap().unwrap();
     assert_eq!(refusal.body["error"]["message"], "the request is too large");
     Frame::new(frame::GET_HEALTH, json!({"requestId": "small"}))
@@ -526,4 +527,108 @@ fn a_client_that_never_introduces_itself_is_disconnected() {
     let mut silent = endpoint(&setup.directory, "down").connect().unwrap();
     silent.set_read_timeout(SHORT).unwrap();
     assert_eq!(Frame::read(&mut silent).unwrap(), None);
+}
+
+#[test]
+fn parts_of_files_need_the_compact_form_on_both_sides() {
+    use Encoding::{Json, Protobuf};
+    for (inside, host) in [(Json, Json), (Json, Protobuf), (Protobuf, Json)] {
+        let setup = Setup::new();
+        let _runtime = setup.accept_with("one", host);
+        let mut client = raw_client(&setup, inside);
+        for kind in [frame::READ_FILE, frame::WRITE_FILE] {
+            let mut request = Frame::new(kind, json!({"requestId": kind, "fileId": "f-1", "offset": 0}));
+            request.part = Some(vec![1].into());
+            request.encode_as(inside).write(&mut client).unwrap();
+            let refusal = Frame::read(&mut client).unwrap().unwrap();
+            assert_eq!(
+                (refusal.text("requestId"), &refusal.body["error"]["message"]),
+                (Some(kind), &json!("parts of files need the protobuf encoding")),
+                "{inside:?} {host:?}"
+            );
+        }
+    }
+}
+
+/// Keeps one file as the Runtime would. It is busy for every third request.
+fn keep_file(mut runtime: Runtime, mut file: Vec<u8>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        for count in 1.. {
+            let request = match Frame::read(&mut runtime.0) {
+                Ok(Some(request)) if request.kind != frame::PING => request,
+                Ok(Some(_)) => continue,
+                _ => break,
+            };
+            let id = json!(request.text("requestId"));
+            if count % 3 == 0 {
+                let error = json!({"code": "RESOURCE_EXHAUSTED", "message": "busy", "execution": "not_started"});
+                runtime.send(frame::RESPONSE, json!({"requestId": id, "status": "error", "error": error}));
+                continue;
+            }
+            let offset = request.body["offset"].as_u64().unwrap() as usize;
+            let result;
+            let part = if request.kind == frame::WRITE_FILE {
+                let part = request.part.expect("a request to write has a part");
+                assert_eq!(
+                    request.body.contains_key("fileId"),
+                    offset > 0,
+                    "only the first part starts a file"
+                );
+                if offset == 0 {
+                    file.clear();
+                }
+                file.resize(file.len().max(offset + part.len()), 0);
+                file[offset..offset + part.len()].copy_from_slice(&part);
+                result = json!({"fileId": "f-1"});
+                None
+            } else {
+                assert_eq!(request.kind, frame::READ_FILE);
+                assert_eq!(request.body["fileId"], "f-1");
+                let end = file.len().min(offset + frame::MAX_PART_BYTES);
+                result = json!({"eof": end == file.len()});
+                Some(file[offset.min(end)..end].to_vec().into())
+            };
+            let mut answer = Frame::new(frame::RESPONSE, json!({"requestId": id, "status": "ok", "result": result}));
+            answer.part = part;
+            answer.encode_as(Encoding::Protobuf).write(&mut runtime.0).unwrap();
+        }
+        file
+    })
+}
+
+#[test]
+fn files_of_every_size_arrive_unchanged_in_both_directions() {
+    let part = frame::MAX_PART_BYTES;
+    for size in [0, 1, part - 1, part, part + 1, 9 * part + 7] {
+        let setup = Setup::new();
+        let runtime = keep_file(setup.accept_with("one", Encoding::Protobuf), Vec::new());
+        let (client, _) = setup.client();
+        let bytes: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
+        let until = Instant::now() + SHORT;
+        let id = client.upload(bytes.as_slice(), size as u64, until).unwrap();
+        assert_eq!(id, "f-1");
+        let mut copy = Vec::new();
+        client.download(&id, size as u64, &mut copy, until).unwrap();
+        assert!(copy == bytes, "{size} bytes came back different");
+        client.close();
+        drop(setup);
+        drop(runtime);
+    }
+}
+
+#[test]
+fn transfers_say_why_they_fail() {
+    let setup = Setup::new();
+    let _runtime = keep_file(setup.accept_with("one", Encoding::Protobuf), vec![7; 10]);
+    let (client, _) = setup.client();
+    let until = Instant::now() + SHORT;
+    let changed = Err("the file changed while it was read".to_owned());
+    assert_eq!(client.download("f-1", 11, &mut Vec::new(), until), changed);
+    assert_eq!(client.upload([0u8; 10].as_slice(), 11, until).map(|_| ()), changed);
+
+    let setup = Setup::new();
+    let _silent = setup.accept_with("one", Encoding::Protobuf);
+    let (client, _) = setup.client();
+    let late = client.download("f-1", 10, &mut Vec::new(), Instant::now() + Duration::from_millis(20));
+    assert_eq!(late, Err("there was no time left".to_owned()));
 }

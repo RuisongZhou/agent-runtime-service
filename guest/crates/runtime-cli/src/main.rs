@@ -117,6 +117,7 @@ fn run() -> Result<ExitCode, String> {
                 data: serde_json::from_str(data).map_err(|error| format!("arguments are not JSON: {error}"))?,
                 context: arguments.context(),
                 idempotency_key: arguments.text("key"),
+                files: Vec::new(),
                 timeout,
             });
             let response = pending.wait();

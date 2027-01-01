@@ -2,14 +2,18 @@ package com.kylinos.ai.capability.connection
 
 import com.kylinos.ai.capability.RuntimeConfig
 import com.kylinos.ai.capability.RuntimeCore
+import com.kylinos.ai.capability.contract.EnvelopeCodec
+import com.kylinos.ai.capability.contract.ErrorCodes
 import com.kylinos.ai.capability.contract.Frame
 import com.kylinos.ai.capability.contract.FrameException
+import com.kylinos.ai.capability.contract.FramePart
 import com.kylinos.ai.capability.contract.FrameReader
 import com.kylinos.ai.capability.contract.Frames
 import com.kylinos.ai.capability.contract.Hello
 import com.kylinos.ai.capability.contract.MalformedJsonException
 import com.kylinos.ai.capability.contract.Operation
 import com.kylinos.ai.capability.contract.ProtoFrames
+import com.kylinos.ai.capability.contract.RuntimeResponse
 import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.contract.wireValueOrNull
 import com.kylinos.ai.capability.policy.Caller
@@ -111,7 +115,7 @@ class GuestSession(
     private fun handle(connection: ClientConnection, frame: Frame) {
         val operation = wireValueOrNull<Operation>(frame.type)
         when {
-            operation != null -> core.submit(connection, operation, frame.body)
+            operation != null -> core.submit(connection, operation, frame.body, frame.part)
             frame.type == Frames.ACK_EVENTS -> {
                 val service = frame.body.string("serviceId")
                 val subscription = frame.body.string("subscriptionId")
@@ -152,7 +156,13 @@ class GuestSession(
     }
 
     private val channel = object : ClientChannel {
-        override fun response(message: JsonObject) = writer.control(Frames.RESPONSE, message)
+        override fun response(message: JsonObject, content: FramePart?) = when {
+            content == null -> writer.control(Frames.RESPONSE, message)
+            compact -> writer.file(Frames.RESPONSE, message, content)
+            else -> writer.control(Frames.RESPONSE, EnvelopeCodec.encodeResponse(RuntimeResponse.notStarted(
+                message.string("requestId")!!, ErrorCodes.INVALID_REQUEST, "parts of files need the protobuf encoding",
+            )))
+        }
         override fun progress(message: JsonObject) = writer.droppable(Frames.PROGRESS, message)
         override fun event(message: JsonObject) = writer.event(Frames.EVENT, message, message.string("serviceId"))
         override fun subscriptionClosed(message: JsonObject) = writer.event(Frames.SUBSCRIPTION_CLOSED, message)
@@ -162,11 +172,12 @@ class GuestSession(
         override fun close(reason: String) = writer.finish(reason)
     }
 
-    /** Writes responses and notices ahead of events. A peer that stops reading loses the connection. */
+    /** Writes responses and notices ahead of events, and content of files last. A peer that stops reading loses the connection. */
     private inner class FrameWriter(private val output: OutputStream) {
         private val lock = Object()
         private val control = ArrayDeque<Queued>()
         private val events = ArrayDeque<Queued>()
+        private val files = ArrayDeque<Queued>()
         private var queuedBytes = 0
         private var finished = false
 
@@ -175,9 +186,13 @@ class GuestSession(
         /** Bounded by the event window of each subscription. */
         fun event(type: String, body: JsonObject, content: String? = null) = enqueue(events, Queued(Frames.encode(type, body, compact), content))
 
+        /** Bounded by the file operations of the connection. */
+        fun file(type: String, body: JsonObject, part: FramePart) =
+            enqueue(files, Queued(Frames.encodeHead(type, body, compact = true, part.size), part = part))
+
         /** Also covers subscriptions that ended before, which nobody else remembers. */
         fun withhold(services: Set<String>) = synchronized(lock) {
-            events.filter { it.content in services }.forEach { queuedBytes -= it.bytes.size }
+            events.filter { it.content in services }.forEach { queuedBytes -= it.size }
             events.removeAll { it.content in services }
             Unit
         }
@@ -191,7 +206,7 @@ class GuestSession(
             val overflow = synchronized(lock) {
                 if (finished) return
                 queue.addLast(frame)
-                queuedBytes += frame.bytes.size
+                queuedBytes += frame.size
                 lock.notifyAll()
                 control.size > MAX_CONTROL_FRAMES || queuedBytes > MAX_QUEUED_BYTES
             }
@@ -216,10 +231,14 @@ class GuestSession(
             try {
                 while (true) {
                     val frame = synchronized(lock) {
-                        while (control.isEmpty() && events.isEmpty() && !finished) lock.wait()
-                        (control.removeFirstOrNull() ?: events.removeFirstOrNull())?.also { queuedBytes -= it.bytes.size }
+                        while (control.isEmpty() && events.isEmpty() && files.isEmpty() && !finished) lock.wait()
+                        (control.removeFirstOrNull() ?: events.removeFirstOrNull() ?: files.removeFirstOrNull())?.also { queuedBytes -= it.size }
                     } ?: break
                     output.write(frame.bytes)
+                    frame.part?.let {
+                        output.write(it.buffer, it.offset, it.size)
+                        it.release()
+                    }
                     output.flush()
                 }
             } catch (e: IOException) {
@@ -230,8 +249,10 @@ class GuestSession(
         }
     }
 
-    /** [content] is the Service whose content it carries. Notices of the platform have none. */
-    private class Queued(val bytes: ByteArray, val content: String? = null)
+    /** [content] is the Service whose content it carries. Notices of the platform have none. [part] follows the [bytes]. */
+    private class Queued(val bytes: ByteArray, val content: String? = null, val part: FramePart? = null) {
+        val size = bytes.size + (part?.size ?: 0)
+    }
 
     private companion object {
         val EMPTY = JsonObject(emptyMap())

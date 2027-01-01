@@ -2,7 +2,7 @@
 // the frames mean.
 //
 // A field stands for the JSON field of the same name and is sent whenever that one would be, even when it is empty.
-// Fields of type bytes hold JSON text. The format may only grow: a number never gets another meaning.
+// Fields of type bytes hold JSON text, except for parts of files. The format may only grow: a number never gets another meaning.
 syntax = "proto3";
 
 package com.kylinos.ai.capability.wire;
@@ -22,6 +22,8 @@ message Frame {
     AckEvents ack_events = 9;
     DropSubscription drop_subscription = 10;
     SubscriptionClosed subscription_closed = 11;
+    Request read_file = 12;
+    Request write_file = 13;
   }
 }
 
@@ -43,6 +45,11 @@ message Request {
   optional string detail = 14;
   optional bool refresh = 15;
   optional bool diagnostics = 16;
+  repeated File files = 17;
+  optional string file_id = 18;
+  optional int64 offset = 19;
+  // Raw bytes of a file, which JSON cannot carry. Senders put them last, readers accept them anywhere.
+  optional bytes part = 20;
 }
 
 message Response {
@@ -55,6 +62,9 @@ message Response {
   optional SessionRef session_ref = 6;
   optional SubscriptionRef subscription_ref = 7;
   optional Error error = 8;
+  repeated File files = 9;
+  // Like the one of a request.
+  optional bytes part = 10;
 }
 
 message Progress {
@@ -97,6 +107,15 @@ message Payload {
 message Filter {
   optional string service_id = 1;
   optional string capability_id = 2;
+}
+
+message File {
+  optional string file_id = 1;
+  optional string name = 2;
+  optional int64 size = 3;
+  optional string mime_type = 4;
+  optional bool writable = 5;
+  optional string public_path = 6;
 }
 
 message JobRef {

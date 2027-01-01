@@ -135,4 +135,29 @@ class ServiceSdkTest {
         )) assertNotNull(value, problem(schema, value))
         assertFalse(problem(schema, """{"name":"secret"}""")!!.contains("secret"))
     }
+
+    @Test
+    fun everyFileParameterNeedsItsFileAndEveryFileAParameter() {
+        fun json(text: String) = Json.parseToJsonElement(text).jsonObject
+        val schema = json(
+            """{"properties":{"doc":{"type":"string","x-file":{}},"all":{"type":"array","items":{"type":"string","x-file":{}}},"title":{"type":"string"}}}""",
+        )
+        fun problem(payload: String, vararg files: String) = CallFiles.problem(schema, json(payload), files.toSet())
+        assertNull(problem("""{"title":"a"}"""))
+        assertNull(problem("""{"doc":"a","title":"b"}""", "a"))
+        assertNull(problem("""{"doc":"a","all":["b","c"]}""", "a", "b", "c"))
+        assertEquals("$.doc names a file that was not sent", problem("""{"doc":"a"}"""))
+        assertEquals("$.all names a file that was not sent", problem("""{"all":["a","b"]}""", "a"))
+        assertEquals("a file was sent that no parameter names", problem("""{"title":"a"}""", "a"))
+        assertEquals("a file was sent that no parameter names", CallFiles.problem(json("{}"), json("{}"), setOf("a")))
+    }
+
+    @Test
+    fun onlyFilesInPublicDirectoriesHaveAPublicPath() {
+        val root = "/storage/emulated/0"
+        assertEquals("Download/a b/报告.pdf", CallFiles.publicPath("$root/Download/a b/报告.pdf", root))
+        for (path in listOf("$root/a.pdf", "$root/Android/data/app/files/a.pdf", "/data/user/0/app/files/a.pdf", "/storage/emulated/01/Download/a.pdf")) {
+            assertNull(path, CallFiles.publicPath(path, root))
+        }
+    }
 }

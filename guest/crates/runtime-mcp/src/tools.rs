@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use runtime_client::{Response, Status};
 use serde_json::{Map, Value, json};
 
+use crate::files::{self, Parameter};
+
 /// Metadata key for the idempotency key of `safe` capabilities, in requests and results.
 pub const KEY_META: &str = "com.kylinos.ai.capability/idempotencyKey";
 
@@ -15,6 +17,7 @@ pub struct Target {
     pub version: String,
     /// The capability deduplicates by key, so the caller must be told the key it used.
     pub keyed: bool,
+    pub files: Vec<Parameter>,
 }
 
 /// Tools by name with the capability each one calls.
@@ -46,12 +49,14 @@ impl Catalog {
                     format!("_v{major}")
                 };
                 let name = catalog.free_name(&format!("{service_id}__{id}{suffix}"));
+                let mut schema = object_schema(&capability["inputSchema"]);
+                let files = files::parameters(&mut schema);
                 let retry = capability["retryPolicy"].as_str().unwrap_or("unsafe");
                 catalog.tools.push(json!({
                     "name": name,
                     "title": capability["name"],
                     "description": description(service, capability),
-                    "inputSchema": object_schema(&capability["inputSchema"]),
+                    "inputSchema": schema,
                     "annotations": {
                         "readOnlyHint": retry == "read_only",
                         "idempotentHint": retry != "unsafe",
@@ -62,6 +67,7 @@ impl Catalog {
                     capability: id.to_owned(),
                     version: version.to_owned(),
                     keyed: retry == "safe",
+                    files,
                 };
                 catalog.targets.insert(name, target);
             }
@@ -151,10 +157,10 @@ fn description(service: &Value, capability: &Value) -> String {
 }
 
 /// MCP requires an object schema at the top level.
-fn object_schema(schema: &Value) -> Value {
+fn object_schema(schema: &Value) -> Map<String, Value> {
     let mut schema = schema.as_object().cloned().unwrap_or_default();
     schema.insert("type".to_owned(), json!("object"));
-    Value::Object(schema)
+    schema
 }
 
 pub fn result(response: &Response, key: Option<&str>) -> Value {

@@ -15,13 +15,20 @@
     {"name": "event", "type": "event", "body": {"serviceId": "memory", "subscriptionId": "sub-1", "sequence": 9223372036854775807, "cursor": "", "payload": {"encoding": "application/json", "data": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}, "protobuf": "42fd010a066d656d6f727912057375622d3118ffffffffffffffff7f22002adf010a106170706c69636174696f6e2f6a736f6e12ca0122787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787822"},
     {"name": "acknowledgement", "type": "ackEvents", "body": {"serviceId": "memory", "subscriptionId": "sub-1", "count": 300}, "protobuf": "4a120a066d656d6f727912057375622d3118ac02"},
     {"name": "dropped subscription", "type": "dropSubscription", "body": {"serviceId": "memory", "subscriptionId": "sub-1"}, "protobuf": "520f0a066d656d6f727912057375622d31"},
-    {"name": "closed subscription", "type": "subscriptionClosed", "body": {"serviceId": "memory", "subscriptionId": "sub-1", "reason": "SLOW_CONSUMER", "lastSequence": -1}, "protobuf": "5a290a066d656d6f727912057375622d311a0d534c4f575f434f4e53554d455220ffffffffffffffffff01"}
+    {"name": "closed subscription", "type": "subscriptionClosed", "body": {"serviceId": "memory", "subscriptionId": "sub-1", "reason": "SLOW_CONSUMER", "lastSequence": -1}, "protobuf": "5a290a066d656d6f727912057375622d311a0d534c4f575f434f4e53554d455220ffffffffffffffffff01"},
+    {"name": "call with files", "type": "call", "body": {"requestId": "req-110", "protocolVersion": "1", "deadline": "2026-12-22T02:00:05Z", "serviceId": "docs", "capabilityId": "doc.save", "capabilityVersion": "1.0", "payload": {"encoding": "application/json", "data": {"doc": "报告.pdf"}}, "files": [{"fileId": "file-1", "name": "报告.pdf", "size": 0, "mimeType": "application/pdf"}, {"fileId": "file-2", "name": "b", "size": 4294967296}]}, "protobuf": "1a9f010a077265712d3131301201311a14323032362d31322d32325430323a30303a30355a3204646f63733a08646f632e736176654203312e3052280a106170706c69636174696f6e2f6a736f6e12147b22646f63223a22e68aa5e5918a2e706466227d8a01270a0666696c652d31120ae68aa5e5918a2e7064661800220f6170706c69636174696f6e2f7064668a01110a0666696c652d32120162188080808010"},
+    {"name": "answer with files", "type": "response", "body": {"requestId": "req-110", "status": "ok", "result": {"encoding": "application/json", "data": {}}, "files": [{"fileId": "file-3", "name": "a.txt", "size": 3, "writable": true, "publicPath": "Download/a.txt"}]}, "protobuf": "324a0a077265712d31313012026f6b1a160a106170706c69636174696f6e2f6a736f6e12027b7d4a230a0666696c652d331205612e74787418032801320e446f776e6c6f61642f612e747874"},
+    {"name": "request for a part", "type": "readFile", "body": {"requestId": "req-111", "protocolVersion": "1", "deadline": "2026-12-22T02:00:05Z", "fileId": "file-3", "offset": 262144}, "protobuf": "62300a077265712d3131311201311a14323032362d31322d32325430323a30303a30355a92010666696c652d339801808010"},
+    {"name": "answer with a part", "type": "response", "body": {"requestId": "req-111", "status": "ok", "result": {"eof": true}}, "part": "0001feff", "protobuf": "32210a077265712d31313112026f6b220c7b22656f66223a747275657d52040001feff"},
+    {"name": "answer with an empty part", "type": "response", "body": {"requestId": "req-111", "status": "ok", "result": {"eof": true}}, "part": "", "protobuf": "321d0a077265712d31313112026f6b220c7b22656f66223a747275657d5200"},
+    {"name": "first part of a new file", "type": "writeFile", "body": {"requestId": "req-112", "protocolVersion": "1", "deadline": "2026-12-22T02:00:05Z", "offset": 0}, "part": "7b00ff", "protobuf": "6a2b0a077265712d3131321201311a14323032362d31322d32325430323a30303a30355a980100a201037b00ff"}
   ],
   "readable": [
     {"name": "fields of a later version are skipped", "type": "getHealth", "body": {"requestId": "req-103", "protocolVersion": "1", "deadline": "2026-12-22T02:00:05Z", "serviceId": "ocr"}, "protobuf": "224b0a077265712d3130331201311a14323032362d31322d32325430323a30303a30355a32036f6372c10c0700000000000000cd0c07000000d20c056c61746572d80cf9ffffffffffffffff019a06056c61746572"},
     {"name": "content that is not valid JSON is left out", "type": "call", "body": {"requestId": "r", "payload": {"encoding": "application/json"}}, "protobuf": "1a220a0172521d0a106170706c69636174696f6e2f6a736f6e12097b2261223a4e614e7d"},
     {"name": "content that is nested too deeply is left out", "type": "call", "body": {"requestId": "r", "payload": {"encoding": "application/json"}}, "protobuf": "1a5b0a017252560a106170706c69636174696f6e2f6a736f6e12425b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d"},
-    {"name": "content that is not UTF-8 is left out", "type": "call", "body": {"requestId": "r", "payload": {"encoding": "application/json"}}, "protobuf": "1a1c0a017252170a106170706c69636174696f6e2f6a736f6e120322ff22"}
+    {"name": "content that is not UTF-8 is left out", "type": "call", "body": {"requestId": "r", "payload": {"encoding": "application/json"}}, "protobuf": "1a1c0a017252170a106170706c69636174696f6e2f6a736f6e120322ff22"},
+    {"name": "a part that does not come last", "type": "response", "body": {"requestId": "r"}, "part": "0102", "protobuf": "3207520201020a0172"}
   ],
   "jsonOnly": [
     {"name": "field without a compact form", "type": "call", "body": {"requestId": "r", "later": 1}},
@@ -31,7 +38,9 @@
     {"name": "null", "type": "call", "body": {"sessionId": null}},
     {"name": "fraction", "type": "progress", "body": {"sequence": 1.5}},
     {"name": "number out of range", "type": "progress", "body": {"sequence": 9223372036854775808}},
-    {"name": "frame of the connection", "type": "ping", "body": {}}
+    {"name": "frame of the connection", "type": "ping", "body": {}},
+    {"name": "empty list", "type": "call", "body": {"requestId": "r", "files": []}},
+    {"name": "list with something else than files", "type": "call", "body": {"requestId": "r", "files": [{"fileId": "f"}, 1]}}
   ],
   "malformed": [
     {"name": "no body", "protobuf": "9a060141"},
@@ -45,6 +54,8 @@
     {"name": "field of another type", "protobuf": "1a020801"},
     {"name": "field number zero", "protobuf": "1a020001"},
     {"name": "group", "protobuf": "1a02c30c"},
-    {"name": "text that is not UTF-8", "protobuf": "1a030a01ff"}
+    {"name": "text that is not UTF-8", "protobuf": "1a030a01ff"},
+    {"name": "two parts", "protobuf": "32085202010252020102"},
+    {"name": "part is cut off", "protobuf": "320452030102"}
   ]
 }

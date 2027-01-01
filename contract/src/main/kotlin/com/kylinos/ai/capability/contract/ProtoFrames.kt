@@ -3,6 +3,7 @@ package com.kylinos.ai.capability.contract
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -18,21 +19,29 @@ object ProtoFrames {
     /** Name of this form in the handshake. */
     const val ENCODING = "protobuf"
 
-    /** Null when the frame has something that this form has no field for. It is sent as JSON then. */
-    fun encode(type: String, body: JsonObject): ByteArray? {
-        val output = ByteArrayOutputStream()
+    /**
+     * Null when the frame has something that this form has no field for. It is sent as JSON then. With [partSize],
+     * that many bytes of a file have to follow the result.
+     */
+    fun encode(type: String, body: JsonObject, partSize: Int? = null): ByteArray? {
         val field = FRAME.fields.find { it.key == type } ?: return null
-        return if (write(field, body, output)) output.toByteArray() else null
+        val content = ByteArrayOutputStream()
+        if (!write(field.message!!, body, content)) return null
+        if (partSize != null) content.writeHead(field.message.fields.find { it.kind == Kind.PART } ?: return null, partSize)
+        val output = ByteArrayOutputStream(content.size() + MAX_HEAD_BYTES)
+        output.writeHead(field, content.size() + (partSize ?: 0))
+        content.writeTo(output)
+        return output.toByteArray()
     }
 
     /**
      * JSON content is checked and kept as text. Content that is not valid is left out, so that the request can still
-     * be answered. Throws [MalformedJsonException] when the frame itself cannot be read.
+     * be answered. The part of a file stays in [bytes]. Throws [MalformedJsonException] when the frame itself cannot be read.
      */
-    fun decode(bytes: ByteArray): Frame {
-        val body = Input(bytes, 0, bytes.size).read(FRAME)
-        val (type, content) = body.entries.singleOrNull() ?: throw MalformedJsonException("expected one body")
-        return Frame(type, content as JsonObject)
+    fun decode(bytes: ByteArray, size: Int = bytes.size): Frame {
+        val input = Input(bytes, 0, size)
+        val (type, content) = input.read(FRAME).entries.singleOrNull() ?: throw MalformedJsonException("expected one body")
+        return Frame(type, content as JsonObject, input.part)
     }
 
     /** Whether a frame is in this form. No field of [FRAME] starts with one of the bytes a JSON object can start with. */
@@ -62,6 +71,15 @@ object ProtoFrames {
                 if (value !is JsonObject || !write(field.message!!, value, content)) return false
                 output.write(field, content.toByteArray())
             }
+            Kind.LIST -> {
+                val items = (value as? JsonArray)?.ifEmpty { null } ?: return false
+                for (item in items) {
+                    val content = ByteArrayOutputStream()
+                    if (item !is JsonObject || !write(field.message!!, item, content)) return false
+                    output.write(field, content.toByteArray())
+                }
+            }
+            Kind.PART -> return false
         }
         return true
     }
@@ -72,9 +90,13 @@ object ProtoFrames {
     }
 
     private fun ByteArrayOutputStream.write(field: Field, content: ByteArray) {
-        writeVarint(field.number.toLong() shl 3 or BYTES.toLong())
-        writeVarint(content.size.toLong())
+        writeHead(field, content.size)
         write(content, 0, content.size)
+    }
+
+    private fun ByteArrayOutputStream.writeHead(field: Field, size: Int) {
+        writeVarint(field.number.toLong() shl 3 or BYTES.toLong())
+        writeVarint(size.toLong())
     }
 
     private fun ByteArrayOutputStream.writeVarint(value: Long) {
@@ -87,6 +109,10 @@ object ProtoFrames {
     }
 
     private class Input(private val bytes: ByteArray, private var at: Int, private val end: Int) {
+        /** The only thing that has no place in the JSON object. */
+        var part: FramePart? = null
+            private set
+
         fun read(message: Message): JsonObject {
             val body = LinkedHashMap<String, JsonElement>()
             while (at < end) {
@@ -100,6 +126,10 @@ object ProtoFrames {
                 }
                 if (type != if (field.kind == Kind.NUMBER || field.kind == Kind.FLAG) VARINT else BYTES) malformed()
                 val value = value(field) ?: continue
+                if (field.kind == Kind.LIST) {
+                    body[field.key] = JsonArray((body[field.key] as JsonArray?).orEmpty() + value)
+                    continue
+                }
                 // Peers could otherwise disagree about which one counts.
                 if (body.put(field.key, value) != null) malformed()
             }
@@ -110,9 +140,16 @@ object ProtoFrames {
             Kind.NUMBER -> JsonPrimitive(varint())
             Kind.FLAG -> JsonPrimitive(varint() != 0L)
             Kind.TEXT -> JsonPrimitive(text(length()))
-            Kind.MESSAGE -> {
+            Kind.MESSAGE, Kind.LIST -> {
                 val length = length()
-                Input(bytes, at, at + length).read(field.message!!).also { at += length }
+                val input = Input(bytes, at, at + length)
+                input.read(field.message!!).also { at += length; keep(input.part) }
+            }
+            Kind.PART -> {
+                val length = length()
+                keep(FramePart(bytes, at, length))
+                at += length
+                null
             }
             Kind.JSON -> {
                 val length = length()
@@ -124,6 +161,11 @@ object ProtoFrames {
                     null
                 }
             }
+        }
+
+        private fun keep(found: FramePart?) {
+            if (found != null && part != null) malformed()
+            part = found ?: part
         }
 
         private fun text(length: Int): String = try {
@@ -177,7 +219,11 @@ object ProtoFrames {
     private const val BYTES = 2
     private const val FIXED32 = 5
 
-    internal enum class Kind { TEXT, NUMBER, FLAG, JSON, MESSAGE }
+    /** Two numbers of at most five bytes. */
+    private const val MAX_HEAD_BYTES = 10
+
+    /** A [LIST] repeats its field for every item. A [PART] is raw content of a file, which travels next to the JSON object. */
+    internal enum class Kind { TEXT, NUMBER, FLAG, JSON, MESSAGE, LIST, PART }
 
     /** [key] is the name in JSON. */
     internal class Field(val number: Int, val key: String, val kind: Kind, val message: Message? = null, val maxDepth: Int = 0)
@@ -189,10 +235,16 @@ object ProtoFrames {
     private fun number(number: Int, key: String) = Field(number, key, Kind.NUMBER)
     private fun flag(number: Int, key: String) = Field(number, key, Kind.FLAG)
     private fun message(number: Int, key: String, message: Message) = Field(number, key, Kind.MESSAGE, message)
+    private fun list(number: Int, key: String, message: Message) = Field(number, key, Kind.LIST, message)
+    private fun part(number: Int) = Field(number, "part", Kind.PART)
     private fun json(number: Int, key: String, maxDepth: Int) = Field(number, key, Kind.JSON, maxDepth = maxDepth)
 
     private val PAYLOAD = Message("Payload", text(1, "encoding"), json(2, "data", ContractLimits.MAX_JSON_DEPTH))
     private val FILTER = Message("Filter", text(1, "serviceId"), text(2, "capabilityId"))
+    private val FILE = Message(
+        "File",
+        text(1, "fileId"), text(2, "name"), number(3, "size"), text(4, "mimeType"), flag(5, "writable"), text(6, "publicPath"),
+    )
     private val JOB = Message("JobRef", text(1, "serviceId"), text(2, "jobId"), text(3, "queryCapability"))
     private val SESSION = Message(
         "SessionRef", text(1, "serviceId"), text(2, "id"), text(3, "closeCapability"), text(4, "expiresAt"),
@@ -207,6 +259,7 @@ object ProtoFrames {
         text(6, "serviceId"), text(7, "capabilityId"), text(8, "capabilityVersion"), text(9, "idempotencyKey"),
         message(10, "payload", PAYLOAD), text(11, "targetRequestId"), message(12, "jobRef", JOB), message(13, "filter", FILTER),
         text(14, "detail"), flag(15, "refresh"), flag(16, "diagnostics"),
+        list(17, "files", FILE), text(18, "fileId"), number(19, "offset"), part(20),
     )
     private val RESPONSE = Message(
         "Response",
@@ -214,6 +267,7 @@ object ProtoFrames {
         // The first one that fits is used.
         message(3, "result", PAYLOAD), json(4, "result", ContractLimits.MAX_ENVELOPE_DEPTH),
         message(5, "jobRef", JOB), message(6, "sessionRef", SESSION), message(7, "subscriptionRef", SUBSCRIPTION), message(8, "error", ERROR),
+        list(9, "files", FILE), part(10),
     )
     private val PROGRESS = Message("Progress", text(1, "requestId"), number(2, "sequence"), message(3, "payload", PAYLOAD))
     private val EVENT = Message(
@@ -234,5 +288,6 @@ object ProtoFrames {
         message(6, Frames.RESPONSE, RESPONSE), message(7, Frames.PROGRESS, PROGRESS), message(8, Frames.EVENT, EVENT),
         message(9, Frames.ACK_EVENTS, ACK_EVENTS), message(10, Frames.DROP_SUBSCRIPTION, DROP_SUBSCRIPTION),
         message(11, Frames.SUBSCRIPTION_CLOSED, SUBSCRIPTION_CLOSED),
+        message(12, Operation.READ_FILE.wire, REQUEST), message(13, Operation.WRITE_FILE.wire, REQUEST),
     )
 }

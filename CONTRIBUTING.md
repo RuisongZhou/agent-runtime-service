@@ -74,13 +74,18 @@ python3 scripts/guest_tests.py                # tcp、unix、loopback、vm 四�
 
 先运行一次设备测试，它会装好测试应用和测试 Service。`tcp` 用一个网络命名空间代替虚拟机，网络接口与 AVF 相同，用户允许虚拟机的步骤由测试应用代做。设备上正在运行 AVF 虚拟机时不能使用。
 
-## AVF 测试
-
-需要支持 AVF 的设备，其他设备会自动跳过。测试经 vsock 连接，由 `host-gateway` 代替管理虚拟机的组件，要先以 root 启动它，再用 NDK 构建载荷：
+`avf` 方式使用应用已经在 AVF 中运行的 Linux 虚拟机，例如 [Podroid](https://github.com/ExTV/Podroid)，同样经 TCP 连接。脚本会给虚拟机和宿主加上 `11.99.3.0/28` 的地址，并修改虚拟机的默认路由。把 `guest/target/aarch64-unknown-linux-musl/release/` 里的 `guest-bridge`、`guest-testkit`、`runtime-cli` 和 `runtime-mcp` 放进虚拟机的 `PATH`，然后以 root 在虚拟机里运行 `guest-testkit serve vsock:any:7200`，再从电脑上执行：
 
 ```sh
-adb push guest/target/aarch64-unknown-linux-musl/release/host-gateway /data/local/tmp/
-adb shell "nohup /data/local/tmp/host-gateway --listen vsock:any:7100 >/dev/null 2>&1 &"
+adb shell /apex/com.android.virt/bin/vm list  # 查看虚拟机的 CID
+python3 scripts/guest_tests.py --transport avf --cid <CID>
+```
+
+## AVF 测试
+
+需要支持 AVF 的设备，其他设备会自动跳过。先用 NDK 构建载荷：
+
+```sh
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android34-clang
 rustup target add aarch64-linux-android
 (cd guest && cargo build --release --target aarch64-linux-android -p avf-payload)

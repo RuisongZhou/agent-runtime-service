@@ -18,6 +18,7 @@ JSON 必须符合 RFC 8259，业务正文最多嵌套 32 层。Runtime 不转发
 | `hello` | 客户端 → Runtime | `protocolVersions`、`client`、可选 `encodings` |
 | `welcome` | Runtime → 客户端 | 选用 protobuf 时带 `encoding`，另有 `protocolVersion`、`instanceId`、`buildId`、`catalogRevision`、`maxInFlight`、`maxMessageBytes`、`time` |
 | `discover`、`call`、`getHealth`、`cancel` | 客户端 → Runtime | 请求封套 |
+| `readFile`、`writeFile` | 客户端 → Runtime | 请求封套，见[文件](#文件) |
 | `response` | Runtime → 客户端 | 响应封套 |
 | `progress` | Runtime → 客户端 | `requestId`、`sequence`、`payload`，可能丢弃 |
 | `event` | Runtime → 客户端 | `serviceId`、`subscriptionId`、`sequence`、可选 `cursor`、`payload` |
@@ -53,9 +54,9 @@ Guest Bridge 向虚拟机内的客户端提供同一套协议。Bridge 与宿主
 
 - [`frames.proto`](frames.proto) 里 `Frame` 列出的帧可以用 protobuf 发送，其余的帧始终是 JSON。
 - 同一条连接上两种编码可以混用，按内容的第一个字节区分：`{` 或 JSON 空白是 JSON，其他是 protobuf。
-- 字段与 JSON 同名，JSON 里有这个字段就发送，值为空也一样。`data` 和 `result_json` 的内容是 JSON 文本。
-- 帧里有 `frames.proto` 没有的字段，或值的类型对不上时，改用 JSON 发送，不要丢掉这些内容。
-- 不认识的字段跳过。同一个字段出现两次、没有正文或有两个正文的帧按不合法处理。
+- 字段与 JSON 同名，JSON 里有这个字段就发送，值为空也一样。`data` 和 `result_json` 的内容是 JSON 文本，`part` 是[文件内容](#文件)，不属于 JSON。
+- 帧里有 `frames.proto` 没有的字段、值的类型对不上，或 `files` 是空数组时，改用 JSON 发送，不要丢掉这些内容。
+- 不认识的字段跳过。除 `files` 外，同一个字段出现两次的帧按不合法处理，没有正文或有两个正文时也一样。
 
 `data` 不是合法 JSON 时，Runtime 以 `INVALID_REQUEST` 答复这个请求。
 
@@ -141,6 +142,34 @@ Bridge 每 5 秒发一次 `ping`，15 秒没有收到任何内容就断开重连
 ## 事件流控
 
 每个订阅各有一个窗口，未确认的事件最多 16 条。客户端处理完一条后发 `ackEvents`。窗口满时 Runtime 最多再缓冲 64 条或 256 KiB，超出后以 `SLOW_CONSUMER` 结束该订阅，其他订阅和调用不受影响。序号出现缺口说明事件丢失，调用方重新读取当前状态。
+
+## 文件
+
+调用和结果都可以附带文件。文件信息在封套里，内容另外分块传输。本机调用方用 `IRuntimeConnection` 的 `callWithFiles` 和 `openFile` 直接传递描述符，不使用下面的请求。
+
+**内容。** `writeFile` 的请求和 `readFile` 的成功响应各带一块内容，放在 [`frames.proto`](frames.proto) 的 `part` 字段里。它是原始字节，最多 256 KiB，可以为空。JSON 没有对应的字段，所以这两种请求只能在选用 [protobuf](#protobuf-编码) 的连接上使用，否则返回 `INVALID_REQUEST`。发送时把 `part` 放在最后，接收方读完前面的字段就能把内容直接转走，不必复制。接收时不能依赖这个顺序。
+
+**封套。** 响应可带 `files`，`call` 请求也可带 `files`，最多 8 项：
+
+| 字段 | 响应 | `call` 请求 |
+|---|---|---|
+| `fileId` | 用于 `readFile` | 由 `writeFile` 返回 |
+| `name` | 正文用它指代文件，在一次调用里不重复。1 至 255 字节，不含 `/` 和控制字符 | 同左 |
+| `size` | 字节数 | 必须与上传的内容一致 |
+| `mimeType` | 可选，不带参数 | 同左 |
+| `writable` | 本机调用方能否直接修改 | 无 |
+| `publicPath` | 可选，公共目录里的相对路径，例如 `Download/报告.pdf` | 无 |
+
+**请求。** 两种请求都没有 `sessionId` 之类的调用上下文：
+
+| 请求 | 字段 | 成功时 |
+|---|---|---|
+| `readFile` | `fileId`、`offset` | 从 `offset` 开始的一块内容，`result.eof` 表示是否读完。除最后一块外都是 256 KiB |
+| `writeFile` | `offset` 和一块内容。第一块不带 `fileId`，后面各块都带上 | `result.fileId` |
+
+第一块的响应到达后，其余各块可以同时发送，不必按顺序。每条连接同时最多 16 个文件请求，超出时返回 `RESOURCE_EXHAUSTED`，稍后可以重发同一块。上传的内容超过额度时也返回这个错误，文件随即关闭，再次使用会得到 `FILE_UNAVAILABLE`。
+
+文件属于收到它或上传它的连接，断开后失效。编号不存在、已过期、不属于这条连接或授权已撤销时，都返回 `FILE_UNAVAILABLE`。上传的文件只能用于一次 `call`，调用被拒绝后也不能再用。
 
 ## 重启与断连
 

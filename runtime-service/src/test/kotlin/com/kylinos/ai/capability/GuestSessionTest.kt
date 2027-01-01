@@ -2,6 +2,7 @@ package com.kylinos.ai.capability
 
 import com.kylinos.ai.capability.connection.GuestSession
 import com.kylinos.ai.capability.contract.BoundedJson
+import com.kylinos.ai.capability.contract.ContractLimits
 import com.kylinos.ai.capability.contract.Frame
 import com.kylinos.ai.capability.contract.FrameReader
 import com.kylinos.ai.capability.contract.Frames
@@ -17,7 +18,9 @@ import java.nio.ByteBuffer
 import java.time.Instant
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -34,8 +37,9 @@ class GuestSessionTest {
 
         init {
             ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
-                client = Socket(server.inetAddress, server.localPort)
-                val accepted = server.accept()
+                // Small buffers, so that a guest that does not read is noticed soon.
+                client = Socket().apply { receiveBufferSize = BUFFER; connect(server.localSocketAddress) }
+                val accepted = server.accept().apply { sendBufferSize = BUFFER }
                 Thread {
                     GuestSession(harness.core, config, "vm-1", FrameReader(accepted.getInputStream()), accepted.getOutputStream(), accepted).run()
                 }.start()
@@ -44,12 +48,12 @@ class GuestSessionTest {
             frames = FrameReader(client.getInputStream())
         }
 
-        fun send(type: String, body: String, compact: Boolean = false) =
-            raw(Frames.encode(type, BoundedJson.parseObject(body.toByteArray()), compact))
+        fun send(type: String, body: String, compact: Boolean = false, part: ByteArray? = null) =
+            raw(Frames.encode(type, BoundedJson.parseObject(body.toByteArray()), compact, part))
         fun raw(bytes: ByteArray) = client.getOutputStream().write(bytes)
 
-        fun hello(): JsonObject {
-            send("hello", """{"protocolVersions":["1"],"client":"test"}""")
+        fun hello(vararg encodings: String): JsonObject {
+            send("hello", """{"protocolVersions":["1"],"encodings":[${encodings.joinToString { "\"$it\"" }}],"client":"test"}""")
             return expect("welcome").body
         }
 
@@ -69,13 +73,17 @@ class GuestSessionTest {
             }
         }
 
-        fun request(type: String, id: String, fields: String, session: String? = null, compact: Boolean = false) = send(
+        fun request(type: String, id: String, fields: String, session: String? = null, compact: Boolean = false, part: ByteArray? = null) = send(
             type,
             """{"requestId":"$id","protocolVersion":"1","deadline":"${Instant.now().plusSeconds(5)}",${session?.let { """"sessionId":"$it",""" }.orEmpty()}$fields}""",
-            compact,
+            compact || part != null, part,
         )
 
         override fun close() = client.close()
+
+        private companion object {
+            const val BUFFER = 32 * 1024
+        }
     }
 
     private val payload = """"payload":{"encoding":"application/json","data":{}}"""
@@ -121,6 +129,52 @@ class GuestSessionTest {
 
         guest.close()
         assertEquals("s1", service.cancels.take().subscriptionId)
+    }
+
+    @Test
+    fun partsOfFilesLetOthersPass(): Unit = Harness(service).use { harness ->
+        Guest(harness).use { guest ->
+            guest.hello("protobuf")
+            val chunk = ContractLimits.MAX_FILE_CHUNK_BYTES
+            val sent = ByteArray(chunk + 1) { (it * 7).toByte() }
+            guest.request("writeFile", "w1", """"offset":0""", part = sent.copyOf(chunk))
+            val id = BoundedJson.parseObject(guest.expect("response").body["result"].toString().toByteArray()).string("fileId")
+            guest.request("writeFile", "w2", """"fileId":"$id","offset":$chunk""", part = sent.copyOfRange(chunk, chunk + 1))
+            assertEquals("ok", guest.expect("response").body.status())
+
+            val call = """"serviceId":"svc","capabilityId":"read","capabilityVersion":"1.0",$payload"""
+            guest.request("call", "c1", """$call,"files":[{"fileId":"$id","name":"a","size":${sent.size}}]""")
+            val received = service.next()
+            assertArrayEquals(sent, harness.files.behind(received.request.files!!.single()).bytes)
+            val content = harness.files.Content(ByteArray(8 * chunk) { (it / chunk).toByte() })
+            received.complete { it.files = arrayOf(content.named("b")) }
+            val file = guest.expect("response").body["files"]!!.jsonArray.single().jsonObject.string("fileId")
+
+            repeat(8) { guest.request("readFile", "r$it", """"fileId":"$file","offset":${it * chunk}""") }
+            eventually("the parts wait, because nobody reads them") { content.reads.get() == 8 }
+            guest.request("discover", "d1", """"detail":"summary"""")
+            val answers = List(9) { guest.expect("response") }
+            assertTrue("the short answer does not wait for all parts", answers.last().body.string("requestId") != "d1")
+            for (answer in answers) {
+                val number = answer.body.string("requestId")!!.removePrefix("r").toIntOrNull() ?: continue
+                assertArrayEquals(ByteArray(chunk) { number.toByte() }, answer.part!!.toByteArray())
+            }
+        }
+    }
+
+    @Test
+    fun partsOfFilesNeedTheCompactForm(): Unit = Harness(service).use { harness ->
+        Guest(harness).use { guest ->
+            guest.hello()
+            guest.request("call", "c1", """"serviceId":"svc","capabilityId":"read","capabilityVersion":"1.0",$payload""")
+            service.next().complete { it.files = arrayOf(harness.files.Content(ByteArray(1)).named("a")) }
+            val file = guest.expect("response").body["files"]!!.jsonArray.single().jsonObject.string("fileId")
+            for (type in listOf("readFile", "writeFile")) {
+                guest.request(type, type, """"fileId":"$file","offset":0""")
+                val answer = guest.expect("response").body
+                assertEquals(type to "INVALID_REQUEST", answer.string("requestId") to answer.code())
+            }
+        }
     }
 
     @Test

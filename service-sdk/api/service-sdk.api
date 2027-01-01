@@ -1,10 +1,16 @@
 public final class com/kylinos/ai/capability/service/CapabilityCall : com/kylinos/ai/capability/contract/ParentCall {
 	public final fun accept (Ljava/lang/String;Ljava/lang/String;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/contract/HoldState;Ljava/time/Duration;)V
 	public static synthetic fun accept$default (Lcom/kylinos/ai/capability/service/CapabilityCall;Ljava/lang/String;Ljava/lang/String;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/contract/HoldState;Ljava/time/Duration;ILjava/lang/Object;)V
+	public final fun attach (Ljava/io/File;Ljava/lang/String;Z)V
+	public final fun attach (Ljava/lang/String;[BLjava/lang/String;)V
+	public static synthetic fun attach$default (Lcom/kylinos/ai/capability/service/CapabilityCall;Ljava/io/File;Ljava/lang/String;ZILjava/lang/Object;)V
+	public static synthetic fun attach$default (Lcom/kylinos/ai/capability/service/CapabilityCall;Ljava/lang/String;[BLjava/lang/String;ILjava/lang/Object;)V
 	public final fun complete (Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/spi/SessionRef;Lcom/kylinos/ai/capability/spi/SubscriptionRef;Lcom/kylinos/ai/capability/contract/HoldState;)V
 	public static synthetic fun complete$default (Lcom/kylinos/ai/capability/service/CapabilityCall;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/spi/SessionRef;Lcom/kylinos/ai/capability/spi/SubscriptionRef;Lcom/kylinos/ai/capability/contract/HoldState;ILjava/lang/Object;)V
 	public final fun fail (Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/Execution;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/contract/HoldState;)V
 	public static synthetic fun fail$default (Lcom/kylinos/ai/capability/service/CapabilityCall;Ljava/lang/String;Ljava/lang/String;Lcom/kylinos/ai/capability/contract/Execution;Lkotlinx/serialization/json/JsonElement;Lcom/kylinos/ai/capability/contract/HoldState;ILjava/lang/Object;)V
+	public final fun file (Ljava/lang/String;)Lcom/kylinos/ai/capability/service/ReceivedFile;
+	public final fun files (Ljava/lang/String;)Ljava/util/List;
 	public final fun getCallerId ()Ljava/lang/String;
 	public final fun getCallerName ()Ljava/lang/String;
 	public final fun getCallerNameSelfReported ()Z
@@ -97,5 +103,12 @@ public final class com/kylinos/ai/capability/service/HoldTable {
 public final class com/kylinos/ai/capability/service/JsonSchema {
 	public fun <init> (Lkotlinx/serialization/json/JsonObject;)V
 	public final fun firstProblem (Lkotlinx/serialization/json/JsonElement;)Ljava/lang/String;
+}
+
+public final class com/kylinos/ai/capability/service/ReceivedFile {
+	public final fun getMimeType ()Ljava/lang/String;
+	public final fun getName ()Ljava/lang/String;
+	public final fun getSize ()J
+	public final fun inputStream ()Ljava/io/InputStream;
 }
 

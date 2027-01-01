@@ -5,6 +5,7 @@ import java.io.File
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -16,23 +17,26 @@ class ProtoFramesTest {
     private val fixtures = BoundedJson.parseObject(File("wire/fixtures/frames.json").readBytes())
 
     private fun fixtures(kind: String): List<JsonObject> = (fixtures.getValue(kind) as JsonArray).map { it.jsonObject }
-    private fun JsonObject.bytes() = string("protobuf")!!.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    private fun JsonObject.bytes(key: String = "protobuf") = string(key)?.chunked(2)?.map { it.toInt(16).toByte() }?.toByteArray()
     private fun JsonObject.body() = getValue("body").jsonObject
 
-    /** Content is kept as text and has to be read before it can be compared. */
-    private fun Frame.parsed() = Frame(type, BoundedJson.parseObject(body.toUtf8(), maxDepth = ContractLimits.MAX_ENVELOPE_DEPTH))
+    private fun assertRead(fixture: JsonObject) {
+        val name = fixture.string("name")
+        val frame = ProtoFrames.decode(fixture.bytes()!!)
+        assertEquals(name, fixture.string("type"), frame.type)
+        // Content is kept as text and has to be read before it can be compared.
+        assertEquals(name, fixture.body(), BoundedJson.parseObject(frame.body.toUtf8(), maxDepth = ContractLimits.MAX_ENVELOPE_DEPTH))
+        assertArrayEquals(name, fixture.bytes("part"), frame.part?.toByteArray())
+    }
 
     @Test
     fun framesAreReadAndWrittenLikeTheOfficialCompilerDoes() {
         for (fixture in fixtures("frames")) {
-            val name = fixture.string("name")
-            val type = fixture.string("type")!!
-            assertEquals(name, fixture.string("protobuf"), ProtoFrames.encode(type, fixture.body())!!.joinToString("") { "%02x".format(it) })
-            assertEquals(name, Frame(type, fixture.body()), ProtoFrames.decode(fixture.bytes()).parsed())
+            val written = Frames.encode(fixture.string("type")!!, fixture.body(), compact = true, fixture.bytes("part"))
+            assertEquals(fixture.string("name"), fixture.string("protobuf"), written.drop(4).joinToString("") { "%02x".format(it) })
+            assertRead(fixture)
         }
-        for (fixture in fixtures("readable")) {
-            assertEquals(fixture.string("name"), Frame(fixture.string("type")!!, fixture.body()), ProtoFrames.decode(fixture.bytes()).parsed())
-        }
+        fixtures("readable").forEach(::assertRead)
     }
 
     @Test
@@ -48,7 +52,7 @@ class ProtoFramesTest {
     @Test
     fun aMalformedFrameDoesNotEndTheStream() {
         for (fixture in fixtures("malformed")) {
-            val content = fixture.bytes()
+            val content = fixture.bytes()!!
             assertThrows(fixture.string("name"), MalformedJsonException::class.java) { ProtoFrames.decode(content) }
             val next = Frames.encode(Frames.PING, JsonObject(emptyMap()))
             val reader = FrameReader(ByteArrayInputStream(byteArrayOf(0, 0, 0, content.size.toByte()) + content + next))
@@ -65,7 +69,7 @@ class ProtoFramesTest {
             val words = line.trim().removeSuffix(";").split(" ")
             if (words[0] == "message") expected[words[1].also { current = it }] = sortedSetOf()
             val equals = words.indexOf("=")
-            if (equals >= 2 && current.isNotEmpty()) expected.getValue(current) += words.subList(equals - 2, equals + 2).joinToString(" ")
+            if (equals >= 2 && current.isNotEmpty()) expected.getValue(current) += (words.take(equals + 2) - "optional").joinToString(" ")
         }
         val actual = sortedMapOf<String, MutableSet<String>>()
         fun collect(message: ProtoFrames.Message) {
@@ -76,8 +80,9 @@ class ProtoFramesTest {
                     ProtoFrames.Kind.TEXT -> "string"
                     ProtoFrames.Kind.NUMBER -> "int64"
                     ProtoFrames.Kind.FLAG -> "bool"
-                    ProtoFrames.Kind.JSON -> "bytes"
+                    ProtoFrames.Kind.JSON, ProtoFrames.Kind.PART -> "bytes"
                     ProtoFrames.Kind.MESSAGE -> field.message!!.name
+                    ProtoFrames.Kind.LIST -> "repeated ${field.message!!.name}"
                 }
                 "$type ${if (name == "result" && type == "bytes") "result_json" else name} = ${field.number}"
             }

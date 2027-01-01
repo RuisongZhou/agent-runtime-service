@@ -64,7 +64,7 @@ adb shell settings delete global capability_runtime_trusted_signers         # �
 
 ### 经 TCP 连接
 
-Runtime 监听 [`config.xml`](../../runtime-service/src/main/res/values/config.xml) 的 `guest_address`，默认是 `11.99.3.2:7100`，也就是 AVF 分给虚拟机的网络里宿主的地址。设备使用其他地址时修改它，然后重新构建 Runtime。设为空就关闭这个入口。
+Runtime 监听 [`config.xml`](../../runtime-service/src/main/res/values/config.xml) 的 `guest_address`，默认是 `11.99.3.2:7100`，也就是 AVF 分给虚拟机的网络里宿主的地址。设备使用其他地址时修改它，然后重新构建 Runtime。设为空就关闭这个入口。标准 AVF 随机选择这个网段，设备重启后就会变，要先由设备厂商把它固定下来，或者改用 vsock。
 
 - 不需要其他系统组件。SELinux 为 Enforcing 时，普通应用也可以监听 TCP 端口，不需要修改系统策略。
 - 只接受来自虚拟机网络的连接。宿主上的应用连接后会被立即断开。
@@ -73,11 +73,17 @@ Runtime 监听 [`config.xml`](../../runtime-service/src/main/res/values/config.x
 
 ### 经 vsock 连接
 
-普通应用不能使用 vsock，所以由管理虚拟机的系统组件监听，Bridge 用 `--connect vsock:2:7100` 连接它。这个组件再通过 [`IGuestChannels.attach(guestId, channel)`](../../contract/src/main/aidl/com/kylinos/ai/capability/api/IGuestChannels.aidl) 交给 Runtime，并担保虚拟机的身份：同一台虚拟机每次都用相同的 `guestId`。交出后关闭自己的描述符，虚拟机运行期间保持绑定。改由宿主连接虚拟机时，Bridge 用 `--accept vsock:any:7100`。
+普通应用不能使用 vsock，所以由管理虚拟机的系统组件监听，Bridge 用 `--connect vsock:2:7100` 连接它。这个组件再通过 [`IGuestChannels.attach(guestId, channel)`](../../contract/src/main/aidl/com/kylinos/ai/capability/api/IGuestChannels.aidl) 交给 Runtime，并担保虚拟机的身份：同一台虚拟机每次都用相同的 `guestId`。交出后关闭自己的描述符，虚拟机运行期间保持绑定。改由宿主连接虚拟机时，Bridge 用 `--accept vsock:any:7100`。Microdroid 不允许载荷主动连接 vsock，只能用这种方式。
+
+从 Android 17 起，SELinux 的默认策略不允许普通应用把 vsock 交给另一个应用，`attach` 会抛出 `DeadObjectException`。此时由管理虚拟机的应用保留 vsock，用 `ParcelFileDescriptor.createReliableSocketPair()` 建立一对本地套接字，把其中一端交给 `attach`，并在另一端与 vsock 之间双向转发字节。写法见 [`AvfTest`](../../testing/device-tests/src/androidTest/kotlin/com/kylinos/ai/capability/devicetests/AvfTest.kt)。
+
+### 共享公共目录
+
+虚拟机用 virtiofs 共享 Android 的公共目录时，标签要与目录名相同，例如 `Download`，并共享整个目录。这样 Agent 可以直接使用其中的原文件，不用下载，`runtime-mcp` 会自动识别，不需要配置。
 
 ### Microdroid 和没有可写目录的虚拟机
 
-在禁止启动子进程的 Microdroid 载荷中，可把 `runtime-mcp` 作为 Rust 库链接进载荷。每个会话用一个独立线程运行 `runtime_mcp::serve(input, output, endpoint, context, timeout)`，传入两条单向管道的读端和写端、Bridge 地址、含会话和项目 ID 的 `Context` 及调用超时。请求和响应均为每行一条 JSON-RPC 消息，与命令行的标准输入输出共用实现。关闭输入结束会话，已派发的请求仍可完成。
+在禁止启动子进程的 Microdroid 载荷中，可把 `runtime-mcp` 作为 Rust 库链接进载荷。每个会话用一个独立线程运行 `runtime_mcp::serve(input, output, endpoint, context, timeout, files)`，传入两条单向管道的读端和写端、Bridge 地址、含会话和项目 ID 的 `Context`、调用超时及存放文件的目录。没有可写目录时 `files` 传 `None`，Agent 只能得到文件信息，得不到文件。请求和响应均为每行一条 JSON-RPC 消息，与命令行的标准输入输出共用实现。关闭输入结束会话，已派发的请求仍可完成。
 
 没有可写目录时，Linux 和 Android 客体中的 Bridge 可用 `unix-abstract:agent-runtime` 监听本机客户端。抽象套接字没有文件权限保护，仅用于同一信任域内的进程。
 

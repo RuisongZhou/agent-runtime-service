@@ -2,7 +2,9 @@ package com.kylinos.ai.capability.connection
 
 import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.EnvelopeCodec
+import com.kylinos.ai.capability.contract.FramePart
 import com.kylinos.ai.capability.contract.RuntimeResponse
+import com.kylinos.ai.capability.file.NamedFile
 import com.kylinos.ai.capability.policy.Caller
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
@@ -11,7 +13,8 @@ import kotlinx.serialization.json.JsonObject
 
 /** Delivers messages to one client. Implementations must not block the caller. */
 interface ClientChannel {
-    fun response(message: JsonObject)
+    /** [content] is a part of a file, which only streams can carry. */
+    fun response(message: JsonObject, content: FramePart? = null)
 
     /** Progress may be dropped when the client is slow. */
     fun progress(message: JsonObject)
@@ -42,7 +45,10 @@ class ClientConnection(
     val unread = AtomicInteger()
 
     /** The usable requests that [lane] has read, in order. They stay here while the catalog is refreshed. Only touched on [lane]. */
-    val waiting = ArrayDeque<() -> Unit>()
+    val waiting = ArrayDeque<Waiting>()
+
+    /** [files] came with the request. Whoever gives up on it closes them. */
+    class Waiting(val files: List<NamedFile>, val handle: () -> Unit)
 
     /** True while something in [waiting] needs a wake-up. For other threads, but only written on [lane]. */
     @Volatile
@@ -64,6 +70,9 @@ class ClientConnection(
     /** Control operations in progress, counted apart from calls. */
     val controlOperations = AtomicInteger()
 
+    /** Reads and uploads of files in progress. */
+    val fileOperations = AtomicInteger()
+
     /** False until a rescan requested by this connection was published. Requests wait for it. */
     @Volatile
     var catalogCurrent = true
@@ -72,8 +81,8 @@ class ClientConnection(
     var open = true
         private set
 
-    fun respond(response: RuntimeResponse) {
-        if (open) channel.response(EnvelopeCodec.encodeResponse(response))
+    fun respond(response: RuntimeResponse, content: FramePart? = null) {
+        if (open) channel.response(EnvelopeCodec.encodeResponse(response), content)
     }
 
     /** Returns false when it was closed before. */

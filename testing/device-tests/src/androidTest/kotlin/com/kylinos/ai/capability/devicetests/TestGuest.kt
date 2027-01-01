@@ -8,17 +8,21 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import com.kylinos.ai.capability.api.IGuestChannels
 import com.kylinos.ai.capability.contract.BoundedJson
+import com.kylinos.ai.capability.contract.ContractLimits
 import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.EnvelopeCodec
 import com.kylinos.ai.capability.contract.Frame
 import com.kylinos.ai.capability.contract.FrameReader
 import com.kylinos.ai.capability.contract.Frames
+import com.kylinos.ai.capability.contract.RuntimeFile
 import com.kylinos.ai.capability.contract.RuntimeResponse
 import com.kylinos.ai.capability.contract.toUtf8
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonObject
@@ -35,6 +39,9 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
     private val answers = LinkedBlockingQueue<RuntimeResponse>()
     private val waiting = HashMap<String, CompletableFuture<RuntimeResponse>>()
     val notices = LinkedBlockingQueue<Frame>()
+
+    /** Parts of files by request. */
+    private val parts = ConcurrentHashMap<String, ByteArray>()
 
     /** Tests set this to false to be a slow subscriber. */
     @Volatile
@@ -54,7 +61,7 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
         check(Device.context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) { "guest channels are not available" }
         channels.get(10, TimeUnit.SECONDS).attach(guestId, pair[1])
         pair[1].close()
-        send(Frames.HELLO, """{"protocolVersions":["1"],"client":"test-guest"}""")
+        send(Frames.HELLO, """{"protocolVersions":["1"],"encodings":["protobuf"],"client":"test-guest"}""")
         check(frames.next()!!.type == Frames.WELCOME)
         Thread(::read, "test-guest").apply { isDaemon = true }.start()
     }
@@ -66,6 +73,7 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
                 when (frame.type) {
                     Frames.RESPONSE -> {
                         val response = EnvelopeCodec.decodeResponse(frame.body.toUtf8())
+                        frame.part?.let { parts[response.requestId] = it.toByteArray() }
                         synchronized(waiting) { waiting.remove(response.requestId) }?.complete(response) ?: answers.add(response)
                     }
                     Frames.PING -> send(Frames.PONG, "{}")
@@ -83,15 +91,15 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
         notices += Frame("ended", JsonObject(emptyMap()))
     }
 
-    private fun send(type: String, body: String) = synchronized(output) {
-        Frames.write(output, type, BoundedJson.parseObject(body.toByteArray()))
+    private fun send(type: String, body: String, part: ByteArray? = null) = synchronized(output) {
+        Frames.write(output, type, BoundedJson.parseObject(body.toByteArray()), part)
     }
 
-    fun request(type: String, fields: String, session: String? = null, id: String = UUID.randomUUID().toString(), timeout: Long = 10_000): Pair<String, CompletableFuture<RuntimeResponse>> {
+    fun request(type: String, fields: String, session: String? = null, id: String = UUID.randomUUID().toString(), timeout: Long = 10_000, part: ByteArray? = null): Pair<String, CompletableFuture<RuntimeResponse>> {
         val future = CompletableFuture<RuntimeResponse>()
         synchronized(waiting) { waiting[id] = future }
         val context = session?.let { """"sessionId":"$it",""" }.orEmpty()
-        send(type, """{"requestId":"$id","protocolVersion":"1","deadline":"${Instant.now().plusMillis(timeout)}",$context$fields}""")
+        send(type, """{"requestId":"$id","protocolVersion":"1","deadline":"${Instant.now().plusMillis(timeout)}",$context$fields}""", part)
         return id to future
     }
 
@@ -105,6 +113,41 @@ class TestGuest(private val guestId: String = "test-vm") : AutoCloseable {
         start(service, capability, input, session, extra, timeout).second.get(70, TimeUnit.SECONDS)
 
     fun discover(fields: String = """"detail":"summary""""): RuntimeResponse = request("discover", fields).second.get(10, TimeUnit.SECONDS)
+
+    /** One part, and whether it was the last one. */
+    fun read(fileId: String, offset: Long): Pair<ByteArray, Boolean> = startRead(fileId, offset).get(10, TimeUnit.SECONDS)
+
+    fun startRead(fileId: String, offset: Long): CompletableFuture<Pair<ByteArray, Boolean>> {
+        val (id, future) = request("readFile", """"fileId":"$fileId","offset":$offset""")
+        return future.thenApply { response ->
+            assertOk(response)
+            parts.remove(id)!! to response.result!!.text("eof").toBoolean()
+        }
+    }
+
+    fun write(part: ByteArray, offset: Long = 0, fileId: String? = null): RuntimeResponse =
+        request("writeFile", """${fileId?.let { """"fileId":"$it",""" }.orEmpty()}"offset":$offset""", part = part).second.get(10, TimeUnit.SECONDS)
+
+    /** The whole file, part by part. */
+    fun download(file: RuntimeFile): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        while (true) {
+            val (part, last) = read(file.fileId, bytes.size().toLong())
+            bytes.write(part)
+            if (last) return bytes.toByteArray()
+        }
+    }
+
+    fun upload(bytes: ByteArray): String {
+        var id: String? = null
+        var offset = 0
+        do {
+            val part = bytes.copyOfRange(offset, (offset + ContractLimits.MAX_FILE_CHUNK_BYTES).coerceAtMost(bytes.size))
+            id = write(part, offset.toLong(), id).also(::assertOk).result!!.text("fileId")
+            offset += part.size
+        } while (offset < bytes.size)
+        return id
+    }
 
     fun cancel(requestId: String, session: String? = null): Boolean =
         request("cancel", """"targetRequestId":"$requestId"""", session).second.get(10, TimeUnit.SECONDS)

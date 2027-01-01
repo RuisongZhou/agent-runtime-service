@@ -1,6 +1,6 @@
 # runtime-cli 命令行
 
-`runtime-cli` 不经过 MCP 直接调用能力，每行输出一个 JSON，便于脚本处理。它的源码在 [`guest/crates/runtime-cli`](../../guest/crates/runtime-cli)。
+`runtime-cli` 不经过 MCP 直接调用能力，每行输出一个 JSON，便于脚本处理。它不收发文件，结果里的 `fileId` 在命令结束后失效，需要文件时使用 [`runtime-mcp`](../guides/connect-agent.md#文件)。它的源码在 [`guest/crates/runtime-cli`](../../guest/crates/runtime-cli)。
 
 ## 命令
 

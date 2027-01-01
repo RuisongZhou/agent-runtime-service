@@ -26,7 +26,7 @@
 | [runtime-cli 命令行](reference/cli.md) | 命令、选项、退出码、连接地址 |
 | [管理接口](reference/management-api.md) | 「Runtime 管理」使用的授权接口和诊断接口 |
 | [Service 开发自查表](reference/service-checklist.md) | 上线前逐条检查，专门针对平时测不出的问题 |
-| [对上协议](../contract/wire/README.md) | 帧格式、版本协商、配对和事件流控，供其他语言实现 |
+| [对上协议](../contract/wire/README.md) | 帧格式、版本协商、配对、事件流控和文件，供其他语言实现 |
 
 ## 设计
 
@@ -44,7 +44,11 @@
 
 | 日期 | 报告 |
 |---|---|
+| 2027-01-01 | [减少文件传输中的复制](reports/2027-01-01-files-copies.md) |
+| 2026-12-31 | [经 TCP 和 protobuf 传递文件](reports/2026-12-31-files-tcp.md) |
 | 2026-12-31 | [虚拟机主动连接宿主](reports/2026-12-31-vm-tcp.md) |
+| 2026-12-31 | [AVF 虚拟机](reports/2026-12-31-avf.md) |
+| 2026-12-31 | [文件传递](reports/2026-12-31-files.md) |
 | 2026-12-31 | [麒麟100 真机](reports/2026-12-31-kylin100.md) |
 | 2026-12-22 | [模拟器和 QEMU 虚拟机](reports/2026-12-22-emulator.md) |
 
