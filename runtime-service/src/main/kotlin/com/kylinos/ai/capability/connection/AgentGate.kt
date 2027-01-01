@@ -32,11 +32,11 @@ internal class AgentGate(
     private val pairings: Pairings,
 ) {
     /** Streams by UID that have no answer yet. */
-    private val waiting = HashMap<Int, Int>()
+    private val waiting = UidLimit(perUid = 4, total = 16)
 
     /** [uid] is the one the kernel reports for the peer, or [GUEST_UID]. */
     fun accept(uid: Int, input: InputStream, output: OutputStream, stream: Closeable) {
-        if (!enter(uid)) {
+        if (!waiting.enter(uid)) {
             telemetry.count("agent_crowded")
             stream.close()
             return
@@ -68,7 +68,7 @@ internal class AgentGate(
                 })
             } finally {
                 timeout.cancel(false)
-                leave(uid)
+                waiting.leave(uid)
             }
             val limits = if (uid == GUEST_UID) config.copy(silenceMillis = config.guestSilenceMillis) else config
             caller?.let { GuestSession(core, limits, it.callerId, frames, output, stream, it).run() }
@@ -109,20 +109,4 @@ internal class AgentGate(
     }
 
     private fun JsonObject.flag(key: String) = (this[key] as? JsonPrimitive)?.booleanOrNull == true
-
-    private fun enter(uid: Int): Boolean = synchronized(waiting) {
-        val own = waiting[uid] ?: 0
-        if (own >= MAX_WAITING_PER_UID || waiting.values.sum() >= MAX_WAITING) return false
-        waiting[uid] = own + 1
-        true
-    }
-
-    private fun leave(uid: Int) {
-        synchronized(waiting) { waiting.merge(uid, -1) { a, b -> (a + b).takeIf { it > 0 } } }
-    }
-
-    private companion object {
-        const val MAX_WAITING = 16
-        const val MAX_WAITING_PER_UID = 4
-    }
 }

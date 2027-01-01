@@ -72,7 +72,7 @@ internal class Pairings(
         val uid: Int,
         val digest: String?,
         val services: Map<String, Selection>,
-        val owner: AppIdentity? = null,
+        val owner: AppIdentity?,
     ) {
         val trusted get() = digest == null
         val key = if (digest == null) "app:" + requireNotNull(owner).packageName else pairingKey(digest, owner)
@@ -189,7 +189,7 @@ internal class Pairings(
 
     /** Like [present], for a peer that has proved that it knows the secret behind [digest]. */
     @Synchronized
-    fun presentDigest(uid: Int, digest: String, name: String, renew: Boolean, checkOnly: Boolean = false, stream: Closeable): Reply {
+    fun presentDigest(uid: Int, digest: String, name: String, renew: Boolean, checkOnly: Boolean, stream: Closeable): Reply {
         expire()
         val owner = resolve(uid)
         if (owner != null) {
@@ -313,8 +313,11 @@ internal class Pairings(
         if (own.isEmpty()) streams.remove(caller.callerId)
     }
 
+    private fun validSelection(services: Set<String>, available: Set<String>) =
+        services.isNotEmpty() && available.containsAll(services) && serviceOwners.keys.containsAll(services)
+
     fun trust(app: AppIdentity, uid: Int, services: Set<String>, available: Set<String>): Outcome = decide(null) {
-        if (services.isEmpty() || !available.containsAll(services) || !serviceOwners.keys.containsAll(services)) return@decide Outcome.INVALID
+        if (!validSelection(services, available)) return@decide Outcome.INVALID
         if (resolve(uid) != app) return@decide Outcome.GONE
         val trusted = (grants.values + revoked.values).filter { it.trusted }
         if (trusted.any { it.owner?.packageName == app.packageName }) return@decide Outcome.GONE
@@ -351,7 +354,7 @@ internal class Pairings(
     fun allow(id: String, code: String, services: Set<String>, available: Set<String>): Outcome = decide(id) {
         // A request of an app is granted with trust(), which checks its identity.
         val agent = requestOf(id, code)?.agent?.takeIf { !it.trusted } ?: return@decide Outcome.GONE
-        if (services.isEmpty() || !available.containsAll(services) || !serviceOwners.keys.containsAll(services)) return@decide Outcome.INVALID
+        if (!validSelection(services, available)) return@decide Outcome.INVALID
         grant(agent.with(services), "agent_allowed")
     }
 
@@ -384,8 +387,7 @@ internal class Pairings(
     /** A Service the agent already has may stay selected while it is not installed. */
     fun change(id: String, services: Set<String>, available: Set<String>): Outcome = decide(id) {
         val agent = grants[id] ?: return@decide Outcome.GONE
-        if (services.isEmpty() || !(available + agent.services.keys).containsAll(services) ||
-            !serviceOwners.keys.containsAll(services)) return@decide Outcome.INVALID
+        if (!validSelection(services, available + agent.services.keys)) return@decide Outcome.INVALID
         if (!save(grants + (id to agent.with(services)))) return@decide Outcome.FAILED
         report("agent_changed", agent)
         Outcome.DONE

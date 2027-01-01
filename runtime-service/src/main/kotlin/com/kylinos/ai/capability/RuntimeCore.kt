@@ -157,8 +157,10 @@ class RuntimeCore(
     }
 
     /** Why no protocol version suits both sides, or null when there is one. */
-    fun protocolProblem(hello: Hello): ConnectResult.Refused? {
-        if (protocolOf(hello) != null) return null
+    fun protocolProblem(hello: Hello): ConnectResult.Refused? =
+        if (protocolOf(hello) != null) null else unsupportedProtocol(hello)
+
+    private fun unsupportedProtocol(hello: Hello): ConnectResult.Refused {
         val newer = hello.protocolVersions.isNotEmpty() && hello.protocolVersions.all { (it.toIntOrNull() ?: 0) > InterfaceVersions.CLIENT.max }
         return ConnectResult.Refused(
             if (newer) ErrorCodes.RUNTIME_OUTDATED else ErrorCodes.UNSUPPORTED_PROTOCOL,
@@ -169,7 +171,7 @@ class RuntimeCore(
     private fun protocolOf(hello: Hello): String? = InterfaceVersions.CLIENT.names().lastOrNull { it in hello.protocolVersions }
 
     fun connect(hello: Hello, caller: Caller, channel: ClientChannel): ConnectResult {
-        val protocol = protocolOf(hello) ?: return protocolProblem(hello)!!
+        val protocol = protocolOf(hello) ?: return unsupportedProtocol(hello)
         if (connections.size >= config.maxConnections) {
             return ConnectResult.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connections")
         }

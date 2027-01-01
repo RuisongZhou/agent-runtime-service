@@ -35,7 +35,10 @@ class HoldReconciler(
     private val isInstalled: (packageName: String) -> Boolean,
     private val bindingOf: (serviceId: String) -> ServiceBinding?,
 ) {
-    private class Check(var attempts: Int = 0, val startedNanos: Long = System.nanoTime())
+    private class Check {
+        var attempts = 0
+        val startedNanos = System.nanoTime()
+    }
 
     private val lock = Any()
     private val running = HashMap<HoldOwner, Check>()
