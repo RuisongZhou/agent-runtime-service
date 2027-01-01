@@ -67,7 +67,6 @@ internal class ServiceApprovals(
         val previous = store.records
         val next = previous.toMutableMap()
         val installed = entries.associateBy { it.identity.packageName }
-        var problem: String? = null
         for ((name, record) in previous) {
             val signer = installed[name]?.identity?.signerDigest ?: scanner.signerOf(name)
             val replaced = signer != null && record.owner.certificate != signer
@@ -94,23 +93,18 @@ internal class ServiceApprovals(
         for (entry in priority) {
             val name = entry.identity.packageName
             if (name !in next && !store.recovery && entry.trust != ServiceTrust.USER) {
-                if (next.size >= ServiceRecords.MAX_APPS) {
-                    problem = "full"
-                    continue
-                }
+                if (next.size >= ServiceRecords.MAX_APPS) continue
                 next[name] = ServiceRecord(entry.owner, Approval.AUTO, emptySet())
             }
             val record = next[name] ?: continue
             if (!record.enabled(entry) || entry.serviceId in owners) continue
             if (owners.size >= ServiceRecords.MAX_IDS) {
                 if (decision?.owner == entry.owner) return "full"
-                problem = "full"
                 continue
             }
             owners[entry.serviceId] = entry.owner
             next[name] = record.copy(ids = record.ids + entry.serviceId)
         }
-        if (next.size >= ServiceRecords.MAX_APPS || owners.size >= ServiceRecords.MAX_IDS) problem = "full"
         val eligible = owners.filterValues { next.getValue(it.packageName).approval != Approval.REPLACED }
         fun reconcile(map: Map<String, AppIdentity>) = agents == null || agents.reconcileOwners(map) == Pairings.Outcome.DONE
         val saved = when {
@@ -119,9 +113,11 @@ internal class ServiceApprovals(
             removed != null && !reconcile(eligible.filterValues { it != removed }) -> false
             else -> reconcile(eligible) && store.save(next)
         }
-        if (!saved) {
-            problem = "failed"
-            reconcile(store.records.filterValues { it.approval != Approval.REPLACED }.owners())
+        if (!saved) reconcile(store.records.filterValues { it.approval != Approval.REPLACED }.owners())
+        val problem = when {
+            !saved -> "failed"
+            next.size >= ServiceRecords.MAX_APPS || owners.size >= ServiceRecords.MAX_IDS -> "full"
+            else -> null
         }
         val accepted = sortedMapOf<String, CatalogEntry>()
         for (entry in entries) {

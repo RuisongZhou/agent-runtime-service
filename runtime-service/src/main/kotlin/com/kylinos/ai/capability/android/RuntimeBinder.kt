@@ -14,6 +14,7 @@ import com.kylinos.ai.capability.api.IRuntimeConnection
 import com.kylinos.ai.capability.api.IRuntimeEventReceiver
 import com.kylinos.ai.capability.connection.ClientChannel
 import com.kylinos.ai.capability.connection.ClientConnection
+import com.kylinos.ai.capability.connection.UidLimit
 import com.kylinos.ai.capability.contract.BoundedJson
 import com.kylinos.ai.capability.contract.ContractNames
 import com.kylinos.ai.capability.contract.Delivery
@@ -264,10 +265,10 @@ class LocalRuntimeBinder(private val context: Context, core: RuntimeCore) : Runt
 /** For all other apps. The user decides which Services each of them may use. */
 internal class AppRuntimeBinder(core: RuntimeCore, private val pairings: Pairings) : RuntimeBinder(core) {
     /** Any app can call this as often as it likes. It must not take all Binder threads of the Runtime. */
-    private val entering = HashMap<Int, Int>()
+    private val entering = UidLimit(perUid = 2, total = 6)
 
     override fun admit(uid: Int, hello: Hello): Admission {
-        if (!enter(uid)) return Admission.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connection attempts")
+        if (!entering.enter(uid)) return Admission.Refused(ErrorCodes.RESOURCE_EXHAUSTED, "too many connection attempts")
         try {
             // An object of its own for each connection, because the grant counts them.
             val stream = object : Closeable {
@@ -286,23 +287,7 @@ internal class AppRuntimeBinder(core: RuntimeCore, private val pairings: Pairing
                 Pairings.Status.REVOKED, Pairings.Status.ALLOWED, Pairings.Status.UNKNOWN -> Admission.Refused(ErrorCodes.PERMISSION_DENIED, "the user withdrew the access")
             }
         } finally {
-            leave(uid)
+            entering.leave(uid)
         }
-    }
-
-    private fun enter(uid: Int): Boolean = synchronized(entering) {
-        val own = entering[uid] ?: 0
-        if (own >= MAX_ENTERING_PER_UID || entering.values.sum() >= MAX_ENTERING) return false
-        entering[uid] = own + 1
-        true
-    }
-
-    private fun leave(uid: Int) {
-        synchronized(entering) { entering.merge(uid, -1) { a, b -> (a + b).takeIf { it > 0 } } }
-    }
-
-    private companion object {
-        const val MAX_ENTERING = 6
-        const val MAX_ENTERING_PER_UID = 2
     }
 }

@@ -126,15 +126,17 @@ class CallRouter(
             catalog.afterRefresh { threads.control.execute { route(invocation, rebindsLeft) } }
             return
         }
-        val versions = entry?.declaration?.capabilities.orEmpty().filter { it.id == call.capabilityId }
-        if (entry == null || versions.isEmpty()) {
-            return refuse(invocation, ErrorCodes.CAPABILITY_UNAVAILABLE, "${call.serviceId}/${call.capabilityId} is not available")
-        }
-        val capability = entry.declaration.find(call.capabilityId, call.capabilityVersion)
-            ?: return refuse(
+        val capability = entry?.declaration?.find(call.capabilityId, call.capabilityVersion)
+        if (capability == null) {
+            val versions = entry?.declaration?.capabilities.orEmpty().filter { it.id == call.capabilityId }
+            if (versions.isEmpty()) {
+                return refuse(invocation, ErrorCodes.CAPABILITY_UNAVAILABLE, "${call.serviceId}/${call.capabilityId} is not available")
+            }
+            return refuse(
                 invocation, ErrorCodes.UNSUPPORTED_CAPABILITY_VERSION,
                 "version ${call.capabilityVersion} is not available, offered: ${versions.joinToString { it.version.toString() }}",
             )
+        }
         if (!invocation.permit.allows(Operation.CALL, entry, capability)) {
             return refuse(invocation, ErrorCodes.PERMISSION_DENIED, "the caller may not use this capability")
         }
@@ -334,12 +336,12 @@ class CallRouter(
     /** Runs before the result is forwarded, so the caller never sees an answer with an outdated hold. */
     private fun updateHold(invocation: Invocation, bound: BoundService, holdState: String?) {
         val holdId = invocation.holdId ?: return
-        val current = acceptsTerminal(bound)
-        if (current && !holds.onTerminal(holdId, bound.generation, wireValueOrNull<HoldState>(holdState))) {
+        if (!acceptsTerminal(bound)) return
+        if (!holds.onTerminal(holdId, bound.generation, wireValueOrNull<HoldState>(holdState))) {
             telemetry.event("hold_state_missing", "invocation" to invocation.id, "hold" to holdId)
             reconciler.checkRoutine(bound.entry.serviceId)
         }
-        if (current && reconciler.suspension(bound.entry.serviceId) != null) reconciler.onUpdate(bound.entry.serviceId)
+        if (reconciler.suspension(bound.entry.serviceId) != null) reconciler.onUpdate(bound.entry.serviceId)
     }
 
     /** [fileProblem] tells how the [returned] files break the contract. */

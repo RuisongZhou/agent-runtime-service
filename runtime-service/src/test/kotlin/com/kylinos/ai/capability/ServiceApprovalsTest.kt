@@ -10,6 +10,7 @@ import com.kylinos.ai.capability.catalog.owner
 import com.kylinos.ai.capability.contract.BoundedJson
 import com.kylinos.ai.capability.contract.Operation
 import com.kylinos.ai.capability.contract.sha256
+import com.kylinos.ai.capability.contract.string
 import com.kylinos.ai.capability.observe.Telemetry
 import com.kylinos.ai.capability.policy.Caller
 import com.kylinos.ai.capability.policy.Pairings
@@ -196,6 +197,7 @@ class ServiceApprovalsTest {
         assertTrue(approvals.entries().isEmpty())
         assertEquals("done", approvals.update(entries, mutableListOf(), allow(first)))
         assertEquals(512, approvals.entries().size)
+        assertEquals("full", buildJsonObject { approvals.describe(this) }.string("serviceError"))
         assertEquals("full", approvals.update(entries, mutableListOf(), allow(second)))
         val restored = ServiceApprovals(scanner, policy(), telemetry)
         assertEquals("done", restored.update(entries, mutableListOf(), null))
@@ -227,6 +229,21 @@ class ServiceApprovalsTest {
         Run(policy(), *automatic, first).use { run ->
             assertEquals(128, run.visible().size)
             assertEquals("full", run.decide(first, "allow"))
+            assertEquals(128, run.visible().size)
+        }
+    }
+
+    @Test
+    fun aFailedWriteTakesPriorityOverThePackageLimitUntilTheNextSuccessfulScan() {
+        val automatic = (1..129).map { FakeService("s$it", capability("read")) }.toTypedArray()
+        val block = folder.newFolder(records.name + ".tmp")
+        Run(policy(), *automatic).use { run ->
+            fun error() = run.catalog.manage { buildJsonObject { approvals.describe(this) }.string("serviceError") }
+            assertEquals("failed", error())
+            assertTrue(run.visible().isEmpty())
+            assertTrue(block.delete())
+            run.catalog.refreshAll()
+            assertEquals("full", error())
             assertEquals(128, run.visible().size)
         }
     }

@@ -152,7 +152,11 @@ class ServiceBinding(
     fun state(): BindingState = synchronized(lock) { state }
 
     /** Whether callbacks created for [candidate] still speak for the Service. */
-    fun isCurrent(candidate: Long): Boolean = synchronized(lock) { state != BindingState.UNBOUND && generation == candidate }
+    fun isCurrent(candidate: Long): Boolean = synchronized(lock) { isCurrentLocked(candidate) }
+
+    private fun isCurrentLocked(candidate: Long) = state != BindingState.UNBOUND && generation == candidate
+
+    private fun takeWaitersLocked() = waiters.toList().also { waiters.clear() }
 
     fun boundOrNull(): BoundService? = synchronized(lock) { bound }
 
@@ -226,7 +230,7 @@ class ServiceBinding(
             return
         }
         val stale = synchronized(lock) {
-            if (generation == current && state != BindingState.UNBOUND) {
+            if (isCurrentLocked(current)) {
                 connection = opened
                 false
             } else true
@@ -275,7 +279,7 @@ class ServiceBinding(
             retryAtNanos = 0
             bindTimer?.cancel(false)
             markUsed()
-            waiters.toList().also { waiters.clear() }
+            takeWaitersLocked()
         }
         checkIdleAfter(config.idleReleaseMillis, result)
         telemetry.time("bind_wait", System.nanoTime() - startedNanos)
@@ -291,7 +295,7 @@ class ServiceBinding(
         val toClose: AutoCloseable?
         val replaced: Boolean
         synchronized(lock) {
-            if (generation != current || state == BindingState.UNBOUND) return
+            if (!isCurrentLocked(current)) return
             wasBound = state == BindingState.BOUND
             replaced = closed
             state = BindingState.UNBOUND
@@ -302,8 +306,7 @@ class ServiceBinding(
             idleTimer?.cancel(false)
             toClose = connection
             connection = null
-            dropped = waiters.toList()
-            waiters.clear()
+            dropped = takeWaitersLocked()
             // The first bind after a crash is immediate. Repeated failures back off.
             if (!wasBound) {
                 val delay = config.bindBackoffMinMillis shl failures.coerceAtMost(16)
@@ -340,7 +343,7 @@ class ServiceBinding(
     }
 
     private fun noteLost(current: Long) = synchronized(lock) {
-        if (generation == current && state != BindingState.UNBOUND) lostGeneration = current
+        if (isCurrentLocked(current)) lostGeneration = current
     }
 
     /**
@@ -348,8 +351,7 @@ class ServiceBinding(
      * the Service, the system may end the process at any time, and that is not counted.
      */
     private fun noteProcessEnd(ended: Long) = synchronized(lock) {
-        val inUse = generation == ended && state != BindingState.UNBOUND
-        if (!inUse && lostGeneration != ended) return@synchronized
+        if (!isCurrentLocked(ended) && lostGeneration != ended) return@synchronized
         if (processEndsNanos.size == MAX_PROCESS_ENDS) processEndsNanos.removeFirst()
         processEndsNanos.addLast(System.nanoTime())
     }
@@ -403,7 +405,7 @@ class ServiceBinding(
             closed = true
             current = generation
             // Nobody will start binding for calls that arrived just before.
-            dropped = if (state == BindingState.UNBOUND) waiters.toList().also { waiters.clear() } else emptyList()
+            dropped = if (state == BindingState.UNBOUND) takeWaitersLocked() else emptyList()
         }
         dropped.forEach { it.callback(unavailable(reason)) }
         fail(current, reason)
