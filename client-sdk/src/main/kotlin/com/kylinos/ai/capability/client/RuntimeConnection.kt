@@ -29,8 +29,7 @@ internal class RuntimeConnection private constructor(private val remote: IRuntim
     interface Receiver {
         fun onResponse(message: ByteArray)
         fun onProgress(message: JsonObject)
-        fun onEvent(message: JsonObject)
-        fun onSubscriptionClosed(message: JsonObject)
+        fun onStreamMessage(message: JsonObject)
         fun onCatalogChanged(revision: String)
 
         /** The Runtime ended the connection. It can come so early that [connection] is null until [open] has returned. */
@@ -50,7 +49,7 @@ internal class RuntimeConnection private constructor(private val remote: IRuntim
     /** Blocks for one Binder round trip. */
     fun openFile(fileId: String): ParcelFileDescriptor? = remote.openFile(fileId)
 
-    fun acknowledge(serviceId: String, subscriptionId: String, count: Int) = ignoringLoss { remote.ackEvents(serviceId, subscriptionId, count) }
+    fun acknowledge(key: StreamKey) = ignoringLoss { remote.ackEvents(key.serviceId, key.subscriptionId, 1) }
 
     fun close() = ignoringLoss { remote.close() }
 
@@ -75,8 +74,8 @@ internal class RuntimeConnection private constructor(private val remote: IRuntim
                 override fun onDisconnected(reason: String?) = receiver.onEnded(opened::get)
             }
             val events = object : IRuntimeEventReceiver.Stub() {
-                override fun onEvent(event: ByteArray) = receiver.onEvent(parse(event))
-                override fun onSubscriptionClosed(notice: ByteArray) = receiver.onSubscriptionClosed(parse(notice))
+                override fun onEvent(event: ByteArray) = receiver.onStreamMessage(parse(event))
+                override fun onSubscriptionClosed(notice: ByteArray) = receiver.onStreamMessage(parse(notice))
             }
             val hello = Hello(InterfaceVersions.CLIENT.names(), clientName, renewAccess).toJson().toUtf8()
             val result = runtime.connect(hello, callback, events)
