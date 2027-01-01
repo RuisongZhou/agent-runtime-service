@@ -26,7 +26,7 @@ const COPIES: &str = "Files with \"original\": false are copies, so changes to t
 pub struct Parameter {
     pub name: String,
     accept: Vec<String>,
-    max_size: Option<u64>,
+    limit: u64,
 }
 
 /// Finds the marked parameters and turns the marker into words, because Agents do not know it.
@@ -50,7 +50,7 @@ pub fn parameters(schema: &mut Map<String, Value>) -> Vec<Parameter> {
                 .filter_map(Value::as_str)
                 .map(str::to_lowercase)
                 .collect(),
-            max_size: marker["maxSize"].as_u64(),
+            limit: marker["maxSize"].as_u64().unwrap_or(MAX_BYTES).min(MAX_BYTES),
         };
         let mut words = vec![
             property["description"].as_str().unwrap_or_default().to_owned(),
@@ -64,7 +64,7 @@ pub fn parameters(schema: &mut Map<String, Value>) -> Vec<Parameter> {
         if !parameter.accept.is_empty() {
             words.push(format!("Accepted: {}.", parameter.accept.join(", ")));
         }
-        words.push(format!("At most {} bytes.", parameter.limit()));
+        words.push(format!("At most {} bytes.", parameter.limit));
         words.retain(|text| !text.is_empty());
         property["description"] = json!(words.join("\n"));
         found.push(parameter);
@@ -73,10 +73,6 @@ pub fn parameters(schema: &mut Map<String, Value>) -> Vec<Parameter> {
 }
 
 impl Parameter {
-    fn limit(&self) -> u64 {
-        self.max_size.unwrap_or(MAX_BYTES).min(MAX_BYTES)
-    }
-
     /// Only refuses what is certainly wrong. The Service checks the content.
     fn accepts(&self, name: &str, mime_type: Option<&str>) -> bool {
         let name = name.to_lowercase();
@@ -124,7 +120,6 @@ impl Files {
     /// Uploads the files that the arguments name and puts their names in place of the paths. Fails with an error code
     /// and a reason, and then nothing was started.
     pub fn send(
-        &self,
         client: &Client,
         parameters: &[Parameter],
         arguments: &mut Value,
@@ -134,9 +129,9 @@ impl Files {
         let mut files: Vec<Outgoing> = Vec::new();
         for parameter in parameters {
             let values = match arguments.get_mut(&parameter.name) {
-                Some(Value::Array(items)) => items.iter_mut().collect(),
-                Some(value) => vec![value],
-                None => Vec::new(),
+                Some(Value::Array(items)) => items.as_mut_slice(),
+                Some(value) => std::slice::from_mut(value),
+                None => continue,
             };
             for value in values {
                 // The Service refuses other types.
@@ -303,8 +298,8 @@ fn open(parameter: &Parameter, path: &str) -> Result<Outgoing, String> {
     let size = file.metadata().map_err(unreadable)?.len();
     let name = clean_name(Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or_default());
     let mime_type = mime_type(&name);
-    if size > parameter.limit() {
-        return Err(format!("{field}: {path} is larger than {} bytes", parameter.limit()));
+    if size > parameter.limit {
+        return Err(format!("{field}: {path} is larger than {} bytes", parameter.limit));
     }
     if !parameter.accepts(&name, mime_type) {
         return Err(format!("{field} only takes {}", parameter.accept.join(", ")));
@@ -425,6 +420,19 @@ mod tests {
             ("a.xyz", true),
         ] {
             assert_eq!(doc.accepts(name, mime_type(name)), accepted, "{name}");
+        }
+    }
+
+    #[test]
+    fn file_limits_are_capped_without_replacing_zero() {
+        for (declared, limit) in [(0, 0), (MAX_BYTES + 1, MAX_BYTES)] {
+            let mut schema = json!({"properties": {"doc": {"type": "string", "x-file": {"maxSize": declared}}}});
+            let found = parameters(schema.as_object_mut().unwrap());
+            assert_eq!(found[0].limit, limit);
+            assert_eq!(
+                schema["properties"]["doc"]["description"],
+                format!("Absolute path of a local file.\nAt most {limit} bytes.")
+            );
         }
     }
 

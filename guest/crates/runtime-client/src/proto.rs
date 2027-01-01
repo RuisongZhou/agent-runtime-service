@@ -96,8 +96,8 @@ pub fn decode_start(start: &[u8], length: usize) -> Option<(Frame, usize)> {
     loop {
         let end = position(&input);
         let tag = input.varint()?;
-        let is_part = |field: &&Field| field.number == tag >> 3 && matches!(field.kind, Kind::Part);
-        if !message.fields.iter().any(|field| is_part(&field)) {
+        let is_part = |field: &Field| field.number == tag >> 3 && matches!(field.kind, Kind::Part);
+        if !message.fields.iter().any(is_part) {
             input.skip(tag)?;
             continue;
         }

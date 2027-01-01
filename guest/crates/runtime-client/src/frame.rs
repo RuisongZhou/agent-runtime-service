@@ -280,7 +280,7 @@ fn read_length(input: &mut impl Read) -> io::Result<Option<usize>> {
     input.read_exact(&mut length[1..])?;
     let length = u32::from_be_bytes(length) as usize;
     if length == 0 || length > MAX_FRAME_BYTES {
-        return Err(invalid("invalid frame length"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"));
     }
     Ok(Some(length))
 }
@@ -292,10 +292,6 @@ pub(crate) fn fits(value: &Value, levels: usize) -> bool {
         Value::Array(items) => levels > 0 && items.iter().all(|item| fits(item, levels - 1)),
         _ => true,
     }
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]

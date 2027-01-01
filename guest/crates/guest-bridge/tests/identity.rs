@@ -153,6 +153,19 @@ fn the_secret_is_sent_once_and_the_user_sees_the_code() {
 }
 
 #[test]
+fn a_busy_runtime_is_not_an_access_grant() {
+    let machine = Machine::new();
+    machine.start();
+    let mut runtime = machine.accept();
+    runtime.next(frame::PAIR);
+    runtime.answer(json!({"status": "busy"}));
+    let (code, reason) = machine.refusal();
+    assert_eq!(code, "RESOURCE_EXHAUSTED");
+    assert_eq!(reason, "the Runtime has too many requests or streams");
+    assert!(!machine.credential().exists());
+}
+
+#[test]
 fn whoever_got_the_first_request_cannot_use_it_later() {
     let machine = Machine::new();
     machine.start();

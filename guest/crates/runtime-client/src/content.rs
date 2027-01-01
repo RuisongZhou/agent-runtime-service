@@ -229,7 +229,7 @@ mod pipe {
                 if stream.peek()? == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                match held.fill(stream.as_raw_fd(), None, length, libc::SPLICE_F_NONBLOCK) {
+                match held.fill(stream.as_raw_fd(), None, length) {
                     // Whatever the reason is, reading what is left finds out.
                     Ok(0) => break,
                     Ok(_) => {}
@@ -246,7 +246,7 @@ mod pipe {
             let Some(mut held) = Self::new() else { return Ok(None) };
             let mut position = offset as i64;
             while held.length < length {
-                match held.fill(file.as_raw_fd(), Some(&mut position), length, libc::SPLICE_F_NONBLOCK) {
+                match held.fill(file.as_raw_fd(), Some(&mut position), length) {
                     Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(_) => {}
                     // Also when the pipe is full, which only happens on systems with unusual pages.
@@ -257,9 +257,9 @@ mod pipe {
             Ok(Some(held))
         }
 
-        fn fill(&mut self, from: RawFd, position: Option<&mut i64>, length: usize, flags: u32) -> io::Result<usize> {
+        fn fill(&mut self, from: RawFd, position: Option<&mut i64>, length: usize) -> io::Result<usize> {
             let input = self.pipe.as_ref().expect("it is in use").input.as_raw_fd();
-            let count = splice((from, position), (input, None), length - self.length, flags)?;
+            let count = splice((from, position), (input, None), length - self.length, libc::SPLICE_F_NONBLOCK)?;
             self.length += count;
             Ok(count)
         }
