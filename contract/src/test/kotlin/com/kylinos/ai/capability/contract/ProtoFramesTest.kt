@@ -40,6 +40,16 @@ class ProtoFramesTest {
     }
 
     @Test
+    fun unknownBytesBeforeAndAfterTheBodyMustFitInTheFrame() {
+        val call = byteArrayOf(0x1a, 0)
+        val unknown = byteArrayOf(0x7a, 0x80.toByte(), 1) + ByteArray(128)
+        val expected = Frame(Operation.CALL.wire, JsonObject(emptyMap()))
+        assertEquals(expected, ProtoFrames.decode(unknown + call + unknown))
+        assertThrows(MalformedJsonException::class.java) { ProtoFrames.decode(call + unknown.copyOf(2)) }
+        assertThrows(MalformedJsonException::class.java) { ProtoFrames.decode(call + unknown.copyOf(unknown.size - 1)) }
+    }
+
+    @Test
     fun whatHasNoCompactFormIsSentAsJson() {
         for (fixture in fixtures("jsonOnly")) {
             val type = fixture.string("type")!!
