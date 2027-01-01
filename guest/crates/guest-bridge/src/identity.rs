@@ -86,9 +86,10 @@ impl PairedLink {
         Ok(access)
     }
 
-    fn refusal(&self, access: Access) -> Refusal {
+    fn check_access(&self, access: Access) -> Result<(), Refusal> {
         let again = |path: &Path| format!("To ask again, delete {} and restart the Bridge.", path.display());
         let (code, reason, retry) = match access {
+            Access::Allowed => return Ok(()),
             Access::Pending(number) => (
                 code::ACCESS_PENDING,
                 format!("the user has to allow this machine in the app of the Runtime, pairing code {number}"),
@@ -119,13 +120,13 @@ impl PairedLink {
                 format!("the Runtime no longer knows this machine. {}", again(&self.allowed)),
                 RESTORE_POLL,
             ),
-            Access::Busy | Access::Allowed => (
+            Access::Busy => (
                 code::RESOURCE_EXHAUSTED,
                 "the Runtime has too many requests or streams".to_owned(),
                 RESTORE_POLL,
             ),
         };
-        Refusal { code, reason, retry }
+        Err(Refusal { code, reason, retry })
     }
 }
 
@@ -136,9 +137,9 @@ fn at(path: &Path, error: &io::Error) -> io::Error {
 impl Link for PairedLink {
     fn open(&mut self) -> io::Result<Stream> {
         let mut stream = self.endpoint.connect()?;
-        match self.introduce(&mut stream)? {
-            Access::Allowed => Ok(stream),
-            access => Err(io::Error::new(io::ErrorKind::PermissionDenied, self.refusal(access))),
-        }
+        let access = self.introduce(&mut stream)?;
+        self.check_access(access)
+            .map_err(|refusal| io::Error::new(io::ErrorKind::PermissionDenied, refusal))?;
+        Ok(stream)
     }
 }

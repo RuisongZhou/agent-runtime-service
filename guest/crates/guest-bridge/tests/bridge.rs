@@ -284,6 +284,26 @@ fn events_reach_their_subscriber_and_end_with_it() {
 }
 
 #[test]
+fn a_subscription_closed_by_the_runtime_stops_routing_events() {
+    let setup = Setup::new();
+    let mut runtime = setup.accept("one");
+    let (client, notices) = setup.client();
+    let pending = client.call(call("watch"));
+    runtime.subscribe("s1");
+    assert_eq!(pending.wait().status, Status::Ok);
+
+    let closed = json!({"serviceId": "svc", "subscriptionId": "s1", "reason": "SLOW_CONSUMER"});
+    runtime.send(frame::SUBSCRIPTION_CLOSED, closed.clone());
+    runtime.event("s1", 1);
+    runtime.send(frame::CATALOG_CHANGED, json!({"catalogRevision": "r2"}));
+    let Notice::SubscriptionClosed(body) = notice(&notices) else {
+        panic!()
+    };
+    assert_eq!(Value::Object(body), closed);
+    assert_eq!(notice(&notices), Notice::CatalogChanged("r2".into()));
+}
+
+#[test]
 fn a_client_that_does_not_read_is_dropped_alone() {
     let setup = Setup::new();
     let mut runtime = setup.accept("one");

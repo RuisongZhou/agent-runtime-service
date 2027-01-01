@@ -1,6 +1,6 @@
 //! Maps capabilities to MCP tools and envelopes to tool results.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use runtime_client::{Response, Status};
 use serde_json::{Map, Value, json};
@@ -35,7 +35,7 @@ impl Catalog {
             let Some(service_id) = service["serviceId"].as_str() else {
                 continue;
             };
-            let mut newest: BTreeMap<&str, ()> = BTreeMap::new();
+            let mut newest = BTreeSet::new();
             for capability in service["capabilities"].as_array().into_iter().flatten() {
                 let (Some(id), Some(version)) = (capability["capabilityId"].as_str(), capability["capabilityVersion"].as_str())
                 else {
@@ -43,7 +43,7 @@ impl Catalog {
                 };
                 // Versions of a capability are listed newest first. Older majors get their own name.
                 let major = version.split('.').next().unwrap_or(version);
-                let suffix = if newest.insert(id, ()).is_none() {
+                let suffix = if newest.insert(id) {
                     String::new()
                 } else {
                     format!("_v{major}")
@@ -77,8 +77,9 @@ impl Catalog {
 
     /// Tool names allow fewer characters than capability IDs, so different IDs can collide.
     fn free_name(&self, id: &str) -> String {
-        let clean: String = id
+        let base: String = id
             .chars()
+            .take(60)
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                     c
@@ -87,9 +88,8 @@ impl Catalog {
                 }
             })
             .collect();
-        let base = &clean[..clean.len().min(60)];
         (1..)
-            .map(|n| if n == 1 { base.to_owned() } else { format!("{base}_{n}") })
+            .map(|n| if n == 1 { base.clone() } else { format!("{base}_{n}") })
             .find(|name| !self.targets.contains_key(name))
             .expect("the numbers do not run out")
     }
@@ -201,6 +201,18 @@ mod tests {
         assert!(catalog.tools[2]["description"].as_str().unwrap().contains(KEY_META));
         assert_eq!(catalog.tools[0]["inputSchema"]["required"], json!(["a"]));
         assert_eq!(catalog.tools[0]["annotations"]["readOnlyHint"], true);
+    }
+
+    #[test]
+    fn long_tool_names_still_get_distinct_suffixes_after_cleaning() {
+        let prefix = "a".repeat(54);
+        let services = [json!({"serviceId": "svc", "capabilities": [
+            capability(&format!("{prefix}甲read"), "1.0", "read_only"),
+            capability(&format!("{prefix}乙write"), "1.0", "unsafe"),
+        ]})];
+        let catalog = Catalog::from_services(&services);
+        assert_eq!(catalog.tools[0]["name"], format!("svc__{prefix}_"));
+        assert_eq!(catalog.tools[1]["name"], format!("svc__{prefix}__2"));
     }
 
     #[test]

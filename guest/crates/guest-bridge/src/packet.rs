@@ -41,14 +41,11 @@ impl Packet {
 
     /// Reads the content as well when the receiver only takes JSON, which has no place for a part of a file.
     pub fn readable_in(self, encoding: Encoding) -> Self {
-        let frame = match (self.compact, encoding) {
-            (Some(Compact::Whole(content)), Encoding::Json) => Frame::parse(&content),
-            (compact, Encoding::Protobuf) => {
-                return Self {
-                    frame: self.frame,
-                    compact,
-                };
-            }
+        if encoding == Encoding::Protobuf {
+            return self;
+        }
+        let frame = match self.compact {
+            Some(Compact::Whole(content)) => Frame::parse(&content),
             _ => self.frame,
         };
         Self { frame, compact: None }

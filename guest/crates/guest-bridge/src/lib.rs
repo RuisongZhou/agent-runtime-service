@@ -223,7 +223,7 @@ impl Bridge {
         let tick = self.config.heartbeat.min(Duration::from_secs(1));
         let (mut before, mut sent) = (Instant::now(), Instant::now());
         while !outbox.wait_closed(tick) {
-            let slept = before.elapsed().checked_sub(tick + self.config.nap).is_some();
+            let slept = before.elapsed() >= tick + self.config.nap;
             if slept {
                 log(&format!("this machine was asleep for {} s", before.elapsed().as_secs()));
                 // What arrived before the machine slept is read first. It must not pass for an answer.
@@ -349,10 +349,11 @@ impl Bridge {
             }
             frame::EVENT | frame::SUBSCRIPTION_CLOSED => {
                 let Some(key) = subscription_key(&frame.body) else { return };
-                let owner = state.subscriptions.get(&key).copied();
-                if frame.kind == frame::SUBSCRIPTION_CLOSED {
-                    state.subscriptions.remove(&key);
-                }
+                let owner = if frame.kind == frame::SUBSCRIPTION_CLOSED {
+                    state.subscriptions.remove(&key)
+                } else {
+                    state.subscriptions.get(&key).copied()
+                };
                 if let Some(client) = owner.and_then(|id| state.clients.get(&id)) {
                     deliver(client, packet.encode_as(client.encoding));
                 }

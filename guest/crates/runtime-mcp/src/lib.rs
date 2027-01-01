@@ -48,10 +48,10 @@ struct Listing {
     /// Refreshes are numbered as they begin. This is the latest one.
     begun: u64,
     /// The one `catalog` is from.
-    kept: u64,
+    /// On discard, this advances to the latest refresh begun so far.
     /// This one and all before it may have seen what is no longer true. The revision of the catalog cannot
     /// tell, because it stays the same when only the access of this agent changes.
-    outdated: u64,
+    cutoff: u64,
 }
 
 impl Listing {
@@ -63,14 +63,14 @@ impl Listing {
     /// The Services changed or belong to another connection.
     fn discard(&mut self) {
         self.catalog = None;
-        self.outdated = self.begun;
+        self.cutoff = self.begun;
     }
 
     /// Returns what counts now, which is a later result if there is one. A later refresh that is still under
     /// way changes nothing yet: it can fail, and the client may call at once what it was just given.
     fn keep(&mut self, refresh: u64, catalog: Catalog) -> Catalog {
-        if refresh > self.kept && refresh > self.outdated {
-            self.kept = refresh;
+        if refresh > self.cutoff {
+            self.cutoff = refresh;
             self.catalog = Some(catalog.clone());
             return catalog;
         }
@@ -177,14 +177,12 @@ impl Server {
             }
             return;
         };
-        if method == "tools/call" {
+        let received_on = if method == "tools/call" {
             self.running
                 .lock()
                 .unwrap()
                 .insert(id.to_string(), Running::Preparing { cancelled: false });
-        }
-        let received_on = if method == "tools/call" && self.gate.is_some() {
-            self.connected()
+            self.gate.as_ref().and_then(|_| self.connected())
         } else {
             None
         };
@@ -305,27 +303,21 @@ impl Server {
     fn forward(&self, client: &Client, notice: Notice) {
         match (notice, &self.gate) {
             (Notice::Disconnected, Some(gate)) => gate.lost(),
-            (notice, _) => self.pass_on(client, notice),
-        }
-    }
-
-    fn pass_on(&self, client: &Client, notice: Notice) {
-        match notice {
-            Notice::CatalogChanged(_) | Notice::Renewed | Notice::Disconnected => self.tools_changed(),
-            Notice::Event(event) => {
+            (Notice::CatalogChanged(_) | Notice::Renewed | Notice::Disconnected, _) => self.tools_changed(),
+            (Notice::Event(event), _) => {
                 self.notify(
                     "notifications/message",
                     json!({"level": "info", "logger": "agent-runtime/event", "data": event}),
                 );
                 client.acknowledge(&event);
             }
-            Notice::SubscriptionClosed(notice) => {
+            (Notice::SubscriptionClosed(notice), _) => {
                 self.notify(
                     "notifications/message",
                     json!({"level": "notice", "logger": "agent-runtime/subscriptionClosed", "data": notice}),
                 );
             }
-            Notice::Progress(progress) => {
+            (Notice::Progress(progress), _) => {
                 let token = progress
                     .get("requestId")
                     .and_then(Value::as_str)
@@ -404,7 +396,7 @@ impl Server {
             Value::Null => json!({}),
             arguments => arguments.clone(),
         };
-        let files = match self.files.send(&client, &target.files, &mut data, until) {
+        let files = match Files::send(&client, &target.files, &mut data, until) {
             Ok(files) => files,
             Err((code, reason)) => {
                 let response = Response::not_started(&runtime_client::new_id(), code, &reason);
