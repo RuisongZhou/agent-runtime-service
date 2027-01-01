@@ -8,7 +8,7 @@ import org.junit.Test
 
 /** The log and the connections, without their window. */
 class StreamTest {
-    private val names = AgentAccess(true, emptyList(), emptyList(), emptyList(), false, mapOf("agent:1" to "写作助手"))
+    private val names = AgentAccess(true, emptyList(), emptyList(), emptyList(), false, mapOf("agent:1" to "写作助手"), serviceRevision = "r")
     private val services = mapOf("example.brief" to listOf("brief"))
 
     /** A Runtime that keeps the latest [kept] entries and answers with two at a time. */

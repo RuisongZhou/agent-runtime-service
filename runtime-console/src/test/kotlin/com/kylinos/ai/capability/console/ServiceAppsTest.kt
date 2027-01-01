@@ -83,17 +83,24 @@ class ServiceAppsTest {
     }
 
     @Test
-    fun oldAndMalformedSnapshotsCannotSupplyAnEditableRevision() {
-        for (version in 1..2) {
-            val old = parseAccess(snapshot.replace("\"schemaVersion\":3", "\"schemaVersion\":$version"))!!
-            assertNull(old.serviceRevision)
-            assertTrue(old.serviceApps.isEmpty())
-            assertFalse(allow.isReady(old))
-            assertFalse(change.isReady(old))
-            assertFalse(change.copy(revision = null).isReady(state))
+    fun onlyTheCurrentNumericSchemaCanSupplyAccessEvenWithAllTheFields() {
+        val open = OpenDecision(pair)
+        assertTrue(open.canConfirm(state) && open.canDeny(state))
+        val versions = listOf("1", "2", "4", "4294967299", "\"3\"", "3.5", "null", "true", "[]", "{}")
+        val missing = snapshot.replace("\"schemaVersion\":3,", "")
+        for (text in versions.map { snapshot.replace("\"schemaVersion\":3", "\"schemaVersion\":$it") } + missing) {
+            val invalid = parseAccess(text)
+            assertNull(text, invalid)
+            assertFalse(allow.isReady(invalid) || change.isReady(invalid))
+            assertFalse(open.canConfirm(invalid) || open.canDeny(invalid))
         }
+    }
+
+    @Test
+    fun malformedSnapshotsCannotSupplyAnEditableRevision() {
+        assertFalse(change.copy(revision = null).isReady(state))
         for (bad in listOf(
-            snapshot.replace("\"schemaVersion\":3", "\"schemaVersion\":4"), snapshot.replace("\"first\"", "null"),
+            snapshot.replace("\"first\"", "null"), snapshot.replace("\"bb\"", "null"),
             snapshot.replace("first", " "), snapshot.replace("serviceApps", "unknown"), snapshot.replace("pending", "unknown"),
             snapshot.replace("aabb", ""), snapshot.replace("example.notes", ""), snapshot.replace("10001", "-1"),
         )) assertNull(parseAccess(bad))

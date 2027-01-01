@@ -7,15 +7,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OpenDecisionTest {
-    private val memory = ServiceChoice("memory", "记忆", null)
-    private val screen = ServiceChoice("screen", "屏幕", null)
-    private val waiting = AgentAccess(true, listOf(screen, memory), listOf(AgentRequest("agent:a", 1, "012345")), emptyList(), false, emptyMap())
-    private val allowed = AgentAccess(true, listOf(memory), emptyList(), listOf(AllowedAgent("agent:a", 1, 1, listOf("memory", "gone"))), false, emptyMap())
-    private val nobody = AgentAccess(true, listOf(memory), emptyList(), emptyList(), false, emptyMap())
+    private val memory = ServiceChoice("memory", "记忆", null, "example.memory", "aa")
+    private val screen = ServiceChoice("screen", "屏幕", null, "example.screen", "bb")
+    private val nobody = AgentAccess(true, listOf(memory), emptyList(), emptyList(), false, emptyMap(), serviceRevision = "r")
+    private val waiting = nobody.copy(services = listOf(screen, memory), requests = listOf(AgentRequest("agent:a", 1, "012345")))
+    private val allowed = nobody.copy(agents = listOf(AllowedAgent("agent:a", 1, 1, listOf("memory", "gone"))))
 
     private fun OpenDecision.follow(access: AgentAccess?) = follow(access, (access ?: waiting).offered(decision))
-    private fun allow() = OpenDecision(Decision(Decision.Kind.ALLOW, "agent:a", "012345")).apply { select("memory", true) }
-    private fun revoke() = OpenDecision(Decision(Decision.Kind.REVOKE, "agent:a"))
+    private fun allow() = OpenDecision(Decision(Decision.Kind.ALLOW, "agent:a", "012345", revision = waiting.serviceRevision)).apply { select("memory", true) }
+    private fun revoke() = OpenDecision(Decision(Decision.Kind.REVOKE, "agent:a", revision = allowed.serviceRevision))
 
     @Test
     fun nothingCanBeChangedWhileTheAnswerIsUnderWay() {
@@ -50,7 +50,7 @@ class OpenDecisionTest {
 
     @Test
     fun whatIsGoneCannotBeDecidedWithAnOlderState() {
-        val change = OpenDecision(Decision(Decision.Kind.CHANGE, "agent:a", selected = setOf("memory")))
+        val change = OpenDecision(Decision(Decision.Kind.CHANGE, "agent:a", selected = setOf("memory"), revision = allowed.serviceRevision))
         for ((open, before) in listOf(allow() to waiting, change to allowed, revoke() to allowed)) {
             open.follow(before)
             assertTrue(open.canConfirm(before))
@@ -81,7 +81,7 @@ class OpenDecisionTest {
         stored.follow(nobody.copy(unsaved = true))
         assertTrue(stored.problem!!.contains("还没有写入存储"))
         stored.follow(nobody.copy(unsaved = null))
-        assertTrue("an older Runtime does not tell", stored.problem!!.contains("还没有写入存储"))
+        assertTrue("missing status cannot confirm storage", stored.problem!!.contains("还没有写入存储"))
         stored.follow(nobody)
         assertTrue(stored.settled && stored.problem!!.contains("已经保存"))
 
@@ -139,9 +139,9 @@ class OpenDecisionTest {
         open.follow(nobody)
         assertTrue(open.problem!!.contains("已经失效"))
 
-        val change = OpenDecision(Decision(Decision.Kind.CHANGE, "agent:a", selected = setOf("memory", "gone")))
+        val change = OpenDecision(Decision(Decision.Kind.CHANGE, "agent:a", selected = setOf("memory", "gone"), revision = allowed.serviceRevision))
         change.follow(allowed)
         assertEquals("what the agent has stays while it is not installed", setOf("memory", "gone"), change.decision.selected)
-        assertEquals(listOf("gone" to "gone（未安装）", "memory" to "记忆"), allowed.offered(change.decision).map { it.id to it.name })
+        assertEquals(listOf("gone" to "gone（暂不可用）", "memory" to "记忆"), allowed.offered(change.decision).map { it.id to it.name })
     }
 }

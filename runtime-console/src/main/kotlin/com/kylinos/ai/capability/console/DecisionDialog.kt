@@ -130,7 +130,7 @@ internal class DecisionDialog(
             ).filterNotNull().joinToString("\n")
         }
         Decision.Kind.RESTORE -> requireNotNull(open.decision.app).let { app ->
-            val services = access.revoked.orEmpty().find { it.id == open.decision.id }?.services.orEmpty().joinToString("、", transform = access::serviceName)
+            val services = access.revoked.find { it.id == open.decision.id }?.services.orEmpty().joinToString("、", transform = access::serviceName)
             app.packageName + "\n签名证书 SHA-256\n" + app.fingerprint + "\n该应用内的任何程序都能免配对使用以下服务。\n" + services
         }
         Decision.Kind.REMOVE -> "$label\n将断开连接，删除这项受信记录和授权。原配对授权不会恢复，之后需重新配对。"
@@ -146,8 +146,7 @@ internal class DecisionDialog(
         }
         Decision.Kind.CHANGE -> "取消勾选的服务会立即停止提供。"
         Decision.Kind.REVOKE -> "它会立即失去所有服务，正在执行的调用可以完成。" +
-            if (access.revoked != null) "以后可以在「智能体接入」里点「恢复接入」，恢复原来勾选的服务。"
-            else "当前 Runtime 需要智能体重新申请并核对配对码。"
+            "以后可以在「智能体接入」里点「恢复接入」，恢复原来勾选的服务。"
     }
 
     private fun prepare(box: CheckBox, id: String) = box.run {

@@ -114,7 +114,7 @@ internal class AccessConnection(private val context: Context, private val publis
             handler.post {
                 reading = false
                 if (remote === reader) {
-                    ready = access?.serviceRevision != null
+                    ready = access != null
                     publish(access?.let { AccessState(it) } ?: AccessState(null, UNAVAILABLE))
                 }
             }

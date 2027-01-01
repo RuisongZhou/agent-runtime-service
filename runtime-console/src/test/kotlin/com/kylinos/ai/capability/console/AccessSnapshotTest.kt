@@ -21,7 +21,7 @@ class AccessSnapshotTest {
 
     @Test
     fun ordinarySnapshotsNeedNoOtherCallEvenWhenNamesContainTheHeaderKey() {
-        val inline = """{"schemaVersion":2,"names":{"agent:a":"snapshotToken"}}"""
+        val inline = """{"schemaVersion":3,"serviceRevision":"r1","serviceApps":[],"services":[],"agents":[],"requests":[],"names":{"agent:a":"snapshotToken"}}"""
         assertEquals(inline, reader(inline) { _, _ -> throw AssertionError() }.readSnapshot())
         assertEquals(block, reader(block) { _, _ -> throw AssertionError() }.readSnapshot())
     }
