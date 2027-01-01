@@ -126,7 +126,8 @@ internal class OpenDecision(decision: Decision, private var outcome: String? = n
 
         fun decode(text: String): OpenDecision? = runCatching {
             val json = Json.parseToJsonElement(text) as JsonObject
-            OpenDecision(decodeDecision(json.value("decision")!!)!!, json.value("outcome"))
+            val decision = decodeDecision(json.value("decision") ?: return null) ?: return null
+            OpenDecision(decision, json.value("outcome"))
         }.getOrNull()
     }
 }

@@ -83,6 +83,13 @@ class StreamTest {
     }
 
     @Test
+    fun malformedLogRepliesAreNotEmptyLogs() {
+        for (text in listOf("broken", "[]", "{}", """{"instanceId":"a","entries":{}}""")) {
+            assertNull(readLog(LogPosition()) { text })
+        }
+    }
+
+    @Test
     fun callsSayWhoCalledWhatAndHowItWent() {
         val runtime = Runtime("a")
         val app = """"caller":"android:u0:example.brief","package":"example.brief","service":"notes","capability":"add""""
