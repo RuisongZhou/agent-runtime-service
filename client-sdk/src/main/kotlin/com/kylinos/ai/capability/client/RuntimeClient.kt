@@ -336,7 +336,7 @@ class RuntimeClient(
             problem != null -> RuntimeResponse.notStarted(requestId, problem.first, problem.second)
             else -> null
         }
-        if (failure != null) finish(requestId, failure)
+        if (failure != null) finish(failure)
         // The connection may have ended before the request belonged to it.
         if (current != null && connection !== current) lose(requestId)
         if (!entry.future.isDone) startTimer(entry, timeout.toMillis()) { expire(entry) }
@@ -364,21 +364,27 @@ class RuntimeClient(
     private fun expire(entry: Waiting) {
         val requestId = entry.requestId
         if (synchronized(unsent) { unsent.remove(entry) }) {
-            finish(requestId, RuntimeResponse.notStarted(requestId, ErrorCodes.CONNECTION_LOST, "not connected to the Runtime in time"))
+            finish(RuntimeResponse.notStarted(requestId, ErrorCodes.CONNECTION_LOST, "not connected to the Runtime in time"))
         } else {
             // The Runtime answers at the deadline. This only covers an answer that got lost.
             startTimer(entry, ANSWER_GRACE_MILLIS) {
-                finish(requestId, RuntimeResponse.unknown(requestId, ErrorCodes.DEADLINE_EXCEEDED, "no answer from the Runtime"))
+                finish(RuntimeResponse.unknown(requestId, ErrorCodes.DEADLINE_EXCEEDED, "no answer from the Runtime"))
             }
         }
     }
 
-    private fun startTimer(entry: Waiting, millis: Long, action: () -> Unit) {
+    private inline fun ignoreRejectionAfterClose(submit: () -> Unit) {
         try {
-            entry.timer = timers.schedule(action, millis, TimeUnit.MILLISECONDS)
+            submit()
         } catch (e: RejectedExecutionException) {
-            // close() ends every request by itself.
             if (!closed) throw e
+        }
+    }
+
+    private fun startTimer(entry: Waiting, millis: Long, action: () -> Unit) {
+        // close() ends every request by itself.
+        ignoreRejectionAfterClose {
+            entry.timer = timers.schedule(action, millis, TimeUnit.MILLISECONDS)
         }
         // An answer that arrived just before did not see this timer.
         if (entry.future.isDone) entry.timer?.cancel(false)
@@ -390,11 +396,11 @@ class RuntimeClient(
             obstacle = code to message
             unsent.toList().also { unsent.clear() }
         }
-        stopped.forEach { finish(it.requestId, RuntimeResponse.notStarted(it.requestId, code, message)) }
+        stopped.forEach { finish(RuntimeResponse.notStarted(it.requestId, code, message)) }
     }
 
-    private fun finish(requestId: String, response: RuntimeResponse) {
-        val entry = waiting.remove(requestId) ?: return
+    private fun finish(response: RuntimeResponse) {
+        val entry = waiting.remove(response.requestId) ?: return
         entry.timer?.cancel(false)
         // Otherwise deliver() does it, which may still be busy with them on another thread.
         if (entry.connection == null) entry.closeFiles()
@@ -402,7 +408,7 @@ class RuntimeClient(
     }
 
     private fun lose(requestId: String) =
-        finish(requestId, RuntimeResponse.unknown(requestId, ErrorCodes.CONNECTION_LOST, "the connection to the Runtime was lost"))
+        finish(RuntimeResponse.unknown(requestId, ErrorCodes.CONNECTION_LOST, "the connection to the Runtime was lost"))
 
     @Synchronized
     private fun unbind() {
@@ -460,7 +466,7 @@ class RuntimeClient(
             // Under the lock, so that a later request, for example a cancellation, cannot overtake them.
             unsent.mapNotNull { deliver(it, opened) }.also { unsent.clear() }
         }
-        failures.forEach { finish(it.requestId, it) }
+        failures.forEach(::finish)
         if (closed) {
             // close() ran meanwhile and did not know this connection.
             opened.close()
@@ -484,12 +490,8 @@ class RuntimeClient(
     }
 
     /** Runs [action] on the connector thread. */
-    private fun later(millis: Long, action: () -> Unit) {
-        try {
-            timers.schedule({ connector.execute(action) }, millis, TimeUnit.MILLISECONDS)
-        } catch (e: RejectedExecutionException) {
-            if (!closed) throw e
-        }
+    private fun later(millis: Long, action: () -> Unit) = ignoreRejectionAfterClose {
+        timers.schedule({ connector.execute(action) }, millis, TimeUnit.MILLISECONDS)
     }
 
     private fun lost() {
@@ -518,17 +520,24 @@ class RuntimeClient(
     }
 
     private val receiver = object : RuntimeConnection.Receiver {
-        override fun onResponse(message: ByteArray) {
-            val response = EnvelopeCodec.decodeResponse(message)
-            finish(response.requestId, response)
-        }
+        override fun onResponse(message: ByteArray) = finish(EnvelopeCodec.decodeResponse(message))
 
         override fun onProgress(message: JsonObject) {
             message.string("requestId")?.let(waiting::get)?.onProgress?.let { action -> onEventThread { action(message) } }
         }
 
-        override fun onEvent(message: JsonObject) = route(message)
-        override fun onSubscriptionClosed(message: JsonObject) = route(message)
+        override fun onStreamMessage(message: JsonObject) {
+            val key = StreamKey.of(message) ?: return
+            // Queued under the lock, so events cannot overtake the ones that waited for listen().
+            synchronized(subscriptions) {
+                val target = subscriptions[key]
+                when {
+                    target != null -> deliver(key, target, message)
+                    // Bounded by the Runtime's window, because these events are not acknowledged yet.
+                    early.size < MAX_EARLY_STREAMS || key in early -> early.getOrPut(key, ::mutableListOf) += message
+                }
+            }
+        }
 
         override fun onCatalogChanged(revision: String) {
             descriptions.clear()
@@ -550,19 +559,6 @@ class RuntimeClient(
         bind()
     }
 
-    private fun route(message: JsonObject) {
-        val key = StreamKey.of(message) ?: return
-        // Queued under the lock, so events cannot overtake the ones that waited for listen().
-        synchronized(subscriptions) {
-            val target = subscriptions[key]
-            when {
-                target != null -> deliver(key, target, message)
-                // Bounded by the Runtime's window, because these events are not acknowledged yet.
-                early.size < MAX_EARLY_STREAMS || key in early -> early.getOrPut(key, ::mutableListOf) += message
-            }
-        }
-    }
-
     private fun deliver(key: StreamKey, target: SubscriptionListener, message: JsonObject) = onEventThread {
         val reason = message.string("reason")
         if (reason != null) {
@@ -570,17 +566,13 @@ class RuntimeClient(
             target.onClosed(reason)
         } else {
             target.onEvent(message.getValue("sequence").toString().toLong(), message)
-            connection?.acknowledge(key.serviceId, key.subscriptionId, 1)
+            connection?.acknowledge(key)
         }
     }
 
     /** Messages that arrive while the client closes are of no use to anyone. */
-    private fun onEventThread(action: () -> Unit) {
-        try {
-            eventThread.execute(action)
-        } catch (e: RejectedExecutionException) {
-            if (!closed) throw e
-        }
+    private fun onEventThread(action: () -> Unit) = ignoreRejectionAfterClose {
+        eventThread.execute(action)
     }
 
     override fun close() {
