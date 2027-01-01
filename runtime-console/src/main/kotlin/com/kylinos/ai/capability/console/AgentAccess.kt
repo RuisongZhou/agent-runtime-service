@@ -181,7 +181,7 @@ internal fun decodeDecision(text: String): Decision? = runCatching {
 private fun JsonObject.appChoice(field: String = "packageName") = value(field)?.let { AppChoice(it, number("uid")!!.toInt(), value("certificate")!!, value("name")!!) }
 
 internal fun parseAccess(text: String?): AgentAccess? = runCatching {
-    val json = Json.parseToJsonElement(text!!) as JsonObject
+    val json = Json.parseToJsonElement(text ?: return null) as JsonObject
     val schema = json.number("schemaVersion")
     require(schema == 1L || schema == 2L || schema == 3L)
     val managesServices = schema == 3L
@@ -189,17 +189,20 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
     fun JsonObject.id() = value("id")!!
     fun JsonObject.uid() = number("uid")!!.toInt()
     fun JsonObject.serviceIds() = (getValue("services") as JsonArray).map { (it as JsonPrimitive).content }
-    val records = rows("agents") + json["revoked"]?.let { rows("revoked") }.orEmpty()
+    val agents = rows("agents")
+    val revoked = json["revoked"]?.let { rows("revoked") }
+    val records = agents + revoked.orEmpty()
     fun owners(field: String) = records.mapNotNull { agent -> agent.appChoice(field)?.let { agent.id() to it } }.toMap()
+    val supportsTrust = schema >= 2L && json.value("supportsTrust") == "true"
     AgentAccess(
-        supportsTrust = schema >= 2L && json.value("supportsTrust") == "true",
+        supportsTrust = supportsTrust,
         serviceRevision = if (managesServices) json.requiredText("serviceRevision") else null,
         serviceError = if (managesServices) json.value("serviceError") else null,
         serviceApps = if (managesServices) rows("serviceApps").map { it.serviceApp() } else emptyList(),
         appRequests = json["appRequests"]?.let {
             rows("appRequests").map { request -> AppRequest(request.id(), requireNotNull(request.appChoice())) }
         }.orEmpty(),
-        supportsPicker = schema >= 2L && json.value("supportsTrust") == "true" && json.value("supportsPicker") != "false",
+        supportsPicker = supportsTrust && json.value("supportsPicker") != "false",
         trusted = owners("packageName"),
         paired = owners("pairedPackageName"),
         enabled = json.value("enabled") == "true",
@@ -208,12 +211,10 @@ internal fun parseAccess(text: String?): AgentAccess? = runCatching {
                 if (managesServices) it.requiredText("packageName") else null, if (managesServices) it.requiredText("certificate") else null)
         },
         requests = rows("requests").map { AgentRequest(it.id(), it.uid(), it.value("code")!!) },
-        agents = rows("agents").map { agent ->
+        agents = agents.map { agent ->
             AllowedAgent(agent.id(), agent.uid(), agent.number("streams")!!.toInt(), agent.serviceIds())
         },
-        revoked = json["revoked"]?.let {
-            rows("revoked").map { agent -> RevokedAgent(agent.id(), agent.uid(), agent.serviceIds()) }
-        },
+        revoked = revoked?.map { agent -> RevokedAgent(agent.id(), agent.uid(), agent.serviceIds()) },
         unsaved = json.value("unsaved")?.toBooleanStrictOrNull(),
         names = (json.getValue("names") as JsonObject).mapValues { (it.value as JsonPrimitive).content },
     )

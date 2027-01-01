@@ -2,7 +2,6 @@ package com.kylinos.ai.capability.console
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.InsetDrawable
@@ -20,13 +19,11 @@ import android.widget.AbsListView
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.Spinner
-import android.widget.TextView
 import android.widget.Toast
 
 /** How the user has set up a [StreamPage]. It outlives the window, which is made again for every new size. */
@@ -188,8 +185,10 @@ internal class StreamPage(
         shown = items
         adapter.notifyDataSetChanged()
         // A new window has no position to keep.
-        if (top == null) state.following = true
-        if (state.following || top == null) return follow()
+        if (state.following || top == null) {
+            state.following = true
+            return follow()
+        }
         val index = items.indexOfFirst { it.key == key }
         list.setSelectionFromTop(if (index >= 0) index else if (latestOnTop) minOf(position, items.lastIndex) else 0, if (index >= 0) top else 0)
     }

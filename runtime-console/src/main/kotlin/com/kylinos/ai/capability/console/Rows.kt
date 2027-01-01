@@ -14,6 +14,11 @@ import kotlinx.serialization.json.longOrNull
 /** The [key] stays the same while the text of a row changes. */
 internal data class Row(val title: String, val detail: String = "", val warning: Boolean = false, val key: String = title)
 
+internal fun parseJsonObject(text: String?): JsonObject? {
+    if (text == null) return null
+    return runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+}
+
 internal fun JsonObject.value(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
 internal fun JsonObject.number(key: String) = (get(key) as? JsonPrimitive)?.longOrNull
 private fun JsonObject.flag(key: String) = (get(key) as? JsonPrimitive)?.booleanOrNull

@@ -80,7 +80,6 @@ class ConsoleActivity : Activity() {
             }
         }
     }
-    private var waitingRequests = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -155,7 +154,7 @@ class ConsoleActivity : Activity() {
     private fun appTitle() = label(getString(R.string.app_name), 20, INK, true).apply {
         gravity = Gravity.CENTER_VERTICAL
         val icon = getDrawable(R.drawable.ic_console)!!.apply { setBounds(0, 0, dp(34), dp(34)) }
-        if (sidebar || resources.configuration.screenWidthDp >= 410) setCompoundDrawablesRelative(icon, null, null, null)
+        if (resources.configuration.screenWidthDp >= 410) setCompoundDrawablesRelative(icon, null, null, null)
         compoundDrawablePadding = dp(10)
     }
 
@@ -211,6 +210,7 @@ class ConsoleActivity : Activity() {
     }
 
     private fun arrange() {
+        val waitingRequests = agentAccess.access?.let { it.requests.size + it.appRequests.size } ?: 0
         fun View.on(vararg pages: Page, also: Boolean = true) {
             visibility = if (page in pages && also) View.VISIBLE else View.GONE
         }
@@ -379,7 +379,6 @@ class ConsoleActivity : Activity() {
                 Action("处理申请", true) { open(Decision(Decision.Kind.TRUST, request.app.packageName, app = request.app, revision = revision)) },
             ))
         }
-        waitingRequests = waiting.size + apps.size
         requests.update(waiting + apps)
         addTrust.visibility = if (revision != null && access.supportsPicker) View.VISIBLE else View.GONE
         fun extra(id: String) = if (access?.trusted?.containsKey(id) == true) {
@@ -468,7 +467,7 @@ class ConsoleActivity : Activity() {
         if (uid == GUEST_UID) "来源  虚拟机" else "来源应用  ${sourceApp(uid, detailed)}"
 
     /** The system knows the UID of the other side. Several apps can share one. */
-    private fun sourceApp(uid: Int, detailed: Boolean = false): String {
+    private fun sourceApp(uid: Int, detailed: Boolean): String {
         val names = packageManager.getPackagesForUid(uid).orEmpty().sorted().mapNotNull { name ->
             try {
                 val label = packageManager.getApplicationLabel(packageManager.getApplicationInfo(name, PackageManager.ApplicationInfoFlags.of(0)))
@@ -522,7 +521,7 @@ class ConsoleActivity : Activity() {
             addView(View(context).apply { setBackgroundColor(LINE) }, LayoutParams(-1, dp(1)).apply { topMargin = dp(14) })
             addView(title, spaced())
             addView(detail)
-            val perLine = if (!wide && resources.configuration.screenWidthDp < 460) 2 else 3
+            val perLine = if (resources.configuration.screenWidthDp < 460) 2 else 3
             buttons.chunked(perLine).forEach { row ->
                 addView(LinearLayout(context).apply {
                     row.forEach { addView(it, LayoutParams(-2, dp(48)).apply { rightMargin = dp(12) }) }

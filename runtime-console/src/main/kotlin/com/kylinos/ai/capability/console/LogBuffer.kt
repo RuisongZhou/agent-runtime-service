@@ -1,6 +1,5 @@
 package com.kylinos.ai.capability.console
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -11,8 +10,7 @@ internal data class LogPosition(val instance: String? = null, val sequence: Long
 internal class LogChunk(val instance: String, val more: Boolean, val entries: List<JsonObject>)
 
 internal fun parseLog(text: String?): LogChunk? {
-    if (text == null) return null
-    val json = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
+    val json = parseJsonObject(text) ?: return null
     val entries = (json["entries"] as? JsonArray)?.filterIsInstance<JsonObject>() ?: return null
     return LogChunk(json.value("instanceId") ?: return null, json.value("more") == "true", entries)
 }

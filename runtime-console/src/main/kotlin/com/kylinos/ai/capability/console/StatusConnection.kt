@@ -17,7 +17,6 @@ import android.util.Log
 import com.kylinos.ai.capability.api.IRuntimeDiagnostics
 import com.kylinos.ai.capability.contract.ContractNames
 import java.util.concurrent.Executors
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
@@ -39,8 +38,7 @@ internal data class ConsoleState(
 )
 
 internal fun parseSnapshot(text: String?): JsonObject? {
-    if (text == null) return null
-    val snapshot = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
+    val snapshot = parseJsonObject(text) ?: return null
     val version = (snapshot["schemaVersion"] as? JsonPrimitive)?.intOrNull
     return snapshot.takeIf { version == ContractNames.DIAGNOSTICS_SCHEMA && !it.value("instanceId").isNullOrBlank() }
 }
